@@ -1,0 +1,19 @@
+[Plymouth Theme]
+Name=fnos-tv
+Description=飞牛TV桌面 启动画面
+ModuleName=two-step
+
+[two-step]
+ImageDir=/usr/share/plymouth/themes/fnos-tv
+Font=Cantarell 12
+HorizontalAlignment=0.5
+VerticalAlignment=0.68
+WatermarkHorizontalAlignment=0.5
+WatermarkVerticalAlignment=0.40
+BackgroundStartColor=0x333f4e
+BackgroundEndColor=0x151b23
+ProgressBarBackgroundColor=0x435061
+ProgressBarForegroundColor=0x4b8dff
+UseProgressBar=false
+Title=
+SubTitle=

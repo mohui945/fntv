@@ -1,0 +1,82 @@
+#!/bin/bash
+# 安装后：写配置 + 后台启动安装任务（幂等）
+set -u
+
+# TRIM_APPDEST 真机上是 /vol1/@appcenter/<app>（= /var/apps/<app>/target 的内容目录）。
+# 老代码按 /var/apps/<app> 假设，多拼一层 target/，socket 指到不存在的路径，
+# 网关注册了个连不上的 socket —— 外网 403、面板只剩端口。两种布局都认。
+APPDEST="${TRIM_APPDEST}"
+[ -d "${APPDEST}/server" ] || APPDEST="${APPDEST}/target"
+PANEL="${APPDEST}/server/panel.py"
+
+mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}" 2>/dev/null
+
+# 已有配置时，安装向导的值一律不能覆盖它。
+# 踩过的坑：早期版本升级时向导字段带的是默认值（xfce），把 de 从 tv 顶回
+# xfce，用户重启后发现电视桌面没了。现在只有 TV 桌面，de 恒为 tv，
+# 但其余配置（user / audio / autostart / 密码）仍必须沿用已有值。
+conf_get() {
+    sed -n "s/^$1=//p" "${TRIM_PKGETC}/desktop.conf" 2>/dev/null | head -1
+}
+if [ -f "${TRIM_PKGETC}/desktop.conf" ]; then
+    _c_user=$(conf_get user);        [ -n "${_c_user}" ] && wizard_user="${_c_user}"
+    _c_root=$(conf_get root_login);  [ -n "${_c_root}" ] && wizard_root_login="${_c_root}"
+    _c_au=$(conf_get audio);         [ -n "${_c_au}" ] && wizard_audio="${_c_au}"
+    _c_as=$(conf_get autostart);     [ -n "${_c_as}" ] && wizard_autostart="${_c_as}"
+    _c_sd=$(conf_get stop_deps);     [ -n "${_c_sd}" ] && wizard_stop_deps="${_c_sd}"
+    _c_pwd=$(conf_get panel_pwd);    wizard_panel_pwd="${_c_pwd}"
+    echo "[install_callback] 已有配置（${TRIM_APP_STATUS:-INSTALL}）：沿用 user=${wizard_user}" >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+fi
+
+# 保存向导配置；校验失败直接中断并弹窗
+python3 "${PANEL}" apply \
+    --de tv \
+    --user "${wizard_user:-}" \
+    --root-login "${wizard_root_login:-0}" \
+    --audio "${wizard_audio:-1}" \
+    --autostart "${wizard_autostart:-1}" \
+    --stop-deps "${wizard_stop_deps:-1}" \
+    --panel-pwd "${wizard_panel_pwd:-}" >/dev/null 2>"${TRIM_PKGVAR}/apply.err"
+rc=$?
+if [ "${rc}" != "0" ]; then
+    err=$(tail -n3 "${TRIM_PKGVAR}/apply.err" 2>/dev/null | tr '\n' ' ')
+    echo "保存安装配置失败：${err}" > "${TRIM_TEMP_LOGFILE}"
+    exit 1
+fi
+
+# 幂等：无论重装/恢复都保证目录与日志存在
+touch "${TRIM_PKGVAR}/install.log" 2>/dev/null
+
+# 后台执行安装，避免长时间阻塞应用中心
+python3 -c "
+import sys; sys.path.insert(0, '${APPDEST}/server')
+import panel
+panel.start_install_async()
+" >> "${TRIM_PKGVAR}/install.log" 2>&1
+
+# 把本应用从「端口式」改成「统一网关 socket 式」。
+# 细节见 cmd/gateway_fix.sh（两个库都要写，少写一个升降级后外网就 403）。
+# shellcheck source=gateway_fix.sh
+. "$(dirname "$0")/gateway_fix.sh"
+if fix_gateway; then
+    echo "[install_callback] 网关已切换为 socket 模式 ${APPDEST}/app.sock" \
+        >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+else
+    echo "[install_callback] 网关改写失败（不影响局域网使用）" \
+        >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+fi
+
+# 遥控器语音键：X 层收不到（keycode 超出 8..255），桌面要直接读
+# /dev/input/eventN 里 Consumer Control 接口。这条 udev 规则把该接口的读权限
+# 放到 Users 组，桌面进程才打得开。重装/升级都要跑，否则新版本装完语音键又没了。
+RL_SRC="${APPDEST}/server/60-fnos-tv-remote.rules"
+if [ -f "${RL_SRC}" ]; then
+    install -m 644 "${RL_SRC}" /etc/udev/rules.d/60-fnos-tv-remote.rules 2>/dev/null && {
+        udevadm control --reload-rules >/dev/null 2>&1
+        udevadm trigger --subsystem-match=input >/dev/null 2>&1
+        echo "[install_callback] 已安装遥控器输入权限规则" \
+            >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+    }
+fi
+
+exit 0

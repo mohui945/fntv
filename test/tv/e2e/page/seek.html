@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>seek 测试页</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0e13; color: #e8eaed;
+               font: 22px/1.5 sans-serif; }
+  #hud { position: absolute; top: 40px; left: 60px; font-size: 64px;
+         font-weight: 700; color: #4aa3ff; letter-spacing: 2px; }
+  #log { position: absolute; bottom: 40px; left: 60px; font-size: 20px;
+         color: #9aa4b2; white-space: pre; }
+  video { position: absolute; width: 1px; height: 1px; opacity: 0; }
+</style>
+</head>
+<body>
+<!-- 这个页面不真播视频：给 <video> 打一个真的 duration，并劫持
+     currentTime 的读写，让 launcher 的 seek JS（v.currentTime += 5）
+     变成可观测、可断言的数字。画面上的大号数字同时供截图核对。 -->
+<video id="v" muted></video>
+<div id="hud">ct = 0.00 / 180</div>
+<div id="log">seek 记录：</div>
+<script>
+(function () {
+  var v = document.getElementById('v');
+  var ct = 0;
+  var seen = [];
+  window.__seekLog = seen;
+  window.__getCt = function () { return ct; };
+  window.__setCt = function (x) { ct = Number(x) || 0; render(); };
+
+  Object.defineProperty(v, 'duration', { get: function () { return 180; } });
+  Object.defineProperty(v, 'currentTime', {
+    get: function () { return ct; },
+    set: function (x) {
+      ct = Math.max(0, Math.min(180, Number(x) || 0));
+      seen.push(Math.round(ct * 100) / 100);
+      render();
+    }
+  });
+
+  function render() {
+    document.getElementById('hud').textContent =
+      'ct = ' + ct.toFixed(2) + ' / 180';
+    document.getElementById('log').textContent =
+      'seek 记录（共 ' + seen.length + ' 次）：' + seen.join(', ');
+  }
+  render();
+
+  // 占住渲染线程：launcher 的导航探针是 runJavaScript，排在渲染线程队列里。
+  // 真机的飞牛影视页很重，探针回调经常晚于 KeyRelease 到达（P2-13 的成因）；
+  // 这个页面极轻，探针总是抢在 keyup 前面，竞态自然复现不出来。
+  // 所以给测试一个「把探针拖慢」的开关，让竞态变成确定性场景。
+  window.__burn = function (ms) {
+    var t = Date.now();
+    while (Date.now() - t < ms) { /* spin */ }
+    return ms;
+  };
+  window.__burnSoon = function (ms) {
+    setTimeout(function () { window.__burn(ms); }, 0);
+    return ms;
+  };
+})();
+</script>
+</body>
+</html>

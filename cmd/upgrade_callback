@@ -1,0 +1,46 @@
+#!/bin/bash
+# 升级/恢复后：补齐目录与配置（幂等），并后台重跑一次安装流程，
+# 让新版本的系统集成（默认 locale、.xsessionrc、默认浏览器等）落到已有安装上。
+set -u
+APPDEST="${TRIM_APPDEST}"
+[ -d "${APPDEST}/server" ] || APPDEST="${APPDEST}/target"
+mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}" 2>/dev/null
+touch "${TRIM_PKGVAR}/install.log" 2>/dev/null
+if [ ! -f "${TRIM_PKGETC}/desktop.conf" ] && [ -f "${APPDEST}/server/panel.py" ]; then
+    # 配置意外丢失时按 TV 桌面的默认值重建。
+    python3 "${APPDEST}/server/panel.py" apply --de tv --audio 1 \
+        --autostart 1 --panel-pwd "" >/dev/null 2>&1
+fi
+# 幂等重跑安装，把新版本修复带进已有安装（已装包会跳过，只补配置）
+if [ -f "${APPDEST}/server/panel.py" ]; then
+    python3 -c "
+import sys; sys.path.insert(0, '${APPDEST}/server')
+import panel
+panel.start_install_async()
+" >> "${TRIM_PKGVAR}/install.log" 2>&1
+fi
+
+# 升级同样要把应用切成网关 socket 式：应用中心重建 app_service 行时写的是
+# 端口式（http://host:18620/），trim_sac.entry 的 gateway_socket 也会被清空，
+# 外网 /app/fnos-desktop/ 立刻 403。之前只有 install_callback 做了这件事，
+# 升级路径整个漏掉 —— 装完当天能用，开一晚机（应用中心重扫）就废。
+# shellcheck source=gateway_fix.sh
+. "$(dirname "$0")/gateway_fix.sh"
+if fix_gateway; then
+    echo "[upgrade_callback] 网关已切换为 socket 模式 ${APPDEST}/app.sock" \
+        >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+else
+    echo "[upgrade_callback] 网关改写失败（不影响局域网使用）" \
+        >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+fi
+# 遥控器输入权限规则：升级路径同样要补，否则从旧版本升上来语音键依然没反应。
+RL_SRC="${APPDEST}/server/60-fnos-tv-remote.rules"
+if [ -f "${RL_SRC}" ]; then
+    install -m 644 "${RL_SRC}" /etc/udev/rules.d/60-fnos-tv-remote.rules 2>/dev/null && {
+        udevadm control --reload-rules >/dev/null 2>&1
+        udevadm trigger --subsystem-match=input >/dev/null 2>&1
+        echo "[upgrade_callback] 已更新遥控器输入权限规则" \
+            >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+    }
+fi
+exit 0

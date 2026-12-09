@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=1280, initial-scale=1.0, user-scalable=no">
+    <title>飞牛TV - 直播</title>
+    <link rel="stylesheet" href="css/style.css?v=9">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+</head>
+<body>
+    <div class="tv-app">
+        <!-- Header -->
+        <header class="tv-header">
+            <div class="header-left">
+                <button class="btn-back" id="btnBack" title="返回">
+                    <i class="fas fa-arrow-left"></i>
+                </button>
+                <h1 class="page-title">直播</h1>
+            </div>
+            <div class="header-right">
+                <button class="btn-search" id="btnSearch" title="搜索">
+                    <i class="fas fa-search"></i>
+                </button>
+                <button class="btn-settings" id="btnSettings" title="设置">
+                    <i class="fas fa-cog"></i>
+                </button>
+            </div>
+        </header>
+
+        <!-- Search Overlay -->
+        <div class="search-overlay" id="searchOverlay" data-fnos-ui style="display:none;">
+            <div class="search-container">
+                <i class="fas fa-search search-icon"></i>
+                <input type="text" id="searchInput" placeholder="搜索频道..." autocomplete="off">
+                <button class="btn-clear-search" id="btnClearSearch" title="清除">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+            <div class="search-hint">使用方向键浏览，OK键播放，返回键退出</div>
+        </div>
+
+        <!-- Main Content -->
+        <main class="tv-main">
+            <!-- Category Tabs -->
+            <nav class="category-nav">
+                <div class="tab-btn active" data-tab="all" id="tabAll">
+                    <i class="fas fa-tv"></i> 全部
+                </div>
+                <div class="tab-btn" data-tab="news" id="tabNews">
+                    <i class="fas fa-newspaper"></i> 新闻
+                </div>
+                <div class="tab-btn" data-tab="sports" id="tabSports">
+                    <i class="fas fa-futbol"></i> 体育
+                </div>
+                <div class="tab-btn" data-tab="movie" id="tabMovie">
+                    <i class="fas fa-film"></i> 电影
+                </div>
+                <div class="tab-btn" data-tab="music" id="tabMusic">
+                    <i class="fas fa-music"></i> 音乐
+                </div>
+                <div class="tab-btn" data-tab="kids" id="tabKids">
+                    <i class="fas fa-child"></i> 少儿
+                </div>
+                <div class="tab-btn" data-tab="other" id="tabOther">
+                    <i class="fas fa-layer-group"></i> 其他
+                </div>
+            </nav>
+
+            <!-- Channels Grid -->
+            <div class="channels-grid" id="channelsGrid">
+                <!-- 频道卡片将由JS动态生成 -->
+            </div>
+
+            <!-- Empty State -->
+            <div class="empty-state" id="emptyState" style="display:none;">
+                <i class="fas fa-sad-tear"></i>
+                <p>未找到频道</p>
+            </div>
+
+            <!-- Loading -->
+            <div class="loading-overlay" id="loadingOverlay" style="display:none;">
+                <div class="loading-spinner">
+                    <i class="fas fa-circle-notch fa-spin"></i>
+                </div>
+                <div class="loading-text">加载中...</div>
+            </div>
+        </main>
+
+        <!-- Footer Hint -->
+        <footer class="tv-footer">
+            <div class="hint">
+                <span><i class="fas fa-arrow-up"></i><i class="fas fa-arrow-down"></i></span>
+                <span>上下浏览</span>
+                <span><i class="fas fa-arrow-left"></i><i class="fas fa-arrow-right"></i></span>
+                <span>翻页</span>
+                <span><i class="fas fa-check"></i></span>
+                <span>OK 播放</span>
+                <span><i class="fas fa-times"></i></span>
+                <span>返回</span>
+                <span><i class="fas fa-cog"></i></span>
+                <span>S 键设置</span>
+            </div>
+        </footer>
+    </div>
+
+    <!-- 设置面板 -->
+    <div class="settings-overlay" id="settingsOverlay" data-fnos-ui style="display:none;">
+        <div class="settings-panel">
+            <div class="settings-header">
+                <h2>频道设置</h2>
+                <button class="btn-close-settings" id="btnCloseSettings" title="关闭">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+            <div class="settings-body">
+                <div class="settings-section">
+                    <h3>直播源（M3U 地址）</h3>
+                    <div class="add-form">
+                        <input type="text" id="sourceUrl" placeholder="http://127.0.0.1:1905/ 或 https://example.com/iptv.m3u">
+                        <button class="btn-add-channel" id="btnLoadSource" title="拉取并批量导入">
+                            <i class="fas fa-cloud-download-alt"></i> 拉取导入
+                        </button>
+                    </div>
+                    <div class="settings-hint">
+                        填一个 M3U 地址后点"拉取导入"，源里的频道会一次性批量导入（不填则用本机 1905 直播源）。
+                        单个频道的改名/删除在下面的列表里操作。
+                    </div>
+                </div>
+                <div class="settings-section">
+                    <h3>频道列表</h3>
+                    <div class="settings-list" id="settingsList">
+                        <!-- 频道项由JS动态生成 -->
+                    </div>
+                </div>
+            </div>
+            <div class="settings-footer">
+                <button class="btn-reset-settings" id="btnRefreshChannels" title="重新读取直播源">
+                    <i class="fas fa-sync-alt"></i> 刷新源
+                </button>
+                <button class="btn-reset-settings" id="btnResetSettings" title="重置">
+                    <i class="fas fa-undo"></i> 重置
+                </button>
+                <button class="btn-save-settings" id="btnSaveSettings" title="保存">
+                    <i class="fas fa-save"></i> 保存
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script src="js/app.js?v=28"></script>
+</body>
+</html>

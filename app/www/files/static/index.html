@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>文件管理</title>
+<link rel="stylesheet" href="/css/app.css?v=1">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <h1 id="title">文件管理</h1>
+    <nav id="parts" aria-label="分区"></nav>
+    <div id="crumb"></div>
+    <div id="meta"></div>
+  </header>
+  <main id="scroller"><div id="grid"></div></main>
+  <div id="hint">OK 打开 · 方向键浏览 · 返回上级/退出</div>
+
+  <div id="empty" class="hidden"><div class="big">这里没有文件</div><div class="sub"></div></div>
+  <div id="error" class="hidden"><div class="big">无法读取目录</div><div class="sub" id="errorSub"></div></div>
+  <div id="loading"><div class="spinner"></div><div id="loadingText"></div></div>
+
+  <!-- 图片查看器 -->
+  <div id="viewer" class="hidden">
+    <img id="viewerImg" alt="">
+    <div id="viewerNav"></div>
+    <div id="viewerInfo" class="hidden"></div>
+  </div>
+
+  <!-- 音频播放器 -->
+  <div id="audioPlayer" class="hidden">
+    <div class="ap-icon"><svg viewBox="0 0 24 24" width="120" height="120" aria-hidden="true"><path d="M9 17.5A2.5 2.5 0 1 1 7 15.1V6.8l10-2.4v9.2a2.5 2.5 0 1 1-2 1.6V7.6L9 9.7z" fill="#9d7bff"/></svg></div>
+    <div id="apName" class="ap-name"></div>
+    <div id="apMeta" class="ap-meta"></div>
+    <div id="apNav" class="ap-nav">上一首 · OK 播放/暂停 · 下一首</div>
+    <audio id="audioEl" preload="auto"></audio>
+  </div>
+
+  <!-- fpk 安装确认 -->
+  <div id="confirm" class="hidden">
+    <div class="dlg">
+      <div class="dlg-title">安装应用包</div>
+      <div id="confirmName" class="dlg-name"></div>
+      <div id="confirmMeta" class="dlg-meta"></div>
+      <div id="confirmMsg" class="dlg-msg"></div>
+      <div class="dlg-keys">
+        <button id="btnCancel" class="dlg-key">返回</button>
+        <button id="btnInstall" class="dlg-key primary">安装</button>
+        <button id="btnAc" class="dlg-key">应用中心</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 安装进度 -->
+  <div id="installing" class="hidden">
+    <div class="dlg">
+      <div class="dlg-title">正在安装</div>
+      <div id="installName" class="dlg-name"></div>
+      <div id="installMsg" class="dlg-meta">准备中…</div>
+      <div class="dlg-keys"><button id="btnInstallClose" class="dlg-key">关闭</button></div>
+    </div>
+  </div>
+</div>
+<script src="/js/app.js?v=1"></script>
+</body>
+</html>

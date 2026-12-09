@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TV 测试页</title>
+<style>
+  body { margin: 0; background: #101318; color: #e8eaed; font: 20px/1.6 sans-serif; }
+  header { padding: 24px 40px; background: #1b1f26; }
+  .field { padding: 12px 40px; }
+  input { font-size: 22px; padding: 10px; width: 520px; }
+  .tall { height: 2400px; background: linear-gradient(#101318, #2b7de9 50%, #101318); }
+  button { font-size: 20px; padding: 10px 24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">TV 测试页</h1>
+  <div class="field"><input id="user" type="text" placeholder="账号" autofocus></div>
+  <div class="field"><input id="pwd" type="password" placeholder="密码"></div>
+  <div class="field">
+    <button id="alert-btn" onclick="alert('kiosk 里没人能点确定')">弹个 alert</button>
+    <button id="open-btn" onclick="window.open('/index.html#opened', '_blank')">window.open</button>
+  </div>
+</header>
+<div class="tall" id="tall">滚动区域（用于验证方向键是否真的滚动页面）</div>
+<script>
+  // F2 = alert，F3 = window.open：给"遥控器关不掉的对话框"和"新窗口"两条
+  // 用例提供可脚本触发的人口（真机上这两个都是黑屏/卡死来源）。
+  document.addEventListener('keydown', function (e) {
+    // 同时写 document.title：/state 的 web.title 从这里读，作为
+    // "按键真的到达 DOM" 的证据
+    document.title = 'key:' + e.key + ' code:' + (e.keyCode || 0);
+    document.getElementById('title').textContent = document.title;
+    if (e.key === 'F2') { alert('kiosk 里没人能点确定'); }
+    if (e.key === 'F3') { window.open('/index.html#opened', '_blank'); }
+    if (e.key === 'F4') {           // 清空输入框，给键盘用例一个确定起点
+      document.getElementById('user').value = '';
+      document.getElementById('pwd').value = '';
+      document.getElementById('user').focus();
+    }
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+#!/bin/bash
+# 应用设置保存前：校验向导输入（不通过则中断并弹窗）
+set -u
+
+# 只有 TV 桌面。老版本升级上来时向导字段可能还是 xfce/gnome/none，
+# 一律按 tv 处理，不再因为历史值把用户挡在安装之外。
+case "${wizard_de:-tv}" in
+    tv|xfce|gnome|none|"") ;;
+    *) echo "不支持的桌面环境：${wizard_de}（本应用只提供 TV 电视桌面）" \
+           > "${TRIM_TEMP_LOGFILE}"; exit 1 ;;
+esac
+
+if [ -n "${wizard_user:-}" ]; then
+    id -u "${wizard_user}" >/dev/null 2>&1 \
+        || { echo "系统中不存在用户：${wizard_user}" > "${TRIM_TEMP_LOGFILE}"; exit 1; }
+fi
+
+# set -u 下必须给默认值：密码字段是可选的，向导没提交时变量根本不存在，
+# 直接 ${#wizard_panel_pwd} 会以「unbound variable」中断并弹出一个莫名错误。
+pw="${wizard_panel_pwd:-}"
+pw_len=${#pw}
+[ "${pw_len}" -le 64 ] \
+    || { echo "面板访问密码过长（最多 64 字符）。" > "${TRIM_TEMP_LOGFILE}"; exit 1; }
+
+exit 0

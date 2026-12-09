@@ -1,0 +1,87 @@
+#!/bin/bash
+# tvinstall-test 服务生命周期：start / stop / status
+# 最小实现，只为了验证「从文件管理器直装原生应用」后服务能被拉起/停掉。
+set -u
+
+LOG_FILE="${TRIM_PKGVAR}/service.log"
+PID_FILE="${TRIM_PKGVAR}/service.pid"
+PORT="${TRIM_SERVICE_PORT:-19999}"
+APP="${TRIM_APPDEST}/server/app.py"
+
+log_msg() {
+    mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
+    echo "$(date '+%F %T') - $1" >> "${LOG_FILE}" 2>/dev/null
+}
+
+port_pid() {
+    command -v ss >/dev/null 2>&1 || return 1
+    ss -ltnp 2>/dev/null \
+      | awk -v p=":${PORT}\$" '$4 ~ p {print}' \
+      | sed -n 's/.*pid=\([0-9]\{1,\}\).*/\1/p' \
+      | head -n1
+}
+
+is_app_pid() {
+    [ -n "${1:-}" ] || return 1
+    [ -r "/proc/$1/cmdline" ] || return 1
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'app\.py'
+}
+
+status_process() {
+    local pid lpid
+    if [ -r "${PID_FILE}" ]; then
+        pid=$(head -n1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')
+        if [ -n "${pid}" ] && is_app_pid "${pid}"; then
+            return 0
+        fi
+    fi
+    lpid=$(port_pid)
+    if is_app_pid "${lpid}"; then
+        printf "%s" "${lpid}" > "${PID_FILE}" 2>/dev/null
+        return 0
+    fi
+    rm -f "${PID_FILE}"
+    return 1
+}
+
+start_process() {
+    status_process && return 0
+    [ -f "${APP}" ] || { echo "程序缺失：${APP}" > "${TRIM_TEMP_LOGFILE}"; return 1; }
+    command -v python3 >/dev/null 2>&1 || {
+        echo "未找到 python3" > "${TRIM_TEMP_LOGFILE}"; return 1; }
+    mkdir -p "${TRIM_PKGVAR}"
+    nohup python3 "${APP}" "${PORT}" >> "${LOG_FILE}" 2>&1 &
+    printf "%s" "$!" > "${PID_FILE}"
+    sleep 1
+    status_process || {
+        echo "启动失败，详见 ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE}"; return 1; }
+    log_msg "已启动，端口 ${PORT}，PID $(cat "${PID_FILE}")"
+    return 0
+}
+
+stop_process() {
+    local pid
+    pid=""
+    [ -r "${PID_FILE}" ] && pid=$(head -n1 "${PID_FILE}" | tr -d '[:space:]')
+    if ! is_app_pid "${pid}"; then
+        pid=$(port_pid)
+    fi
+    if [ -n "${pid}" ] && is_app_pid "${pid}"; then
+        kill -TERM "${pid}" 2>/dev/null
+        for _ in $(seq 1 5); do
+            kill -0 "${pid}" 2>/dev/null || break
+            sleep 1
+        done
+        kill -0 "${pid}" 2>/dev/null && kill -KILL "${pid}" 2>/dev/null
+    fi
+    rm -f "${PID_FILE}"
+    return 0
+}
+
+case "${1:-}" in
+    start) start_process || exit 1 ;;
+    stop) stop_process || exit 1 ;;
+    status) if status_process; then exit 0; else exit 3; fi ;;
+    *) exit 1 ;;
+esac
+exit 0

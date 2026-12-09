@@ -1,0 +1,107 @@
+#!/bin/bash
+# 卸载后：本阶段 /var/apps/<app> 通常已被删除，${TRIM_APPDEST}/server/panel.py
+# 不再存在，因此这里不能承担卸载职责——那正是「两个选项都不卸载」的老根因。
+# 真正的彻底卸载已在 uninstall_init（应用还在时）用脱离终端的后台进程启动。
+# 这里只做：兜底关自启 + 确认后台卸载已接手 + 清理残留标记。
+set -u
+
+STATE_DIR="/var/lib/fnos-desktop"
+LOG="${STATE_DIR}/uninstall_callback.log"
+log() { echo "$(date '+%F %T') - $1" >> "${LOG}" 2>/dev/null; }
+
+log "卸载后回调：wizard_purge=${wizard_purge:-keep}"
+
+# 清理本应用「自 ship」的部署文件（不属于任何 apt 包，应用中心不会删）。
+# 应用文件此时已被删除，这里必须零依赖：实测只做「关自启」时，
+# /usr/local/bin/fnos-tv-*、/usr/local/share/fnos-tv、xsessions/fnos-tv.desktop
+# 全部留在盘上，重装前一直占着，登录管理器还会继续尝试进已不存在的 TV 会话。
+log "清理自 ship 的部署文件"
+pkill -f 'fnos-tv-launcher' 2>/dev/null
+pkill -f 'fnos-tv-session' 2>/dev/null
+pkill -f 'tv-session' 2>/dev/null
+pkill -f 'fnos-tv-live/server.py' 2>/dev/null
+pkill -f 'fnos-tv-album/server.py' 2>/dev/null
+pkill -f 'fnos-tv-guangya/server.py' 2>/dev/null
+pkill -f 'fnos-tv-media/main.py' 2>/dev/null
+sleep 1
+# 1) TV 桌面自 ship 的部署文件：应用已卸载，会话入口必须一并移除。
+#    保留模式也一样——否则登录管理器会继续尝试进一个已不存在的会话。
+rm -f /usr/local/bin/fnos-tv-launcher /usr/local/bin/fnos-tv-session \
+      /usr/local/bin/native_player.py /usr/local/bin/tv_native.js \
+      /usr/local/bin/tv_player_remote.js /usr/local/bin/tv_login_helper.js \
+      /usr/local/bin/fnos-tv-openbox-rc.xml \
+      /usr/share/xsessions/fnos-tv.desktop 2>/dev/null
+rm -rf /usr/local/bin/fnos-tv-live /usr/local/bin/fnos-tv-album \
+       /usr/local/bin/fnos-tv-guangya /usr/local/bin/fnos-tv-media \
+       /usr/local/bin/fnos-tv-media-run /usr/local/share/fnos-tv 2>/dev/null
+
+# 1b) 按部署端落下的清单清（1.10.1 起面板在 ensure_tv_session 末尾写
+#     /var/lib/fnos-desktop/ship_files.txt）。清单是部署端的唯一权威，
+#     以后加了新文件不用再回来改这里。
+SHIP_LIST="/var/lib/fnos-desktop/ship_files.txt"
+if [ -s "${SHIP_LIST}" ]; then
+    while IFS= read -r p; do
+        case "${p}" in
+            /usr/local/*|/usr/share/xsessions/*)
+                [ -e "${p}" ] && rm -rf "${p}"
+                ;;
+            *)  # 白名单外的一律不删，避免清单被改坏时误删系统文件
+                ;;
+        esac
+    done < "${SHIP_LIST}"
+    log "已按部署清单清理 $(wc -l < "${SHIP_LIST}" 2>/dev/null | tr -d ' ') 个路径"
+fi
+
+# 1c) 前缀兜底：老版本、调试部署留下的变体（fnos-tv-native-demo、
+#     fnos-tv-launcher.bak-*、以后新增但清单还没记录的文件）靠清单会漏，
+#     这里按本应用独占的前缀再扫一遍。/usr/local/bin 下不会存在别人的
+#     fnos-tv-* / fnos_tv_* / tv_*.js / native_player.py / vaapi_gpu.py。
+for p in /usr/local/bin/fnos-tv-* /usr/local/bin/fnos_tv_* \
+         /usr/local/bin/tv_inject.js /usr/local/bin/tv_volume.py \
+         /usr/local/bin/tv_native.js /usr/local/bin/tv_player_remote.js \
+         /usr/local/bin/tv_login_helper.js \
+         /usr/local/bin/native_player.py /usr/local/bin/vaapi_gpu.py; do
+    [ -e "${p}" ] || continue
+    rm -rf "${p}"
+    log "前缀兜底清理 ${p}"
+done
+
+# 2) 系统级修复项只在「彻底卸载」时删除。保留模式必须原样留下：
+#    README 承诺「系统配置全部保留」，且 lightdm drop-in 是关闭桌面时
+#    console_lock 死锁的修复项（Restart=no），删掉会让后续关桌面反复被拉起。
+#    purge 执行器（runner）由它自己收尾删除，这里不碰，避免「尚未 exec 就被删」
+#    导致彻底卸载静默不执行（README 记录过的坑）。
+if [ "${wizard_purge:-keep}" = "purge" ]; then
+    rm -f /usr/local/bin/fnos-desktop-audio-fix.sh \
+          /etc/lightdm/lightdm.conf.d/90-fnos-desktop.conf \
+          /etc/systemd/system/lightdm.service.d/10-fnos-desktop.conf \
+          /etc/profile.d/fnos-desktop-ime.sh \
+          /etc/profile.d/fnos-desktop-xdg.sh \
+          /etc/X11/xorg.conf.d/99-fnos-tv-display.conf \
+          /etc/apt/preferences.d/pipewire-backports.pref 2>/dev/null
+    rmdir /etc/systemd/system/lightdm.service.d 2>/dev/null
+    systemctl daemon-reload >/dev/null 2>&1
+fi
+log "自 ship 文件清理完成（purge=${wizard_purge:-keep}）"
+
+# 本应用只提供 TV 桌面，卸载后没有可回退的其它会话：
+# 直接把 lightdm 停掉，避免停在登录界面/黑屏（下面还会 disable 它）。
+if [ "${wizard_purge:-keep}" != "purge" ]; then
+    log "电视桌面已移除，停止登录管理器（本机没有可回退的其它桌面会话）"
+    systemctl stop lightdm >/dev/null 2>&1
+fi
+
+# 兜底：无论后台 purge 跑没跑，都确保开机不会卡在图形界面。
+# 这条是安全性要求（README 已知边界），任何情况下都必须执行。
+systemctl disable lightdm >/dev/null 2>&1
+systemctl set-default multi-user.target >/dev/null 2>&1
+log "已确保 lightdm 禁用且默认启动目标为 multi-user.target"
+
+# 若后台彻底卸载已启动，这里只记录状态，不重复执行
+if [ -f "${STATE_DIR}/purge.pending" ]; then
+    log "彻底卸载已在 uninstall_init 启动，仍在进行中，日志：${STATE_DIR}/purge.log"
+else
+    log "未检测到进行中的彻底卸载任务"
+fi
+
+exit 0

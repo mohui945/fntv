@@ -1,0 +1,54 @@
+[
+    {
+        "stepTitle": "电视桌面设置",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "本应用只提供 fnos TV 电视桌面。保存后若关键组件缺失，在面板里点「开始安装 / 补装」即可补齐。"
+            },
+            {
+                "type": "text",
+                "field": "wizard_user",
+                "label": "桌面登录用户名（留空自动选第一个普通用户）",
+                "initValue": "",
+                "rules": [
+                    {
+                        "pattern": "^$|^[a-z_][a-z0-9_-]{0,31}$",
+                        "message": "用户名为小写字母/数字/下划线，1～32 位，或留空"
+                    }
+                ]
+            },
+            {
+                "type": "switch",
+                "field": "wizard_root_login",
+                "label": "允许 root 直接登录图形界面（不建议）",
+                "initValue": "false"
+            },
+            {
+                "type": "switch",
+                "field": "wizard_audio",
+                "label": "开启桌面声音（PulseAudio + 音量控制面板）",
+                "initValue": "true"
+            },
+            {
+                "type": "switch",
+                "field": "wizard_autostart",
+                "label": "开机自动启动桌面（关闭后开机会停在命令行）",
+                "initValue": "true"
+            },
+            {
+                "type": "switch",
+                "field": "wizard_stop_deps",
+                "label": "关闭桌面时一并停用依赖桌面的服务",
+                "initValue": "true"
+            },
+            {
+                "type": "password",
+                "field": "wizard_panel_pwd",
+                "label": "面板访问密码（建议填写；留空则首次安装自动生成随机密码）",
+                "initValue": "",
+                "helpText": "留空＝首次安装时自动生成随机密码，安装后见 /var/apps/fnos-desktop/var/panel-initial-password（仅 root 可读）。升级已有安装时保持原密码不变。填写后，从飞牛桌面点开图标会先出现登录页，登录一次 7 天内免登录。密码不会回显，只能重新填写。"
+            }
+        ]
+    }
+]

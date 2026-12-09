@@ -1,0 +1,171 @@
+#!/bin/bash
+# fnos-desktop 面板服务生命周期：start / stop / status
+#
+# 为什么不能只靠 panel.pid 判断（真机踩过）：
+#   应用中心的状态来自 `status` 的退出码。进程活着、pid 文件却被升级/清理
+#   弄丢时，status 报「未启动」，而端口还被那个进程占着 —— 用户点启动就
+#   「端口被占用」，点停止又因为没 pid 什么都不做，面板从此既起不来也关不掉
+#   （实测残留进程 1789644 跑了 5 小时以上）。
+#   所以 pid 文件只是「快路径」，端口反查才是判定依据：端口上确实是本包的
+#   panel.py 就认它，顺手把 pid 文件补回去（自愈）。
+set -u
+
+LOG_FILE="${TRIM_PKGVAR}/panel.log"
+PID_FILE="${TRIM_PKGVAR}/panel.pid"
+PORT="${TRIM_SERVICE_PORT:-18620}"
+# TRIM_APPDEST 在真机上是 /vol1/@appcenter/<app>（也就是 /var/apps/<app>/target
+# 解析后的内容目录），不是 /var/apps/<app>。老代码一律按后者再拼一层 target/，
+# 于是 socket 落到 .../<app>/target/app.sock —— 那层根本不存在，网关连不上，
+# 面板只能靠 18620 端口活着（外网一律 403）。这里两种布局都认。
+APPDEST="${TRIM_APPDEST}"
+[ -d "${APPDEST}/server" ] || APPDEST="${APPDEST}/target"
+PANEL="${APPDEST}/server/panel.py"
+
+log_msg() {
+    mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
+    echo "$(date '+%F %T') - $1" >> "${LOG_FILE}" 2>/dev/null
+}
+
+# 端口监听者的 pid。ss -p 只在 root 下显示别人的进程；应用中心以 root 起，
+# 拿不到就当作「未知」，退化成原来的 pid 文件判定，不会更糟。
+port_pid() {
+    command -v ss >/dev/null 2>&1 || return 1
+    ss -ltnp 2>/dev/null \
+      | awk -v p=":${PORT}\$" '$4 ~ p {print}' \
+      | sed -n 's/.*pid=\([0-9]\{1,\}\).*/\1/p' \
+      | head -n1
+}
+
+# pid 是不是本包的面板进程（端口可能被别的程序占着，不能见谁杀谁）
+is_panel_pid() {
+    [ -n "${1:-}" ] || return 1
+    [ -r "/proc/$1/cmdline" ] || return 1
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'panel\.py'
+}
+
+write_pid() {
+    mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
+    printf "%s" "$1" > "${PID_FILE}" 2>/dev/null
+}
+
+status_process() {
+    local pid lpid
+    if [ -r "${PID_FILE}" ]; then
+        pid=$(head -n1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    # 快路径失效：按端口认人，认出来就把 pid 文件补回去（自愈）
+    lpid=$(port_pid)
+    if is_panel_pid "${lpid}"; then
+        write_pid "${lpid}"
+        log_msg "按端口 ${PORT} 找回面板进程，PID ${lpid}（pid 文件已修复）"
+        return 0
+    fi
+    rm -f "${PID_FILE}"
+    return 1
+}
+
+# 网关自愈。应用中心（trim_app_center）重启或升级应用后，会把 trim_sac.entry
+# 里这条重建成「端口式」：gateway_socket 清空、url 变 http://host:18620/。
+# 网关（trim_http_cgi）只认 socket 式的，于是 /app/fnos-desktop/ 立刻 403，
+# 手机在外网就废了 —— 局域网 18620 还通，特别容易误判成「远程坏了」。
+# 每次 start 顺手校验一次，只在空的时候写（幂等）。
+ensure_gateway() {
+    local sock="${APPDEST}/app.sock"
+    su - postgres -c "psql -d trim_sac -q -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<SQL
+UPDATE entry SET
+  state = 'running',
+  gateway_socket = '${sock}',
+  gateway_prefix = '/app/fnos-desktop',
+  url = '{"path":"/app/fnos-desktop/"}'::jsonb
+WHERE service_name = 'fnos-desktop.Application'
+  AND (gateway_socket IS NULL OR gateway_socket = '');
+SQL
+    if [ $? -eq 0 ]; then
+        log_msg "网关校验完成 ${sock}"
+    fi
+}
+
+start_process() {
+    status_process && return 0
+    if [ ! -f "${PANEL}" ]; then
+        echo "面板程序缺失：${PANEL}" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "未找到 python3，无法启动飞牛TV桌面面板。" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    fi
+    # 端口被别人占着时，硬起只会 bind 失败再报个看不懂的错；这里说清楚是谁占的。
+    local opid
+    opid=$(port_pid)
+    if [ -n "${opid}" ] && ! is_panel_pid "${opid}"; then
+        echo "端口 ${PORT} 已被其它程序占用（PID ${opid}），请先释放端口再启动面板。" \
+            > "${TRIM_TEMP_LOGFILE}"
+        log_msg "拒绝启动：端口 ${PORT} 被 PID ${opid} 占用"
+        return 1
+    fi
+    mkdir -p "${TRIM_PKGVAR}"
+    # 应用网关 socket：飞牛统一网关把 /app/<appid>/ 转给这个 socket，
+    # FN Connect 才能从外网进到面板（端口式在 FN Connect 上会被拒）。
+    export FNOS_TV_UNIX_SOCKET="${APPDEST}/app.sock"
+    # 网关转发过来时路径仍带着 /app/fnos-desktop 前缀（trim_http_cgi 只剥 Host 不剥 Path），
+    # 面板按这个前缀自剥，否则每个接口都 404。
+    export FNOS_TV_PATH_PREFIX="/app/fnos-desktop"
+    mkdir -p "$(dirname "${FNOS_TV_UNIX_SOCKET}")" 2>/dev/null
+    nohup python3 "${PANEL}" serve --port "${PORT}" >> "${LOG_FILE}" 2>&1 &
+    write_pid "$!"
+    sleep 2
+    if ! status_process; then
+        rm -f "${PID_FILE}"
+        echo "面板启动失败，请查看 ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    fi
+    log_msg "面板已启动，端口 ${PORT}，PID $(cat "${PID_FILE}")"
+    return 0
+}
+
+stop_process() {
+    local pid lpid
+    pid=""
+    if [ -r "${PID_FILE}" ]; then
+        pid=$(head -n1 "${PID_FILE}" | tr -d '[:space:]')
+    fi
+    # pid 文件丢了也要能停：按端口把本包面板找出来
+    if ! is_panel_pid "${pid}"; then
+        lpid=$(port_pid)
+        is_panel_pid "${lpid}" && pid="${lpid}"
+    fi
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        kill -TERM "${pid}" 2>/dev/null
+        for _ in $(seq 1 10); do
+            kill -0 "${pid}" 2>/dev/null || break
+            sleep 1
+        done
+        kill -0 "${pid}" 2>/dev/null && kill -KILL "${pid}" 2>/dev/null
+        log_msg "面板已停止（PID ${pid}）"
+    else
+        log_msg "面板已停止（无运行中进程）"
+    fi
+    rm -f "${PID_FILE}"
+    return 0
+}
+
+case "${1:-}" in
+    start)
+        start_process || exit 1
+        ensure_gateway
+        ;;
+    stop)
+        stop_process || exit 1
+        ;;
+    status)
+        if status_process; then exit 0; else exit 3; fi
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+exit 0

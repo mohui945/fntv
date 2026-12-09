@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.TvRemote" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#395668</item>
+        <item name="android:statusBarColor">#2E4351</item>
+        <item name="android:navigationBarColor">#2E4351</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

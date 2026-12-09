@@ -1,0 +1,36 @@
+#!/bin/bash
+# 应用设置保存后：落盘配置（只有 TV 桌面，不存在切换桌面）
+set -u
+
+# TRIM_APPDEST 真机上是 /vol1/@appcenter/<app>（= /var/apps/<app>/target 的内容目录），
+# 老代码多拼一层 target/ 会指向不存在的路径。两种布局都认。
+APPDEST="${TRIM_APPDEST}"
+[ -d "${APPDEST}/server" ] || APPDEST="${APPDEST}/target"
+PANEL="${APPDEST}/server/panel.py"
+mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}" 2>/dev/null
+
+# 面板密码留空表示"不改"，避免设置页把已有密码清掉
+if [ -z "${wizard_panel_pwd:-}" ]; then
+    keep="--keep-pwd"
+else
+    keep=""
+fi
+
+# shellcheck disable=SC2086
+python3 "${PANEL}" apply \
+    --de tv \
+    --user "${wizard_user:-}" \
+    --root-login "${wizard_root_login:-0}" \
+    --audio "${wizard_audio:-1}" \
+    --autostart "${wizard_autostart:-0}" \
+    --stop-deps "${wizard_stop_deps:-1}" \
+    ${keep} \
+    --panel-pwd "${wizard_panel_pwd:-}" >/dev/null 2>"${TRIM_PKGVAR}/config.err"
+rc=$?
+if [ "${rc}" != "0" ]; then
+    err=$(tail -n3 "${TRIM_PKGVAR}/config.err" 2>/dev/null | tr '\n' ' ')
+    echo "保存配置失败：${err}" > "${TRIM_TEMP_LOGFILE}"
+    exit 1
+fi
+
+exit 0

@@ -1,0 +1,69 @@
+#!/bin/bash
+# 安装前检查：GPU、apt、磁盘、端口、桌面环境取值
+set -u
+
+fail() {
+    echo "$1" > "${TRIM_TEMP_LOGFILE}"
+    exit 1
+}
+
+[ "$(id -u)" = "0" ] || fail "飞牛TV桌面需要 root 权限安装系统软件包，当前权限不足。"
+
+command -v apt-get >/dev/null 2>&1 || fail "未找到 apt-get，无法安装桌面环境。"
+command -v python3 >/dev/null 2>&1 || fail "未找到 python3，无法运行配置面板。"
+
+# 图形输出能力：必须有 VGA/3D/Display 控制器
+if ! lspci 2>/dev/null | grep -Eiq '(VGA compatible controller|3D controller|Display controller)'; then
+    if [ ! -e /dev/dri/card0 ] && [ ! -e /dev/dri/card1 ]; then
+        fail "未检测到可用的显示适配器（无 VGA/3D 控制器且无 /dev/dri 设备），无法安装桌面环境。"
+    fi
+fi
+
+# 磁盘空间：系统分区至少 3GB
+avail_kb=$(df -Pk / | awk 'NR==2{print $4}')
+if [ "${avail_kb:-0}" -lt 3145728 ]; then
+    fail "系统分区可用空间不足 3GB（当前 $((avail_kb / 1024))MB），请先清理空间。"
+fi
+
+# 端口占用
+port="${TRIM_SERVICE_PORT:-18620}"
+if ss -ltn 2>/dev/null | grep -q ":${port}[[:space:]]"; then
+    fail "端口 ${port} 已被占用，请更换面板端口后再安装。"
+fi
+
+# 只有 TV 桌面：老向导值（xfce/gnome/none）一律放行并按 tv 安装
+case "${wizard_de:-tv}" in
+    tv|xfce|gnome|none|"") ;;
+    *) fail "不支持的桌面环境：${wizard_de}（本应用只提供 TV 电视桌面）" ;;
+esac
+
+# 用户名格式
+if [ -n "${wizard_user:-}" ]; then
+    case "${wizard_user}" in
+        [a-z_]* ) ;;
+        * ) fail "用户名不合法：${wizard_user}（只允许小写字母、数字、下划线）" ;;
+    esac
+    id -u "${wizard_user}" >/dev/null 2>&1 \
+        || fail "系统中不存在用户：${wizard_user}"
+fi
+
+# 登录用户家目录必须归本人所有，否则 lightdm 写不了 ~/.Xauthority，
+# 会话秒死，表现为「登录后黑屏一下又弹回登录界面」。这里提前拦住。
+LOGIN_USER="${wizard_user:-}"
+if [ -z "${LOGIN_USER}" ]; then
+    LOGIN_USER=$(getent passwd | awk -F: '$3>=1000 && $3<65534 && $1!="nobody" {print $1; exit}')
+fi
+if [ -n "${LOGIN_USER}" ]; then
+    HOME_DIR=$(getent passwd "${LOGIN_USER}" | cut -d: -f6)
+    if [ -d "${HOME_DIR}" ]; then
+        H_UID=$(stat -c %u "${HOME_DIR}" 2>/dev/null)
+        U_UID=$(id -u "${LOGIN_USER}" 2>/dev/null)
+        if [ "${H_UID}" != "${U_UID}" ]; then
+            echo "用户 ${LOGIN_USER} 的家目录 ${HOME_DIR} 属主不是本人（uid ${H_UID} != ${U_UID}）。"
+            echo "这会导致图形登录无法写入 ~/.Xauthority，登录后黑屏并弹回登录界面。"
+            echo "安装时会自动修正；如需自行处理：chown ${LOGIN_USER} ${HOME_DIR}"
+        fi
+    fi
+fi
+
+exit 0
