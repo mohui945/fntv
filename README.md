@@ -22,7 +22,8 @@
 ## 安装
 
 图形界面：飞牛桌面 → 应用中心 → 设置 → 手动安装应用 → 选择
-`packages/fnos-tv-desktop_2.4.10_x86.fpk`（本仓库附带；也可用 `tools/build_fpk.sh` 自行构建）。
+[fnos-tv-desktop_2.4.10_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.1/fnos-tv-desktop_2.4.10_x86.fpk)
+（在 [Releases](https://github.com/mohui945/fntv/releases/tag/v0.0.1) 下载；也可用 `tools/build_fpk.sh` 自行构建）。
 
 命令行（向导字段必须用 `-e` 传入）：
 
@@ -45,8 +46,7 @@ app/bundle/           构建时下载的离线依赖 deb（不入库）
 test/tv/              单元测试与 e2e（Xvfb + openbox 真跑桌面）
 tools/                构建与部署脚本
 android-remote/       安卓遥控器 App 源码（Kotlin）
-packages/             配套 TV 应用的 fpk（音乐 / 光鸭 / 红果 / 夸克）
-apk/                  安卓遥控器成品 APK
+（安装包不放在仓库里，见下方「下载安装包」的 Releases 附件）
 ```
 
 ## 构建
@@ -102,18 +102,19 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 - 直播依赖自备的 m3u 源，源失效时播放页会提示并可换台。
 - 影视 / 相册的网页界面本身是鼠标导向，遥控器以方向键滚动与逐级返回为主。
 
-## 本仓库附带的安装包
+## 下载安装包
 
-`packages/` 与 `apk/` 是配套的 TV 应用与遥控器，均可直接下载安装（**只放成品包，不放它们的源码**）。
+所有安装包都挂在 [Releases → v0.0.1](https://github.com/mohui945/fntv/releases/tag/v0.0.1) 的附件里，
+仓库本身只放源码，不再提交二进制（避免仓库随每次发版无限膨胀）。
 
-| 文件 | 应用 | 版本 | 说明 |
+| 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| `packages/fnos-tv-desktop_2.4.10_x86.fpk` | 飞牛TV桌面（本体） | 2.4.10 | 电视桌面 + 面板 + 内置入口；对外首发 0.0.1 对应的就是这一版 |
-| `packages/fn-music-tv_1.1.18_x86.fpk` | 音乐TV | 1.1.18 | 音乐播放，对接 fnOS 音乐库 |
-| `packages/guangyapan-tv_2.9.2_x86.fpk` | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
-| `packages/fn-hongguo-tv_1.3.0_x86.fpk` | 红果短剧 TV | 1.3.0 | 短剧浏览与播放，应用中心网页设置页（`http://<NAS>:18632/`）可扫码登录 |
-| `packages/quarkdrive_1.13.24_x86.fpk` | 夸克网盘 | 1.13.24 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
-| `apk/fnos-tv-remote_0.3-m12_debug.apk` | 安卓遥控器 | 0.3-m12 | 手机当遥控器（debug 签名，安装时需允许未知来源） |
+| [fnos-tv-desktop_2.4.10_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.1/fnos-tv-desktop_2.4.10_x86.fpk) | 飞牛TV桌面（本体） | 2.4.10 | 电视桌面 + 面板 + 内置入口；对外首发 0.0.1 对应的就是这一版 |
+| [fn-music-tv_1.1.18_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.1/fn-music-tv_1.1.18_x86.fpk) | 音乐TV | 1.1.18 | 音乐播放，对接 fnOS 音乐库 |
+| [guangyapan-tv_2.9.2_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.1/guangyapan-tv_2.9.2_x86.fpk) | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
+| [fn-hongguo-tv_1.3.0_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.1/fn-hongguo-tv_1.3.0_x86.fpk) | 红果短剧 TV | 1.3.0 | 短剧浏览与播放，应用中心网页设置页（`http://<NAS>:18632/`）可扫码登录 |
+| [quarkdrive_1.13.24_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.1/quarkdrive_1.13.24_x86.fpk) | 夸克网盘 | 1.13.24 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
+| [fnos-tv-remote_0.3-m12_debug.apk](https://github.com/mohui945/fntv/releases/download/v0.0.1/fnos-tv-remote_0.3-m12_debug.apk) | 安卓遥控器 | 0.3-m12 | 手机当遥控器（debug 签名，安装时需允许未知来源） |
 
 安装方式同上：应用中心「手动安装应用」选对应的 `.fpk`。四个应用都依赖本仓库的 TV 桌面提供磁贴与焦点/返回约定，
 单独装也能用浏览器或应用中心入口打开。
