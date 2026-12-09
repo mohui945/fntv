@@ -1,0 +1,10 @@
+{
+  "server": "",
+  "token": "",
+  "username": "",
+  "password": "",
+  "device_name": "fnos-tv-native",
+  "quality": "auto",
+  "subtitle_language": "zh-CN",
+  "audio_language": "zh-CN"
+}

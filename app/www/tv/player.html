@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=1280, initial-scale=1.0, user-scalable=no">
+    <title>飞牛TV - 播放中</title>
+    <link rel="stylesheet" href="css/style.css?v=9">
+    <link rel="stylesheet" href="css/player.css?v=19">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+</head>
+<body>
+    <div class="tv-app player-app">
+        <!-- Video Container -->
+        <div class="video-container" id="videoContainer">
+            <video id="mainVideo" class="video-js" playsinline></video>
+
+            <!-- Video Overlay (shows when controls hidden) -->
+            <div class="video-overlay" id="videoOverlay">
+                <div class="overlay-center">
+                    <div class="overlay-info" id="overlayInfo">
+                        <div class="channel-name" id="overlayChannelName">频道名称</div>
+                        <div class="channel-time" id="overlayChannelTime">00:00 / 00:00</div>
+                    </div>
+                    <button class="btn-play-pause" id="btnOverlayPlay" title="播放/暂停">
+                        <i class="fas fa-play" id="overlayPlayIcon"></i>
+                    </button>
+                </div>
+                <div class="overlay-bottom">
+                    <div class="progress-container">
+                        <div class="progress-bar" id="progressBar">
+                            <div class="progress-filled" id="progressFilled"></div>
+                            <div class="progress-handle" id="progressHandle"></div>
+                        </div>
+                        <div class="progress-time">
+                            <span id="currentTime">00:00</span>
+                            <span id="durationTime">00:00</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Loading -->
+            <div class="video-loading" id="videoLoading">
+                <div class="loading-spinner"></div>
+                <div class="loading-text">加载中...</div>
+            </div>
+
+            <!-- Error -->
+            <div class="video-error" id="videoError" style="display:none;">
+                <i class="fas fa-exclamation-circle"></i>
+                <div class="error-text" id="errorText">加载失败</div>
+                <button class="btn-retry" id="btnRetry" title="重试">
+                    <i class="fas fa-rotate-left"></i> 重试
+                </button>
+            </div>
+
+            <!-- 当前时间（控制条隐藏也保留） -->
+            <div class="player-clock" id="playerClock">00:00</div>
+        </div>
+
+        <!-- Top Control Bar (shows when controls visible) -->
+        <div class="player-top-bar" id="playerTopBar" style="opacity:0;">
+            <div class="top-left">
+                <button class="btn-back" id="btnPlayerBack" title="返回">
+                    <i class="fas fa-arrow-left"></i>
+                </button>
+                <div class="channel-info">
+                    <div class="channel-name-large" id="playerChannelName">频道名称</div>
+                    <div class="channel-category" id="playerChannelCategory">直播</div>
+                </div>
+            </div>
+            <div class="top-right">
+                <button class="btn-source" id="btnSource" title="切换线路">
+                    <i class="fas fa-sync-alt"></i>
+                </button>
+                <button class="btn-fullscreen" id="btnFullscreen" title="全屏">
+                    <i class="fas fa-expand"></i>
+                </button>
+                <button class="btn-settings-player" id="btnChannels" title="频道列表">
+                    <i class="fas fa-list"></i>
+                </button>
+            </div>
+        </div>
+
+        <!-- Bottom Control Bar (shows when controls visible) -->
+        <div class="player-bottom-bar" id="playerBottomBar" style="opacity:0;">
+            <div class="bottom-left">
+                <button class="btn-play-pause" id="btnPlayPause" title="播放/暂停">
+                    <i class="fas fa-play" id="playIcon"></i>
+                </button>
+                <button class="btn-prev" id="btnPrev" title="上一频道">
+                    <i class="fas fa-step-backward"></i>
+                </button>
+                <button class="btn-next" id="btnNext" title="下一频道">
+                    <i class="fas fa-step-forward"></i>
+                </button>
+            </div>
+            <div class="bottom-center">
+                <!-- Progress bar is in overlay -->
+            </div>
+            <div class="bottom-right">
+                <button class="btn-volume" id="btnVolume" title="音量">
+                    <i class="fas fa-volume-up" id="volumeIcon"></i>
+                </button>
+                <div class="volume-slider" id="volumeSlider">
+                    <div class="volume-filled" id="volumeFilled"></div>
+                    <div class="volume-handle" id="volumeHandle"></div>
+                </div>
+                <button class="btn-settings-player" id="btnSettingsPlayer" title="播放设置">
+                    <i class="fas fa-cog"></i>
+                </button>
+            </div>
+        </div>
+
+        <!-- Channel List Sidebar (hidden by default) -->
+        <div class="channel-sidebar" id="channelSidebar" data-fnos-ui>
+            <div class="sidebar-header">
+                <h2>频道列表</h2>
+                <button class="btn-close-sidebar" id="btnCloseSidebar" title="关闭">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+            <div class="sidebar-channels" id="sidebarChannels">
+                <!-- 频道列表由JS生成 -->
+            </div>
+        </div>
+
+        <!-- Sidebar Overlay -->
+        <div class="sidebar-overlay" id="sidebarOverlay" style="display:none;"></div>
+
+        <!-- 播放设置侧栏（右键唤出） -->
+        <div class="settings-sidebar" id="settingsSidebar" data-fnos-ui>
+            <div class="sidebar-header">
+                <h2>播放设置</h2>
+                <button class="btn-close-sidebar" id="btnCloseSettingsSidebar" title="关闭">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+            <div class="settings-body" id="settingsBody">
+                <!-- 设置项由JS生成 -->
+            </div>
+            <div class="settings-tip">← → 调值，OK 切换</div>
+        </div>
+    </div>
+
+    <!-- hls.js：优先本地 vendor（断外网也能播），失败回退 CDN。
+         同步阻塞式加载（document.write 在解析期执行）——此前异步注入存在竞态：
+         player.js 的 loadVideo 可能在 Hls 就绪前执行，isHls 时 window.Hls 为
+         undefined 走原生 video 分支，m3u8 报 MEDIA_ERR_SRC_NOT_SUPPORTED。 -->
+    <script>document.write('<script src="vendor/hls.min.js"><\/script>');</script>
+    <script>
+        if (!window.Hls) {
+            document.write('<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js"><\/script>');
+        }
+    </script>
+    <script src="js/player.js?v=37"></script>
+</body>
+</html>

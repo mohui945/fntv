@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""fnOS 面板：自动登录 + 应用中心装/升级本地 fpk（一条命令，不用人在 Web UI 上点）
+
+用法:
+    python3 tools/fnos_web_install.py \
+        --fpk /vol1/1000/fnos-desktop-1.11.45.fpk \
+        --app fnos-desktop --version 1.11.45
+
+    # 换机器/换号
+    python3 tools/fnos_web_install.py --host laomi999.fnos.net \
+        --user mohui945 --password m810125228 ...
+
+## 为什么这么走
+
+浏览器能装，命令行不能：`fnos-cli app install-fpk` 对已装应用报 10236，
+`app update --package-type path` 报 10030，卸载又被 wizard 参数卡住。反过来，
+面板前端自己用的三个接口（download/task → update/task → update/status）是通的，
+只差一个登录态。所以这里借 Chrome 的 DevTools 协议（CDP）复用浏览器会话：
+登录过一次，profile 里就留着 entry-token，以后每次都是「已登录」。
+
+## 前置
+
+- Chrome 带 `--remote-debugging-port=9222` 在跑（豆包云主机默认如此；
+  普通桌面机可 `chrome --remote-debugging-port=9222 --user-data-dir=/tmp/fnos-web`）。
+- 装了 `websocket-client`（`pip install websocket-client`）。
+- fpk 已经在这台 fnOS 机器上（脚本按**面板视角的绝对路径**传，不是本机路径）。
+
+## 登录
+
+`/app/login` 对未认证请求一律回 `{"msg":"invalid token"}`，`/app/ticket` 只收
+`{"ticket": "<一次性的 44 字符 base64>"}`——账号密码那条 POST 在浏览器里抓不到
+（不是 fetch/XHR 发出的，window 钩子记录为空，CDP 也只看到 /app/ticket）。
+所以干脆不猜接口：直接驱动页面填表点登录，让前端自己去发它该发的请求。
+"""
+import argparse
+import json
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CDP = "http://127.0.0.1:9222"
+
+
+def http_json(url):
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return json.load(r)
+
+
+class CDPClient:
+    def __init__(self, ws):
+        self.ws = ws
+        self.mid = 0
+
+    def send(self, method, params=None, timeout=20):
+        self.mid += 1
+        mid = self.mid
+        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                msg = json.loads(self.ws.recv())
+            except Exception:
+                return None
+            if msg.get("id") == mid:
+                return msg
+        return None
+
+    def eval(self, expr, timeout=20):
+        r = self.send("Runtime.evaluate",
+                      {"expression": expr, "returnByValue": True, "awaitPromise": True},
+                      timeout=timeout)
+        try:
+            return r["result"]["result"].get("value")
+        except Exception:
+            return None
+
+
+def pick_target(host):
+    pages = [t for t in http_json(CDP + "/json") if t["type"] == "page"]
+    for t in pages:
+        if host in (t.get("url") or ""):
+            return t
+    u = "https://%s/" % host
+    t = http_json(CDP + "/json/new?" + urllib.parse.quote(u, safe=":/?=&"))
+    time.sleep(2)
+    return t
+
+
+def is_logged_in(c):
+    v = c.eval("""(function(){
+        var m=(document.cookie||'').split('; ');
+        for(var i=0;i<m.length;i++){ if(m[i].indexOf('entry-token=')===0) return m[i].length>20; }
+        return false;
+    })()""")
+    return bool(v)
+
+
+def do_login(c, host, user, pwd):
+    """在登录页填表点登录。React 受控输入要用原生 setter 才会更新 state。"""
+    c.send("Page.navigate", {"url": "https://%s/login" % host})
+    time.sleep(4)
+    js = """(function(){
+      function setv(el,v){
+        var s=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;
+        s.call(el,v);
+        el.dispatchEvent(new Event('input',{bubbles:true}));
+        el.dispatchEvent(new Event('change',{bubbles:true}));
+      }
+      var ins=document.querySelectorAll('input');
+      if(ins.length<2) return 'noinputs:'+ins.length;
+      setv(ins[0], %s);
+      setv(ins[1], %s);
+      var bs=[].slice.call(document.querySelectorAll('button'));
+      for(var i=0;i<bs.length;i++){
+        if(bs[i].innerText.replace(/\\s/g,'').indexOf('登录')>=0){ bs[i].click(); return 'clicked'; }
+      }
+      return 'nobtn';
+    })()""" % (json.dumps(user), json.dumps(pwd))
+    print("login ->", c.eval(js))
+    for _ in range(20):
+        time.sleep(0.6)
+        if is_logged_in(c):
+            return True
+    return is_logged_in(c)
+
+
+POST_HELPER = """function __post(url, body){
+  var x = new XMLHttpRequest();
+  x.open('POST', url, false);
+  x.setRequestHeader('Content-Type','application/json');
+  x.send(JSON.stringify(body));
+  return x.responseText;
+}"""
+
+
+def api(c, url, body):
+    expr = "(function(){ %s return __post(%s, %s); })()" % (
+        POST_HELPER, json.dumps(url), json.dumps(body))
+    out = c.eval(expr)
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"raw": out}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="laomi999.fnos.net", help="面板域名（FN Connect 或局域网 IP:端口）")
+    ap.add_argument("--user", default="mohui945")
+    ap.add_argument("--password", default="m810125228")
+    ap.add_argument("--fpk", required=True, help="fpk 在 fnOS 机器上的绝对路径")
+    ap.add_argument("--app", required=True, help="应用名，如 fnos-desktop")
+    ap.add_argument("--version", required=True, help="包里 manifest 的版本号")
+    ap.add_argument("--wizard-de", default="tv", help="安装向导选桌面环境")
+    a = ap.parse_args()
+
+    import websocket
+    tgt = pick_target(a.host)
+    ws = websocket.create_connection(tgt["webSocketDebuggerUrl"], timeout=20,
+                                     suppress_origin=True)
+    c = CDPClient(ws)
+    c.send("Page.enable")
+    c.send("Runtime.enable")
+
+    if is_logged_in(c):
+        print("已登录（复用浏览器会话）")
+    else:
+        print("没有登录态，自动登录…")
+        if not do_login(c, a.host, a.user, a.password):
+            print("登录失败：检查账号密码 / 面板是否可达", file=sys.stderr)
+            return 2
+        print("登录成功")
+
+    base = "https://%s" % a.host
+
+    r1 = api(c, base + "/app-center/v1/download/task",
+             {"packageSourceType": "file", "path": a.fpk})
+    print("download/task ->", r1)
+    if r1.get("code") != 0:
+        return 3
+
+    wizard = [
+        {"key": "wizard_de", "value": a.wizard_de},
+        {"key": "wizard_ime", "value": "true"},
+        {"key": "wizard_audio", "value": "true"},
+        {"key": "wizard_autostart", "value": "true"},
+        {"key": "wizard_stop_deps", "value": "true"},
+        {"key": "wizard_user", "value": ""},
+        {"key": "wizard_root_login", "value": "false"},
+        {"key": "wizard_panel_pwd", "value": ""},
+    ]
+    r2 = api(c, base + "/app-center/v1/update/task",
+             {"appName": a.app,
+              "packageType": "path",
+              "updateVersion": a.version,
+              "path": a.fpk,
+              "systemParameters": {"immediateStart": True},
+              "customParameters": wizard})
+    print("update/task ->", r2)
+    if r2.get("code") != 0:
+        return 4
+    tid = r2["data"]["taskId"]
+
+    # status: 0/1 = 跑, 2 = 成功, 5 = 任务过期清理, 其他 = 失败
+    last = None
+    for i in range(60):
+        time.sleep(3)
+        st = api(c, base + "/app-center/v1/update/status", {"taskId": tid}) or {}
+        d = st.get("data") or {}
+        cur = (d.get("progress"), d.get("status"))
+        if cur != last:
+            print("  [%3ds] progress=%s status=%s" % ((i + 1) * 3, cur[0], cur[1]))
+            last = cur
+        if d.get("status") == 2:
+            print("安装完成：%s %s" % (a.app, a.version))
+            return 0
+        if d.get("status") not in (0, 1, None):
+            print("异常状态：", st, file=sys.stderr)
+            return 5
+    print("超时未完成", file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main())

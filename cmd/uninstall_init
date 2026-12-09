@@ -1,0 +1,260 @@
+#!/bin/bash
+# 卸载前：应用文件还在，这是执行「彻底卸载」的唯一可靠时机。
+#
+# 为什么必须放这里：卸载流程是 uninstall_init → 应用中心删除 /var/apps/<app>
+# → uninstall_callback。到 uninstall_callback 阶段 panel.py 已被删除。
+#
+# 为什么 runner 必须自包含：不能把卸载逻辑委托给 ${TRIM_APPDEST}/server/panel.py。
+# setsid 后台启动 ≠ 已被加载，shell 调度有延迟，实际 exec python 时文件常已被删，
+# 结果是 "can't open file ... panel.py: No such file or directory"，
+# 表现为选了「彻底卸载」但桌面包纹丝不动。
+# 所以在 uninstall_init 阶段就把包列表读出来固化进 runner，运行期零依赖。
+#
+# 耗时可达数分钟，不能阻塞卸载向导，故 setsid 后台执行。
+set -u
+
+PANEL="${TRIM_APPDEST}/server/panel.py"
+STATE_DIR="/var/lib/fnos-desktop"
+RUNNER="/usr/local/bin/fnos-desktop-purge"
+LOG="${STATE_DIR}/purge.log"
+mkdir -p "${STATE_DIR}" 2>/dev/null
+
+log() { echo "$(date '+%F %T') - $1" >> "${LOG}" 2>/dev/null; }
+
+log "卸载开始，purge=${wizard_purge:-keep}"
+
+# 固化当前桌面类型：卸载回调阶段 ${TRIM_PKGETC} 可能已被应用中心删掉，
+# 那时读不到 de=tv，保留模式下就不会回退会话，TV 用户登录直接黑屏。
+if [ -f "${TRIM_PKGETC}/desktop.conf" ]; then
+    sed -n 's/^de=//p' "${TRIM_PKGETC}/desktop.conf" 2>/dev/null \
+        | head -1 > "${STATE_DIR}/de.txt" 2>/dev/null
+fi
+
+# 开机启动画面是本应用做的系统级改动：主题目录 + /etc/plymouth/plymouthd.conf
+# 里的 Theme= + plymouth-quit 的 drop-in。卸载时必须还原，否则应用都卸了，
+# 开机还是我们的 logo；更糟的是主题目录一旦随后清掉，Theme 指向一个不存在的
+# 主题，plymouth 找不到就一路黑屏过去，看起来像机器坏了。
+#
+# 还原要重建 initramfs（一分钟），不能挡住卸载向导；又因为 uninstall_callback
+# 阶段应用目录已被删除，不能靠 panel.py。所以在这里生成一个自包含的还原器：
+# 两条卸载路径（保留桌面 / 彻底卸载）都只调它，逻辑只有一份。
+SPLASH_RESTORE="${STATE_DIR}/restore-boot-splash"
+cat > "${SPLASH_RESTORE}" <<'SPLASH_EOF'
+#!/bin/bash
+# fnos-desktop 启动画面还原器（由 uninstall_init 生成，Zero 外部依赖）
+set -u
+STATE_DIR="/var/lib/fnos-desktop"
+LOG="${STATE_DIR}/purge.log"
+log() { echo "$(date '+%F %T') - $1" >> "${LOG}" 2>/dev/null; }
+
+bak="${STATE_DIR}/plymouth-theme.bak"
+theme="portrait"
+[ -f "${bak}" ] && theme=$(head -1 "${bak}" 2>/dev/null)
+[ -n "${theme}" ] || theme="portrait"
+
+if [ -d /usr/share/plymouth/themes/fnos-tv ] \
+   || grep -qs '^Theme=fnos-tv' /etc/plymouth/plymouthd.conf; then
+    log "还原开机启动画面为 ${theme}"
+    rm -rf /usr/share/plymouth/themes/fnos-tv 2>/dev/null
+    rm -f /etc/systemd/system/plymouth-quit.service.d/fnos-tv.conf 2>/dev/null
+    rmdir /etc/systemd/system/plymouth-quit.service.d 2>/dev/null
+    systemctl daemon-reload >/dev/null 2>&1
+    if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+        if plymouth-set-default-theme "${theme}" -R >>"${LOG}" 2>&1; then
+            log "启动画面已还原（initramfs 已重建）"
+        else
+            log "启动画面还原未能重建 initramfs（主题已切回 ${theme}）"
+        fi
+    elif [ -f /etc/plymouth/plymouthd.conf ]; then
+        sed -i "s/^Theme=.*/Theme=${theme}/" /etc/plymouth/plymouthd.conf 2>/dev/null
+        log "启动画面已还原（没有 plymouth-set-default-theme，只改了配置）"
+    fi
+    rm -f "${bak}" 2>/dev/null
+else
+    log "没有需要还原的启动画面"
+fi
+
+rm -f "${STATE_DIR}/restore-boot-splash" 2>/dev/null
+SPLASH_EOF
+chmod +x "${SPLASH_RESTORE}" 2>/dev/null
+
+if [ "${wizard_purge:-keep}" != "purge" ]; then
+    log "选择保留桌面：只关闭开机自启，不删除任何系统包"
+    # 保不保留桌面，启动画面都该跟着应用一起走：卸载向导不能等 initramfs，
+    # 所以脱离终端后台跑，日志仍然进 purge.log。
+    setsid flock -w 900 "${STATE_DIR}/plymouth.lock" \
+        "${SPLASH_RESTORE}" >>"${LOG}" 2>&1 &
+    if [ -f "${PANEL}" ]; then
+        python3 "${PANEL}" autostart --enable 0 >> "${LOG}" 2>&1
+    else
+        systemctl disable lightdm >/dev/null 2>&1
+        systemctl set-default multi-user.target >/dev/null 2>&1
+    fi
+    exit 0
+fi
+
+# ---- 彻底卸载 ----
+# 1) 现在就把包列表固化下来（此刻 panel.py 还在，是唯一能读到配置的时机）
+PKGS=""
+DESKTOP_USER=""
+if [ -f "${PANEL}" ]; then
+    PKGS=$(python3 "${PANEL}" purge-plan 2>/dev/null | tr '\n' ' ')
+    DESKTOP_USER=$(python3 "${PANEL}" purge-plan-user 2>/dev/null)
+fi
+# 1.11.72：x11vnc 改成了面板里的可选件，只有用户勾选过才由本应用启用。
+# 卸载时按同一份配置收尾；没勾选的机器一律不碰（可能是 fnOS 自己的远程桌面）。
+VNC_MANAGED="0"
+WEBVNC_MANAGED="0"
+if [ -f "${TRIM_PKGETC}/desktop.conf" ]; then
+    _vnc=$(sed -n 's/^vnc=//p' "${TRIM_PKGETC}/desktop.conf" 2>/dev/null | head -1)
+    [ "${_vnc}" = "1" ] && VNC_MANAGED="1"
+    _wv=$(sed -n 's/^webvnc=//p' "${TRIM_PKGETC}/desktop.conf" 2>/dev/null | head -1)
+    [ "${_wv}" = "1" ] && WEBVNC_MANAGED="1"
+fi
+# BUG-1 修复（双保险，panel.py purge-plan-user 已做同款白名单）：
+# 下面两个值会被未转义插进 root heredoc，只允许合法字符——
+# 用户名必须匹配系统用户名规则，包名只留 Debian 包名字符，其余一律置空/剔除。
+if ! printf '%s' "${DESKTOP_USER}" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$'; then
+    DESKTOP_USER=""
+fi
+PKGS=$(printf '%s' "${PKGS}" | tr -cd 'a-zA-Z0-9.+- ')
+if [ -z "${PKGS}" ]; then
+    # 兜底：配置读不到就写死全量清单，宁可多卸也不要什么都不卸
+    PKGS="xfce4 xfce4-goodies fcitx5 fcitx5-chinese-addons fcitx5-pinyin \
+fcitx5-config-qt fcitx5-frontend-gtk3 fcitx5-frontend-qt5 \
+fonts-wqy-microhei fonts-wqy-zenhei pulseaudio pavucontrol alsa-utils firefox-esr \
+lxde lxde-core lxde-common lxpanel lxsession pcmanfm openbox lxpolkit lxrandr lxscreenshot \
+lxde-icon-theme lxde-settings-daemon \
+lightdm lightdm-gtk-greeter liblightdm-gobject-1-0 \
+lxqt-core lxqt-panel lxqt-session lxqt-config lxqt-sudo qterminal pcmanfm-qt \
+plasma-workspace plasma-workspace-wayland plasma-workspace-common plasma-desktop \
+kwin-x11 kwin-common sddm-theme-breeze sddm-theme-debian-breeze \
+xdg-desktop-portal-kde systemsettings kde-config-sddm \
+gnome-session gnome-shell gnome-control-center \
+mate-desktop-environment mate-desktop-environment-core mate-desktop-environment-extras \
+kde-plasma-desktop gnome-core gnome-shell task-gnome-desktop \
+gnome-colors gnome-disk-utility gnome-system-tools \
+python3-pyqt6 python3-pyqt6.qtwebengine python3-pyqt6.qtqml python3-pyqt6.qtwebchannel unclutter xdotool \
+xfwm4 xfdesktop4 xfce4-panel xfce4-session xfce4-settings xfce4-terminal \
+xfce4-notifyd xfce4-helpers xfce4-appfinder thunar thunar-data thunar-volman"
+fi
+log "待卸载软件包：${PKGS}"
+log "登录用户：${DESKTOP_USER:-未记录}"
+
+# 2) 生成完全自包含的执行器，运行期不再依赖应用目录
+cat > "${RUNNER}" <<RUNNER_EOF
+#!/bin/bash
+# fnos-desktop 彻底卸载执行器（由 uninstall_init 生成，零外部依赖）
+set -u
+LOG="/var/lib/fnos-desktop/purge.log"
+STATE_DIR="/var/lib/fnos-desktop"
+log() { echo "\$(date '+%F %T') - \$1" >> "\${LOG}" 2>/dev/null; }
+export DEBIAN_FRONTEND=noninteractive
+
+PKGS="${PKGS}"
+DESKTOP_USER="${DESKTOP_USER}"
+SPLASH_RESTORE="${SPLASH_RESTORE}"
+
+log "=== 彻底卸载开始 ==="
+# 先还原开机启动画面（自包含还原器，应用目录删了也能跑）。放在装包之前，
+# 卸载中途失败也不会留下「应用没了、开机 logo 还是它的」这种半截状态。
+if [ -x "\${SPLASH_RESTORE}" ]; then
+    flock -w 900 "\${STATE_DIR}/plymouth.lock" "\${SPLASH_RESTORE}" >>"\${LOG}" 2>&1
+else
+    log "警告：启动画面还原器缺失，开机主题可能仍指向 fnos-tv"
+fi
+
+# 先关闭图形，避免卸载过程中有会话占用文件
+systemctl disable lightdm >/dev/null 2>&1
+systemctl set-default multi-user.target >/dev/null 2>&1
+loginctl terminate-seat seat0 >/dev/null 2>&1
+systemctl stop lightdm >/dev/null 2>&1
+if [ "${WEBVNC_MANAGED}" = "1" ]; then
+  systemctl disable fnos-desktop-novnc.service >/dev/null 2>&1
+  systemctl stop fnos-desktop-novnc.service >/dev/null 2>&1
+  rm -f /etc/systemd/system/fnos-desktop-novnc.service
+  log "已停用并移除 noVNC 桥（本应用勾选启用的浏览器访问）"
+fi
+if [ "${VNC_MANAGED}" = "1" ]; then
+  systemctl disable x11vnc.service >/dev/null 2>&1
+  systemctl stop x11vnc.service >/dev/null 2>&1
+  log "已停用 x11vnc（本应用勾选启用的远程桌面）"
+fi
+rm -f /etc/lightdm/lightdm.conf.d/90-fnos-desktop.conf 2>/dev/null
+rm -f /etc/systemd/system/lightdm.service.d/10-fnos-desktop.conf 2>/dev/null
+systemctl daemon-reload >/dev/null 2>&1
+rm -f /etc/profile.d/fnos-desktop-ime.sh /etc/profile.d/fnos-desktop-xdg.sh /usr/local/bin/fnos-desktop-audio-fix.sh 2>/dev/null
+rm -f /usr/local/bin/fnos-tv-launcher /usr/local/bin/tv_native.js /usr/local/bin/tv_player_remote.js /usr/local/bin/fnos-tv-session /usr/share/xsessions/fnos-tv.desktop /var/apps/fnos-desktop/etc/tv_apps.json 2>/dev/null
+
+# 清理本应用写进用户家目录的文件。
+# 实测卸载后它们仍留在盘上：.xsessionrc / .xinputrc 内容全是本应用生成的
+# 桌面环境变量与输入法配置，桌面都卸了还留着它们，会让用户重装别的桌面时
+# 继续套用已经不存在的输入法配置。
+# 只删本应用自己生成的文件，用户的个人配置（~/.config 下的桌面设置）保留。
+DESKTOP_USER="\${DESKTOP_USER:-}"
+if [ -n "\${DESKTOP_USER}" ]; then
+    UHOME="\$(getent passwd "\${DESKTOP_USER}" 2>/dev/null | cut -d: -f6)"
+    if [ -n "\${UHOME}" ] && [ -d "\${UHOME}" ]; then
+        for f in .xsessionrc .xinputrc .local/share/applications/mimeapps.list; do
+            if [ -e "\${UHOME}/\${f}" ]; then
+                rm -f "\${UHOME}/\${f}" 2>/dev/null && log "清理用户文件 \${UHOME}/\${f}"
+            fi
+        done
+    fi
+fi
+
+log "--- purge 元包 ---"
+for p in \${PKGS}; do
+    if dpkg -l "\$p" 2>/dev/null | grep -q "^ii"; then
+        log "purge \$p"
+        apt-get purge -y "\$p" >/dev/null 2>&1
+    fi
+done
+
+# 元包卸掉后，其依赖仍被标记为「自动安装」；单次 autoremove 只解锁一层，
+# 必须循环到不再有 Remv/Purg 为止，否则会剩一地残渣。
+# 另有部分包被 apt 记为「手动安装」（如 xfce4-session），autoremove 直接跳过，
+# 故先显式 purge 掉桌面系列包，再做多轮 autoremove。
+log "--- 显式清理桌面系列残留（autoremove 不会碰手动安装的包）---"
+BROKEN=\$(dpkg-query -f='\${binary:Package} \${db:Status-Status}\n' -W 2>/dev/null \
+        | awk '\$2=="installed"{print \$1}' \
+        | grep -iE '^(xfce|thunar|xarchiver|midori|ristretto|lxde|lxpanel|lxsession|pcmanfm|openbox|lxqt|kde|plasma|kwin|kf5|libkf5|gnome-shell|gnome-session|gnome-core|mate-|marco|caja|python3-pyqt6|libqt6webengine|qt6-)')
+if [ -n "\${BROKEN}" ]; then
+    log "显式卸载：\${BROKEN}"
+    apt-get purge -y \${BROKEN} >/dev/null 2>&1
+fi
+
+log "--- 多轮 autoremove ---"
+for i in 1 2 3 4 5 6; do
+    apt-get autoremove -y --purge >/dev/null 2>&1
+    LEFT=\$(dpkg-query -f='\${binary:Package} \${db:Status-Status}\n' -W 2>/dev/null \
+           | awk '\$2=="installed"{print \$1}' | grep -icE '^(xfce|thunar|xarchiver|midori|ristretto|lxde|lxpanel|lxsession|pcmanfm|openbox|lxqt|kde|plasma|kwin|kf5|libkf5|gnome-shell|gnome-session|gnome-core|mate-|marco|caja)')
+    log "autoremove 第 \${i} 轮后，桌面相关残留包数：\${LEFT}"
+    [ "\${LEFT}" = "0" ] && break
+done
+
+LEFT=\$(dpkg-query -f='\${binary:Package} \${db:Status-Status}\n' -W 2>/dev/null \
+       | awk '\$2=="installed"{print \$1}' | grep -iE '^(xfce|thunar|xarchiver|midori|ristretto|lxde|lxpanel|lxsession|pcmanfm|openbox|lxqt|kde|plasma|kwin|kf5|libkf5|gnome-shell|gnome-session|gnome-core|mate-|marco|caja|python3-pyqt6|libqt6webengine|qt6-)')
+if [ -n "\${LEFT}" ]; then
+    log "警告：仍有残留：\${LEFT}"
+    echo "\${LEFT}" > "\${STATE_DIR}/purge_leftover.txt"
+else
+    log "桌面相关软件包已全部卸载"
+    rm -f "\${STATE_DIR}/purge_leftover.txt"
+fi
+
+log "=== 彻底卸载结束 ==="
+echo 0 > "\${STATE_DIR}/purge.rc"
+rm -f "\${STATE_DIR}/purge.pending"
+# 执行器自删：uninstall_callback 不再删它（避免「尚未 exec 就被删」的竞态）。
+# bash 已把本脚本读入/打开，删除自身文件不影响当前进程继续执行。
+rm -f /usr/local/bin/fnos-desktop-purge 2>/dev/null
+RUNNER_EOF
+chmod +x "${RUNNER}" 2>/dev/null
+
+# 3) setsid 启动：脱离应用中心的终端与会话，删目录/杀会话都不影响
+setsid "${RUNNER}" >/dev/null 2>&1 &
+touch "${STATE_DIR}/purge.pending" 2>/dev/null
+
+log "已在后台启动彻底卸载（runner=${RUNNER}），进度见 ${LOG}"
+exit 0

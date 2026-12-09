@@ -1,0 +1,54 @@
+[
+    {
+        "stepTitle": "电视桌面安装向导",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "本应用只提供 fnos TV 电视桌面（遥控器操作）。安装会通过 apt 把 X 服务、lightdm、openbox 与 Qt6 WebEngine 装到系统分区，依赖随包附带，断网也能装完；期间 NAS 的文件与网络服务不受影响。"
+            },
+            {
+                "type": "text",
+                "field": "wizard_user",
+                "label": "桌面登录用户名（留空自动选第一个普通用户）",
+                "initValue": "",
+                "rules": [
+                    {
+                        "pattern": "^$|^[a-z_][a-z0-9_-]{0,31}$",
+                        "message": "用户名为小写字母/数字/下划线，1～32 位，或留空"
+                    }
+                ]
+            },
+            {
+                "type": "switch",
+                "field": "wizard_root_login",
+                "label": "允许 root 直接登录图形界面（不建议）",
+                "initValue": "false"
+            },
+            {
+                "type": "switch",
+                "field": "wizard_audio",
+                "label": "开启桌面声音（PulseAudio + 音量控制面板）",
+                "initValue": "true"
+            },
+            {
+                "type": "switch",
+                "field": "wizard_autostart",
+                "label": "开机自动启动桌面（安装完成后立即进入，建议保持开启）",
+                "initValue": "true"
+            },
+            {
+                "type": "switch",
+                "field": "wizard_stop_deps",
+                "label": "关闭桌面时一并停用依赖桌面的服务",
+                "initValue": "true"
+            },
+            {
+                "type": "password",
+                "field": "wizard_panel_pwd",
+                "label": "面板访问密码（可留空，留空则局域网内免密访问）",
+                "initValue": "",
+                "helpText": "留空＝局域网内免密访问。填了密码后，从飞牛桌面点开图标会先出现登录页，输入一次密码后 30 天内免登录。密码不会回显，只能重新填写。"
+            }
+        ]
+    }
+]

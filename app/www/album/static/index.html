@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>相册</title>
+<link rel="stylesheet" href="/css/app.css?v=6">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <h1 id="title">相册</h1>
+    <div id="meta"></div>
+  </header>
+  <main id="scroller"><div id="timeline"></div></main>
+  <div id="hint">按 OK 查看 · 方向键浏览 · 返回键退出</div>
+  <div id="empty" class="hidden"><div class="big">相册是空的</div><div class="sub">没有找到照片</div></div>
+  <div id="error" class="hidden"><div class="big">无法读取相册</div><div class="sub" id="errorSub"></div></div>
+  <div id="loading"><div class="spinner"></div><div id="loadingText"></div></div>
+  <div id="viewer" class="hidden">
+    <img id="viewerImg" alt="">
+    <div id="viewerInfo" class="hidden"></div>
+    <div id="viewerNav"></div>
+  </div>
+</div>
+<script src="/js/app.js?v=9"></script>
+<script src="/js/login.js?v=8"></script>
+</body>
+</html>

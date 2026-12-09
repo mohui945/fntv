@@ -1,0 +1,14 @@
+{
+    ".url": {
+        "fnos-desktop.Application": {
+            "title": "飞牛TV桌面",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "http",
+            "port": "18620",
+            "url": "/",
+            "allUsers": false,
+            "control": { "accessPerm": "editable" }
+        }
+    }
+}

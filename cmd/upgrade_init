@@ -1,0 +1,8 @@
+#!/bin/bash
+# 升级前：备份现有配置，便于回滚（幂等）
+set -u
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
+if [ -f "${TRIM_PKGETC}/desktop.conf" ]; then
+    cp -f "${TRIM_PKGETC}/desktop.conf" "${TRIM_PKGVAR}/desktop.conf.bak" 2>/dev/null
+fi
+exit 0

@@ -1,0 +1,16 @@
+android-remote/.gradle/
+android-remote/app/build/
+android-remote/build/
+android-remote/local.properties
+*.apk
+__pycache__/
+*.pyc
+.kotlin/
+*.fpk
+# 语音资源只留必要的那一份（Vosk 中文小模型 66MB + vosk/srt/tqdm/cffi）。
+# SenseVoice（228MB 模型 + 44MB sherpa 推理库）已从精简版下线，别再加回来：
+# 它撑爆 GitHub 单文件限制，也只有在 J3455 上快一点。
+
+# 发布仓库要挂成品包：放行 packages/ 与 apk/（其余 *.fpk / *.apk 仍然忽略）
+!/packages/**/*.fpk
+!/apk/*.apk

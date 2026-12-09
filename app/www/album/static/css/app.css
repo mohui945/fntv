@@ -1,0 +1,174 @@
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #0f1a21; }
+body {
+  font-family: "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", sans-serif;
+  color: #eaf2f6;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#app { position: relative; width: 100%; height: 100%; }
+
+/* ---------- 顶栏 ---------- */
+#topbar {
+  position: absolute; top: 0; left: 0; right: 0; height: 104px;
+  display: flex; align-items: center; gap: 24px;
+  padding: 0 64px;
+  /* 实体底：内容滚到顶栏下面时不能透出来（隔离带） */
+  background: #0f1a21;
+  border-bottom: 1px solid rgba(255,255,255,.05);
+  z-index: 5;
+}
+#title { font-size: 40px; font-weight: 600; letter-spacing: 1px; }
+#meta { font-size: 22px; color: #8fa8b8; }
+
+/* ---------- 时间线 ---------- */
+#scroller {
+  position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+  overflow-y: auto; overflow-x: hidden;
+  padding: 128px 64px 120px;
+  scrollbar-width: none;
+}
+#scroller::-webkit-scrollbar { display: none; }
+
+.day { margin-bottom: 44px; }
+.day-head {
+  display: flex; align-items: baseline; gap: 16px;
+  font-size: 28px; font-weight: 600; color: #d7e6ee;
+  margin: 0 0 20px 4px;
+}
+.day-head .weekday { font-size: 20px; font-weight: 400; color: #7d95a5; }
+.day-head .count { font-size: 20px; font-weight: 400; color: #5f7686; margin-left: auto; }
+
+.row { display: grid; grid-template-columns: repeat(var(--cols, 6), 1fr); gap: 20px; }
+
+.tile {
+  scroll-margin-top: 150px;
+  scroll-margin-bottom: 130px;
+  position: relative;
+  width: 100%; height: auto; aspect-ratio: 1 / 1;
+  border-radius: 18px;
+  overflow: hidden;
+  background: rgba(255,255,255,.06);
+  flex: 0 0 auto;
+  transform: scale(1);
+  transition: transform .12s ease, box-shadow .12s ease;
+  outline: 4px solid transparent;
+  outline-offset: 0;
+}
+.tile img {
+  width: 100%; height: 100%; object-fit: cover; display: block;
+  background: rgba(255,255,255,.04);
+}
+.tile .badge {
+  position: absolute; left: 10px; bottom: 8px;
+  font-size: 16px; color: #fff;
+  text-shadow: 0 1px 4px rgba(0,0,0,.85);
+}
+.tile.focused {
+  outline-color: #4aa3ff;
+  transform: scale(1.06);
+  box-shadow: 0 10px 40px rgba(74,163,255,.45);
+  z-index: 2;
+}
+
+/* ---------- 提示 / 状态 ---------- */
+#hint {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: 24px;
+  padding: 10px 26px; border-radius: 999px;
+  background: rgba(8,14,19,.82);
+  text-align: center; font-size: 19px; color: #7f97a8;
+  z-index: 5; pointer-events: none; white-space: nowrap;
+}
+#empty, #error {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 14px; z-index: 6;
+  background: rgba(15,26,33,.92);
+}
+#empty .big, #error .big { font-size: 36px; font-weight: 600; }
+#empty .sub, #error .sub { font-size: 22px; color: #8fa8b8; }
+
+#loading {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 22px;
+  z-index: 7; background: #0f1a21;
+}
+#loadingText { font-size: 24px; color: #8fa8b8; min-height: 32px; }
+.spinner {
+  width: 56px; height: 56px; border-radius: 50%;
+  border: 5px solid rgba(255,255,255,.15); border-top-color: #4aa3ff;
+  animation: spin .9s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- 大图 ---------- */
+#viewer {
+  position: absolute; inset: 0; z-index: 20;
+  background: #05090c;
+  display: flex; align-items: center; justify-content: center;
+}
+#viewerImg { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+#viewerInfo {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  padding: 28px 64px;
+  background: linear-gradient(0deg, rgba(5,9,12,.94), rgba(5,9,12,0));
+  font-size: 24px; color: #dbe8ef; display: flex; gap: 28px; align-items: baseline;
+}
+#viewerInfo .dim { color: #7d95a5; font-size: 20px; }
+#viewerNav {
+  position: absolute; top: 32px; right: 48px; font-size: 22px; color: #9db4c4;
+}
+.hidden { display: none !important; }
+.tile.noimg { display: flex; align-items: center; justify-content: center; }
+.tile.noimg::after { content: ""; width: 46px; height: 46px; border-radius: 10px; background: rgba(255,255,255,.14); }
+
+/* ---------- 登录面板 ---------- */
+/* 注意：TV 视图的 CSS 视口是 1280x720（物理 1920x1080，缩放 1.5），
+   整块面板必须压进 720 高，否则上下会被截掉。 */
+.lg-overlay {
+  position: absolute; inset: 0; z-index: 40;
+  background: radial-gradient(120% 90% at 50% 0%, #1d3442 0%, #0d161d 65%, #080f14 100%);
+  display: flex; align-items: center; justify-content: center;
+}
+.lg-box {
+  width: 1020px; max-width: 94%; max-height: 96%;
+  padding: 26px 40px 22px;
+  border-radius: 22px;
+  background: rgba(255, 255, 255, .045);
+  border: 1px solid rgba(255, 255, 255, .08);
+  box-shadow: 0 26px 70px rgba(0, 0, 0, .45);
+}
+.lg-title { font-size: 30px; font-weight: 600; letter-spacing: 1px; }
+.lg-sub { margin-top: 4px; font-size: 17px; color: #7f97a8; }
+.lg-row { display: flex; gap: 10px; margin-top: 9px; justify-content: center; }
+.lg-row-field { margin-top: 12px; }
+.lg-field {
+  flex: 1; display: flex; align-items: center; gap: 16px;
+  padding: 9px 20px; border-radius: 13px;
+  background: rgba(255, 255, 255, .06);
+  border: 3px solid transparent;
+  font-size: 23px;
+}
+.lg-field-label { color: #8da6b6; font-size: 18px; min-width: 76px; }
+.lg-field-value { color: #eaf2f6; letter-spacing: 1px; }
+.lg-placeholder { color: #566b7a; }
+.lg-key {
+  min-width: 62px; height: 56px; padding: 0 12px;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .07);
+  border: 3px solid transparent;
+  font-size: 22px; color: #dfeaf1;
+  flex: 0 0 auto;
+}
+.lg-key-fn { font-size: 18px; color: #a9c0cf; min-width: 82px; }
+.lg-key-primary {
+  background: #2f7fe0; color: #fff; min-width: 178px; font-size: 23px; font-weight: 600;
+}
+.lg-cell-focus {
+  border-color: #4aa3ff !important;
+  background: rgba(74, 163, 255, .22) !important;
+  box-shadow: 0 8px 26px rgba(74, 163, 255, .35);
+}
+.lg-key-primary.lg-cell-focus { background: #4a9dff !important; }
+.lg-msg { margin-top: 10px; text-align: center; font-size: 18px; color: #ff9d9d; min-height: 24px; }
+.lg-hidden { visibility: hidden; }

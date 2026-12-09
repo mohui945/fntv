@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>飞牛影视 TV 测试页（/v/）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #101318; color: #e8eaed; font: 18px/1.5 sans-serif; }
+  header { padding: 20px 40px; background: #1b1f26; border-bottom: 1px solid #2a2f38; }
+  h1 { margin: 0; font-size: 22px; }
+  .grid { padding: 24px 40px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
+  .card { background: #1b1f26; border: 2px solid #2a2f38; border-radius: 12px;
+          padding: 16px 12px; text-align: center; min-height: 170px; cursor: pointer;
+          display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .card:hover, .card.focused { border-color: #4aa3ff; }
+  .thumb { width: 110px; height: 72px; background: #2a2f38; border-radius: 8px; }
+  .card .name { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #more { margin: 0 40px 24px 40px; font-size: 18px; padding: 10px 24px; }
+  #route { margin: 0 40px 24px 40px; font-size: 18px; padding: 10px 24px; }
+  .tips { padding: 0 40px 24px 40px; color: #8a8f96; font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">飞牛影视 TV 测试页</h1>
+</header>
+<div class="grid" id="grid">
+  <!-- 卡片由 JS 生成，便于测试懒加载后新卡片进入可选池 -->
+</div>
+<button id="more" type="button">加载更多卡片</button>
+<button id="route" type="button">内部路由跳转</button>
+<p class="tips">方向键在卡片间空间导航，Enter 确认，Backspace 返回</p>
+<script>
+(function () {
+  var grid = document.getElementById("grid");
+  var count = 12;
+  function makeCard(i) {
+    var c = document.createElement("div");
+    c.className = "card";
+    c.tabIndex = 0;
+    c.id = "card-" + i;
+    c.dataset.index = i;
+    c.innerHTML =
+      '<div class="thumb"></div>' +
+      '<div class="name">影片 ' + i + '</div>' +
+      '<div class="desc" style="font-size:13px;color:#8a8f96">第 ' + i + ' 集</div>';
+    c.onclick = function () {
+      document.getElementById("title").textContent = "正在播放：影片 " + i;
+      document.title = "正在播放：影片 " + i;
+    };
+    return c;
+  }
+  function render() {
+    grid.innerHTML = "";
+    for (var i = 1; i <= count; i++) {
+      grid.appendChild(makeCard(i));
+    }
+  }
+  render();
+  document.getElementById("more").onclick = function () {
+    count += 6;
+    render();
+    document.getElementById("title").textContent = "已加载 " + count + " 部影片";
+  };
+  document.getElementById("route").onclick = function () {
+    history.pushState({ page: "film2" }, "", "/v/film2.html");
+    document.getElementById("title").textContent = "路由后页面（film2）";
+  };
+  // 初始焦点落在第 1 个卡片
+  setTimeout(function () {
+    var first = document.getElementById("card-1");
+    if (first) { first.focus(); }
+  }, 200);
+})();
+</script>
+</body>
+</html>

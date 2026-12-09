@@ -1,0 +1,24 @@
+[
+    {
+        "stepTitle": "卸载飞牛TV桌面",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "卸载本应用只会移除飞牛桌面上的「飞牛TV桌面」面板。请务必确认是否要一并卸载已经安装到系统分区的桌面环境软件包。"
+            },
+            {
+                "type": "radio",
+                "field": "wizard_purge",
+                "label": "是否一并卸载桌面环境 / 输入法 / 声音软件包？",
+                "initValue": "keep",
+                "options": [
+                    { "label": "保留（推荐）：只移除面板，已装的桌面仍可开机进入", "value": "keep" },
+                    { "label": "彻底卸载：关闭并禁用桌面，卸载桌面/输入法/声音相关包", "value": "purge" }
+                ],
+                "rules": [
+                    { "required": true, "message": "请选择卸载方式" }
+                ]
+            }
+        ]
+    }
+]

@@ -1,0 +1,8 @@
+# 2.4G 遥控器的 Consumer Control 接口：桌面要自己读语音键的原始事件。
+#
+# 遥控器语音键在 HID 层是 Consumer page usage 0x00CF（Voice Command），内核把它
+# 映射成 KEY_KBDINPUTASSIST_PREVGROUP(582)。X 的 keycode 只到 255，evdev 转换时
+# 直接丢弃这个键 —— X 层拿不到，只能由 fnos-tv-launcher 直接读 /dev/input/eventN。
+#
+# 权限只放大到「同组可读」：桌面进程跑在 Users 组，其它组的进程读不到。
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*Consumer Control", MODE="0640", GROUP="Users"
