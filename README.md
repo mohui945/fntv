@@ -44,6 +44,9 @@ app/ui/               桌面图标与入口配置
 app/bundle/           构建时下载的离线依赖 deb（不入库）
 test/tv/              单元测试与 e2e（Xvfb + openbox 真跑桌面）
 tools/                构建与部署脚本
+android-remote/       安卓遥控器 App 源码（Kotlin）
+packages/             配套 TV 应用的 fpk（音乐 / 光鸭 / 红果 / 夸克）
+apk/                  安卓遥控器成品 APK
 ```
 
 ## 构建
