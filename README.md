@@ -21,8 +21,8 @@
 
 ## 安装
 
-图形界面：飞牛桌面 → 应用中心 → 设置 → 手动安装应用 → 选择 `fnos-tv-desktop.fpk`
-（用 `tools/build_fpk.sh` 自行构建，产物在仓库根目录）。
+图形界面：飞牛桌面 → 应用中心 → 设置 → 手动安装应用 → 选择
+`packages/fnos-tv-desktop_2.4.10_x86.fpk`（本仓库附带；也可用 `tools/build_fpk.sh` 自行构建）。
 
 命令行（向导字段必须用 `-e` 传入）：
 
@@ -108,6 +108,7 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 
 | 文件 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
+| `packages/fnos-tv-desktop_2.4.10_x86.fpk` | 飞牛TV桌面（本体） | 2.4.10 | 电视桌面 + 面板 + 内置入口；对外首发 0.0.1 对应的就是这一版 |
 | `packages/fn-music-tv_1.1.18_x86.fpk` | 音乐TV | 1.1.18 | 音乐播放，对接 fnOS 音乐库 |
 | `packages/guangyapan-tv_2.9.2_x86.fpk` | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | `packages/fn-hongguo-tv_1.3.0_x86.fpk` | 红果短剧 TV | 1.3.0 | 短剧浏览与播放，应用中心网页设置页（`http://<NAS>:18632/`）可扫码登录 |
