@@ -70,7 +70,8 @@
 **配套应用**
 
 - 红果短剧 TV 1.3.0 → 1.3.1：接入桌面语音通用注册（`--search`），装好后能被「播放某某短剧」这类指令直接叫起来。
-- 音乐 TV 1.1.18、光鸭云盘 TV 2.9.2、夸克网盘 1.13.24、遥控器 APK 0.3-m12 版本不变。
+- 音乐 TV 1.1.18 → 1.1.19：4K 下歌曲列表改两列各 10 行（原来单列铺满、右边半屏全空）；播放页改按 1920 设计画布排版———封面回到 1/3 宽、文字列回中线、进度条两端对齐画布边距，不再被 3840 的真实屏宽横向扯散。1080 屏无变化。
+- 光鸭云盘 TV 2.9.2、夸克网盘 1.13.24、遥控器 APK 0.3-m12 版本不变。
 
 **升级方式**
 
@@ -174,7 +175,7 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
 | [fnos-tv-desktop_2.5.49_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fnos-tv-desktop_2.5.49_x86.fpk) | 飞牛TV桌面（本体） | 2.5.49 | 电视桌面 + 面板 + 内置入口；语音执行链路、影视TV 选季续播、AI 联网都在这版 |
-| [fn-music-tv_1.1.18_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fn-music-tv_1.1.18_x86.fpk) | 音乐TV | 1.1.18 | 音乐播放，对接 fnOS 音乐库；支持语音「播放我收藏的歌曲」 |
+| [fn-music-tv_1.1.19_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fn-music-tv_1.1.19_x86.fpk) | 音乐TV | 1.1.19 | 音乐播放，对接 fnOS 音乐库；支持语音「播放我收藏的歌曲」；4K 下列表两列、播放页按设计画布排版 |
 | [guangyapan-tv_2.9.2_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/guangyapan-tv_2.9.2_x86.fpk) | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | [fn-hongguo-tv_1.3.1_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fn-hongguo-tv_1.3.1_x86.fpk) | 红果短剧 TV | 1.3.1 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
 | [quarkdrive_1.13.24_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/quarkdrive_1.13.24_x86.fpk) | 夸克网盘 | 1.13.24 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
