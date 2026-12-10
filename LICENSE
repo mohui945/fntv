@@ -1,79 +1,21 @@
-fntv 个人非商业许可协议 1.0
-Personal Non-Commercial License (PNCL) 1.0
+MIT License
 
 Copyright (c) 2026 老米
-https://github.com/mohui945/fntv
 
-【一、授权】
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-在完全遵守本协议全部条款的前提下，版权持有人免费授予任何自然人以下非专有、
-不可转让的权利：
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-1. 使用：在个人设备上安装、运行本软件；
-2. 复制与分发：复制本软件及其完整副本，并免费分发给其他自然人；
-3. 修改：阅读、修改本软件源码，并以修改后的版本供本人或其他自然人个人使用。
-
-【二、非商业限制】
-
-未经版权持有人事先书面许可，不得将本软件及其任何修改版本、衍生作品用于商业
-目的。商业目的包括但不限于：
-
-1. 出售、出租、收费许可本软件，或将其整体或部分打包进任何付费产品、付费服务、
-   硬件产品中对外销售；
-2. 以本软件为核心或主要卖点提供收费服务，包括但不限于托管、代部署、代运维、
-   技术支持、培训、咨询；
-3. 在本软件中或基于本软件植入广告、内购、订阅、打赏等任何营利性变现方式；
-4. 企业、事业单位、社会团体等组织在其生产经营或业务活动中的使用，包括内部部署。
-
-个人出于兴趣爱好、学习研究的使用，以及完全不涉及收费的公益分享与技术交流，
-不属于商业目的。
-
-【三、署名与修改标注】
-
-分发本软件或其修改版本时，必须：
-
-1. 完整保留本协议文件与原始版权声明，不得删除或修改；
-2. 在显著位置（如 README、关于页面、发行说明）注明已作修改及修改日期。
-
-【四、无担保与责任限制】
-
-本软件按"现状"提供，不附带任何明示或默示的担保，包括但不限于对适销性、特定
-用途适用性、不侵权的担保。在任何情况下，作者或版权持有人均不对因本软件或本
-软件的使用或其他交易而产生的任何索赔、损害或其他责任承担责任，无论是合同
-诉讼、侵权行为还是其他方式引起的。
-
-本软件中包含的部分组件来自第三方，其授权条款以各自项目为准；若第三方条款与
-本协议冲突，就该组件而言以第三方条款为准。
-
-【五、终止】
-
-违反本协议任一条款，本协议授予的全部权利立即自动终止。终止后应立即停止使用
-本软件，并删除其持有的全部副本及其修改版本。
-
-【六、其他】
-
-1. 本协议属于"源码可见"（Source-Available）许可，不是开源许可（Open Source
-   License），不符合 OSI 开源定义中"不得限制使用领域"的要求。
-2. 需要商业授权、企业内部使用授权或其他用途授权，请与版权持有人联系。
-3. 本协议以中文版本为准；下方英文仅为便于理解之摘要，不构成独立条款。
-
----------------------------------------------------------------------------
-
-English Summary (for reference only; the Chinese text above prevails)
-
-Permission is granted, free of charge, to any individual to use, copy,
-distribute and modify this software for personal, non-commercial purposes,
-provided that this license and the original copyright notice are retained in
-full and any modifications are clearly indicated.
-
-Commercial use of any kind is prohibited without prior written permission from
-the copyright holder, including selling, licensing, bundling into paid products
-or services, providing paid services based on this software, monetizing it
-through advertising or in-app purchases, and use within the business operations
-of any organization.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. IN NO EVENT
-SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING
-FROM THE SOFTWARE OR ITS USE.
-
-This is a source-available license, not an OSI-approved open source license.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
