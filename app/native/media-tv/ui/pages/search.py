@@ -323,6 +323,11 @@ class SearchPage(Page):
         # ---- 提示 toast ----
         self._toast = ""
         self._external_autoplay = False   # 语音命令：搜到第一个媒体后直接播
+        self._external_episode = 0        # 语音命令：「播放第 N 集」的集数
+        self._external_season = 0         # 语音命令：「第二季」的季数
+        self._external_base = ""          # 原始搜索词（季拼进词后失败要退回它）
+        self._external_retried = False
+        self._external_season_in_title = False
         # ---- 焦点：keyboard 行 0=清空/退格，1..6=字母行，7=系统键盘 ----
         self.focus_area = "keyboard"
         self.kb_row = 1
@@ -365,13 +370,34 @@ class SearchPage(Page):
         self._scroll_anim.valueChanged.connect(self._on_scroll_anim)
 
     # ---------------- 生命周期 ----------------
-    def start_external_search(self, keyword, autoplay=False):
+    def start_external_search(self, keyword, autoplay=False, episode=0, season=0):
         """语音/外部入口：不经过虚拟键盘，直接把 query 灌进搜索框。
 
         不走 _set_keyword 之外的另一套搜索逻辑，避免「语音搜到的」和「手输
-        搜到的」结果口径不一致。
+        搜到的」结果口径不一致。episode>0 是「直接播第 N 集」，season>0 是
+        「第 N 季」。
+
+        季的处理和直觉不同：这套影视库把每一季当成各自一个片条目（标题是
+        「庆余年 第二季」），不是同一部里的 season 2。所以季要拼进搜索词，
+        搜不到再退回原词、按片内分季去找。
         """
+        from core.textnum import cn_num
         self._external_autoplay = bool(autoplay)
+        self._external_episode = int(episode or 0)
+        self._external_season = int(season or 0)
+        self._external_base = str(keyword or "")
+        self._external_retried = False
+        self._external_season_in_title = False
+        sea = int(season or 0)
+        if sea > 1 and keyword:
+            self._external_season_in_title = True
+            keyword = "%s 第%s季" % (keyword, cn_num(sea))
+        if keyword and keyword == self.keyword:
+            # 词跟上一轮一模一样：_set_keyword 会直接短路返回，语音就成了
+            # 「说了没反应」，这里自己再跑一次搜索
+            self._external_autoplay = True
+            self._run_search()
+            return
         self._set_keyword(keyword)
 
     def activate(self, payload=None):
@@ -736,6 +762,17 @@ class SearchPage(Page):
             self._rebuild_grid()
             self._layout_children()
             self.update()
+            # 季拼进搜索词后一个影视结果都没有（比如片名里根本没写「第二季」）：
+            # 退回原词再搜一次，交给片内分季去挑。
+            if (self._external_autoplay and media_count == 0
+                    and getattr(self, "_external_season_in_title", False)
+                    and not getattr(self, "_external_retried", False)):
+                self._external_retried = True
+                self._external_season_in_title = False
+                print("[search] 带季的搜索词没结果，退回「%s」按片内分季找"
+                      % self._external_base, flush=True)
+                self._set_keyword(self._external_base)
+                return
             if self._external_autoplay:
                 self._external_autoplay = False
                 for idx, (kind, item) in enumerate(self.entries):
@@ -749,6 +786,13 @@ class SearchPage(Page):
                         self.navigate.emit("play", item)
                     else:
                         self.ctx.autoplay_guid = guid
+                        print("[search] 语音开播条目：%s（关键词「%s」）"
+                               % (getattr(item, "title", ""), self.keyword), flush=True)
+                        self.ctx.play_episode = int(getattr(self, "_external_episode", 0) or 0)
+                        # 季已经体现在搜到的条目上时，片内不再挑季
+                        self.ctx.play_season = (
+                            0 if getattr(self, "_external_season_in_title", False)
+                            else int(getattr(self, "_external_season", 0) or 0))
                         self.navigate.emit("detail", item)
                     break
                 else:

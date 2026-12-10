@@ -18,6 +18,7 @@
   http    OpenAI /v1/audio/transcriptions 兼容接口（multipart 上传 WAV）
   command 本机命令，stdout 即识别文本，支持 {wav} 占位符
   vosk    离线 Vosk 模型目录（随包内置中文小模型，装完就能用）
+  sensevoice 离线 SenseVoice（sherpa-onnx，面板里下载；缺模型/加载失败回落 Vosk）
   mock    联调用：直接返回 mock_text，不录音也可测 UI / 注入
 
 为什么独立进程：录音和云端识别都可能卡几秒，不能占住 Qt 主线程；独立进程
@@ -51,12 +52,17 @@ MIRROR = Path("/usr/local/share/fnos-tv/voice.json")
 # 离线识别随桌面一起装：Vosk 包和中文小模型放固定目录，面板可以不填
 # 任何云端地址/Key，语音键也能直接用。目录不存在时退回普通 import。
 VOICE_PY_DIR = Path("/usr/local/share/fnos-tv/voice-py")
+# SenseVoice 的推理库和模型由面板下载到独立目录：/usr/local/share/fnos-tv
+# 每次安装都会重铺，250MB 的下载成果放那儿等于每次升级重下。
+VOICE_STORE_DIR = Path("/usr/local/share/fnos-tv-voice")
 DEFAULT_VOSK_MODEL = Path("/usr/local/share/fnos-tv/vosk-model-small-cn-0.22")
+DEFAULT_SENSE_MODEL = VOICE_STORE_DIR / "sense-voice"
 # 常驻识别服务（voice_asr_server.py）的默认 socket：模型只在桌面会话里加载
 # 一次，语音键不再每次等 0.8 秒。连不上就回退成原来的本地加载，不影响可用性。
 DEFAULT_ASR_SOCKET = "/tmp/fnos-tv-asr-%d.sock" % os.getuid()
-if VOICE_PY_DIR.is_dir():
-    sys.path.insert(0, str(VOICE_PY_DIR))
+for _p in (VOICE_PY_DIR, VOICE_STORE_DIR / "voice-py"):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 DEFAULTS = {
     "enabled": True,
     "engine": "auto",
@@ -68,6 +74,9 @@ DEFAULTS = {
     "response_path": "text",
     "command": "",
     "vosk_model": "",
+    # SenseVoice：留空用标准目录；线程数给 4 核小机器取 3
+    "sense_model": "",
+    "sense_threads": 3,
     # 常驻识别服务：默认开；关掉就回到每次自行加载模型的老路径
     "asr_daemon": True,
     "asr_socket": "",
@@ -259,7 +268,7 @@ def transcribe_vosk_via_daemon(wav_path, model_dir, cfg):
 
 
 def transcribe_via_daemon(wav_path, engine, model_dir, cfg):
-    '''常驻服务的通用调用：engine 目前只有 "vosk"，模型按目录分别缓存。'''
+    '''常驻服务的通用调用：engine 是 "vosk" 或 "sensevoice"，各按目录缓存。'''
     if not bool(cfg.get("asr_daemon", True)):
         return None
     path = _asr_socket_path(cfg)
@@ -286,6 +295,51 @@ def transcribe_via_daemon(wav_path, engine, model_dir, cfg):
     print("[voice] 常驻识别服务不可用（%r），回退本地加载模型" % (last,),
           file=sys.stderr, flush=True)
     return None
+
+
+def sense_model_dir(cfg):
+    """SenseVoice 目录：配置优先，留空用标准目录；文件不全就当没有。"""
+    d = str(cfg.get("sense_model") or "").strip() or str(DEFAULT_SENSE_MODEL)
+    if not (os.path.isfile(os.path.join(d, "model.int8.onnx"))
+            and os.path.isfile(os.path.join(d, "tokens.txt"))):
+        return ""
+    return d
+
+
+def transcribe_sense(wav_path, cfg):
+    """SenseVoice（sherpa-onnx，离线，中英日韩粤，带标点）。
+
+    先让常驻服务干（模型已加载）；服务不在才在本进程里现场加载——现场
+    加载要 4~5 秒，只在兜底路径上出现。
+    """
+    model_dir = sense_model_dir(cfg)
+    if not model_dir:
+        raise RuntimeError("SenseVoice 模型没下载或不完整")
+    text = transcribe_via_daemon(wav_path, "sensevoice", model_dir, cfg)
+    if text is not None:
+        return text
+    try:
+        from sherpa_onnx import OfflineRecognizer
+    except ImportError as exc:
+        raise RuntimeError("sherpa-onnx 推理库缺失：%r" % (exc,))
+    pcm = _read_wav_pcm(wav_path)
+    try:
+        import numpy as np
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:                 # noqa: BLE001 — 没 numpy 也能跑
+        import array
+        arr = array.array("h")
+        arr.frombytes(pcm)
+        samples = [v / 32768.0 for v in arr]
+    rec = OfflineRecognizer.from_sense_voice(
+        model=os.path.join(model_dir, "model.int8.onnx"),
+        tokens=os.path.join(model_dir, "tokens.txt"),
+        num_threads=max(1, int(cfg.get("sense_threads") or 3)),
+        use_itn=True)
+    stream = rec.create_stream()
+    stream.accept_waveform(SAMPLE_RATE, samples)
+    rec.decode_stream(stream)
+    return str(stream.result.text or "").strip()
 
 
 def transcribe_vosk(wav_path, cfg):
@@ -316,13 +370,13 @@ def transcribe_vosk(wav_path, cfg):
 
 def transcribe(wav_path, cfg):
     engine = str(cfg.get("engine") or "auto").strip().lower()
-    if engine in ("sensevoice", "sense"):
-        # 精简版去掉了随包的 SenseVoice（模型 228MB + sherpa 推理库 44MB）。
-        # 老配置里可能还留着这个值，直接按 auto 走，别让语音键报「未知引擎」。
-        engine = "auto"
+    if engine == "sense":
+        engine = "sensevoice"
     if engine == "auto":
         if str(cfg.get("http_url") or "").strip():
             engine = "http"
+        elif sense_model_dir(cfg):
+            engine = "sensevoice"
         elif (str(cfg.get("vosk_model") or "").strip()
               or DEFAULT_VOSK_MODEL.is_dir()):
             engine = "vosk"
@@ -340,6 +394,23 @@ def transcribe(wav_path, cfg):
         return transcribe_command(wav_path, cfg), engine
     if engine == "vosk":
         return transcribe_vosk(wav_path, cfg), engine
+    if engine == "sensevoice":
+        try:
+            return transcribe_sense(wav_path, cfg), engine
+        except Exception as exc:      # noqa: BLE001
+            # 模型/推理库缺失不该让语音键彻底没反应。这条兜底是「SenseVoice
+            # 可下可删」的前提：有 Vosk 就退回 Vosk，连 Vosk 都没有就继续
+            # 往下走命令/mock，绝不抛「未知引擎」。
+            print("[voice] SenseVoice 不可用（%r），走兜底" % (exc,),
+                  file=sys.stderr, flush=True)
+            if (str(cfg.get("vosk_model") or "").strip()
+                    or DEFAULT_VOSK_MODEL.is_dir()):
+                return transcribe_vosk(wav_path, cfg), "vosk"
+            if str(cfg.get("command") or "").strip():
+                return transcribe_command(wav_path, cfg), "command"
+            if str(cfg.get("mock_text") or "").strip():
+                return str(cfg.get("mock_text") or "").strip(), "mock"
+            raise
     raise RuntimeError("未知识别引擎：%s" % engine)
 
 

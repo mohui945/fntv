@@ -30,6 +30,15 @@
 
   function $(sel, root) { return (root || doc).querySelector(sel); }
 
+  // 审计 v2 F-18：选集标题是从影视页 DOM 里扒出来的文本（片名/集名来自
+  // 片源站，不可信），拼进 innerHTML 就等于允许对方在电视上执行脚本。
+  function escHtml(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+               "'": "&#39;" }[c];
+    });
+  }
+
   /* ---------- 视频获取 ---------- */
   function getVideo() {
     if (ST.video && ST.video.isConnected) return ST.video;
@@ -246,7 +255,7 @@
       html += '<div class="gtv-ep" data-i="' + i + '" style="border-radius:12px;padding:12px;' +
               'background:rgba(255,255,255,.06);">' +
               '<div style="font-size:20px;color:#fff;overflow:hidden;white-space:nowrap;' +
-              'text-overflow:ellipsis;">' + (ep.title || ("第 " + (i + 1) + " 集")) + '</div></div>';
+              'text-overflow:ellipsis;">' + escHtml(ep.title || ("第 " + (i + 1) + " 集")) + '</div></div>';
     });
     html += '</div>';
     ST.epOverlay.innerHTML = html;

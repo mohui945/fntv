@@ -29,6 +29,7 @@ for f in cmd/main cmd/install_init cmd/install_callback cmd/upgrade_init \
 done
 python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/hw_driver.py" \
+    "$ROOT/app/server/safe_paths.py" \
     "$ROOT/app/server/fnos-tv-launcher.py" \
     "$ROOT/app/server/voice_input.py" \
     "$ROOT/app/server/voice_asr_server.py" \
@@ -37,6 +38,10 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/voice_trigger.py" \
     "$ROOT/app/server/music_voice.py" \
     "$ROOT/app/server/fnos_tv_voice_intent.py" \
+    "$ROOT/app/server/fnos_tv_voice_registry.py" \
+    "$ROOT/app/server/voice_call.py" \
+    "$ROOT/app/server/tv_voice_register.py" \
+    "$ROOT/app/server/tv_display.py" \
     "$ROOT/app/server/guangya_proxy.py" \
     "$ROOT/app/server/album_client.py" \
     "$ROOT/app/www/files/server.py" \

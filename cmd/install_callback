@@ -29,14 +29,15 @@ if [ -f "${TRIM_PKGETC}/desktop.conf" ]; then
 fi
 
 # 保存向导配置；校验失败直接中断并弹窗
-python3 "${PANEL}" apply \
+# 审计 v2 F-16：口令只走 stdin（argv 会出现在 /proc/<pid>/cmdline，全机可读）
+printf '%s\n' "${wizard_panel_pwd:-}" | python3 "${PANEL}" apply \
     --de tv \
     --user "${wizard_user:-}" \
     --root-login "${wizard_root_login:-0}" \
     --audio "${wizard_audio:-1}" \
     --autostart "${wizard_autostart:-1}" \
     --stop-deps "${wizard_stop_deps:-1}" \
-    --panel-pwd "${wizard_panel_pwd:-}" >/dev/null 2>"${TRIM_PKGVAR}/apply.err"
+    --panel-pwd-stdin >/dev/null 2>"${TRIM_PKGVAR}/apply.err"
 rc=$?
 if [ "${rc}" != "0" ]; then
     err=$(tail -n3 "${TRIM_PKGVAR}/apply.err" 2>/dev/null | tr '\n' ' ')

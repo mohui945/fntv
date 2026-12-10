@@ -166,15 +166,26 @@ class MediaProvider:
         except FsApiError:
             seasons = []
         if isinstance(seasons, list) and seasons:
-            for s in seasons:
+            for idx, s in enumerate(seasons, start=1):
                 s_guid = pick(s, ("guid",), "")
                 try:
                     eps = self.api.episode_list(s_guid) or []
                 except FsApiError:
                     eps = []
+                # 服务端常在「季」这一层才给季号，单集字典里没有 season_number；
+                # 不补这一下，所有集都会落进 season_number=0 的同一个分组，
+                # 语音说「第二季第十集」就永远落不到具体集上。
+                try:
+                    sn = int(pick(s, ("season_number", "season", "no"), 0) or 0)
+                except (TypeError, ValueError):
+                    sn = 0
+                if sn <= 0:
+                    sn = idx
                 for e in eps:
                     if isinstance(e, dict):
                         e.setdefault("parent_title", pick(s, ("title",), ""))
+                        if not int(e.get("season_number") or 0):
+                            e["season_number"] = sn
                         out.append(item_from_json(e))
         else:
             try:

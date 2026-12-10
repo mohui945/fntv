@@ -21,6 +21,7 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import stat
 import tempfile
 import threading
 import time
@@ -245,12 +246,26 @@ COOKIE_MIRROR = "/tmp/fnos-tv-cookies"   # 启动器写的实时镜像
 
 
 def _load_cookie_mirror():
+    """读启动器落下的 cookie 镜像。
+
+    审计 2026-12-09（F-09）：/tmp 是全局可写，别人可以抢在启动器前面建
+    这个文件（或做成链接），把「预置会话」喂给相册后端。这里只接受普通
+    文件、属主是本人或 root、且不是所有人可读的（启动器写的就是 0600）。
+    """
     try:
-        with open(COOKIE_MIRROR, encoding="utf-8") as fh:
+        st = os.lstat(COOKIE_MIRROR)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        if hasattr(os, "geteuid") and st.st_uid not in (0, os.geteuid()):
+            return ""
+        if st.st_mode & 0o077:
+            return ""
+        fd = os.open(COOKIE_MIRROR, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, encoding="utf-8") as fh:
             val = fh.read().strip()
         if "ost=" in val:
             return val
-    except OSError:
+    except (OSError, ValueError):
         pass
     return ""
 

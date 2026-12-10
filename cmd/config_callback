@@ -16,8 +16,10 @@ else
     keep=""
 fi
 
+# 审计 v2 F-16：口令只走 stdin，不进 argv（argv 在 /proc/<pid>/cmdline 里
+# 全机可读）。保号变体传空行，面板侧语义仍然是「不改」。
 # shellcheck disable=SC2086
-python3 "${PANEL}" apply \
+printf '%s\n' "${wizard_panel_pwd:-}" | python3 "${PANEL}" apply \
     --de tv \
     --user "${wizard_user:-}" \
     --root-login "${wizard_root_login:-0}" \
@@ -25,7 +27,7 @@ python3 "${PANEL}" apply \
     --autostart "${wizard_autostart:-0}" \
     --stop-deps "${wizard_stop_deps:-1}" \
     ${keep} \
-    --panel-pwd "${wizard_panel_pwd:-}" >/dev/null 2>"${TRIM_PKGVAR}/config.err"
+    --panel-pwd-stdin >/dev/null 2>"${TRIM_PKGVAR}/config.err"
 rc=$?
 if [ "${rc}" != "0" ]; then
     err=$(tail -n3 "${TRIM_PKGVAR}/config.err" 2>/dev/null | tr '\n' ' ')

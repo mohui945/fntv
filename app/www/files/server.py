@@ -178,7 +178,13 @@ def discover_roots():
     except OSError:
         pass
     home = os.path.realpath(os.path.expanduser("~"))
-    if home and os.path.isdir(home) and home not in roots:
+    # 审计 v2 F-13（2026-12-09）：家目录**不再**无条件进 ROOTS。
+    # 原来它一进来，整个 HOME 就是白名单：.ssh/id_ed25519、.config 里的面板
+    # 密码、.cache/fnos-tv-album/credentials.json（NAS 明文账号）、
+    # .local/state/fnos-tv/remote-token 全都能被 /raw?path=... 直接读走，
+    # 而 /raw 既不看 uid 也不看是不是点文件。卷目录（/vol<n>/<用户>）已经覆盖
+    # 用户自己的文件，家目录只在「一个可浏览的根都没有」时兜底。
+    if (not roots) and home and os.path.isdir(home) and home not in roots:
         roots.append(home)
     # 去重并保持稳定顺序
     seen = set()
@@ -601,6 +607,12 @@ def safe_resolve(path):
         return None
     parts = path.split("/")
     if ".." in parts:
+        return None
+    # 审计 v2 F-13：点开头的路径段一律不放行。文件站是拿来给人看照片/视频的，
+    # 不需要 .ssh / .config / .cache / .local —— 而 NAS 明文账号、面板密码、
+    # 遥控 token、浏览器 profile 恰好都在这些目录里。列表本来就把点文件藏了，
+    # 只是「藏起来」挡不住知道路径的直接请求，这里从入口拒掉。
+    if any(p.startswith(".") and p not in ("", ".") for p in parts):
         return None
     try:
         cand = os.path.realpath(path)

@@ -35,6 +35,19 @@ DEFAULT_PROMPT = (
     "回答控制在 120 字以内，用纯文本，不要 markdown 标记，适合一屏看完。"
 )
 
+# 二次识别：桌面自己没解析出动作的句子才走这里。让模型先判断这是不是
+# 一条操作，是就改写成桌面能吃的中文指令，不是就当问答回答。
+ROUTE_PROMPT = (
+    "你是电视桌面的语音路由。用户这句话，桌面的规则解析没看懂才送到你这里。"
+    "先判断它是不是在指使电视做事：打开或切换到某个应用、找片子或歌曲、"
+    "播放下一集、调音量、快进快退、回桌面等。"
+    "如果是，把它改写成一句简短的中文指令（用用户习惯的说法，别加解释），"
+    "输出一行 JSON：{\"cmd\":\"指令\"}。"
+    "如果不是操作、而是在提问或闲聊，就直接回答（120 字以内、纯文本、"
+    "不要 markdown），输出一行 JSON：{\"answer\":\"回答\"}。"
+    "只输出这一行 JSON，不要前后缀，不要代码块标记。"
+)
+
 _conf_dir = ""
 _conf_lock = threading.Lock()
 
@@ -51,7 +64,9 @@ def conf_path():
 
 
 def load_config():
-    data = {"base": "", "key": "", "model": "", "prompt": "", "timeout": ""}
+    data = {"base": "", "key": "", "model": "", "prompt": "", "timeout": "",
+            "search": "1", "search_engine": "auto", "search_key": "",
+            "search_base": "", "weather_city": ""}
     try:
         with open(conf_path(), encoding="utf-8") as fh:
             for line in fh:
@@ -77,15 +92,19 @@ def _atomic_write(path, body, mode=0o600):
 def save_config(patch):
     """保存配置。密钥留空表示「不改」，避免前端把掩码写回去。"""
     cur = load_config()
-    for k in ("base", "key", "model", "prompt", "timeout"):
+    for k in ("base", "key", "model", "prompt", "timeout",
+              "search", "search_engine", "search_key", "search_base",
+              "weather_city"):
         if k not in patch:
             continue
         val = str(patch.get(k) or "").strip()
-        if k == "key" and not val:
-            continue
+        if k in ("key", "search_key") and not val:
+            continue                # 密钥留空=不改，别把掩码写回去
         cur[k] = val
     body = "".join("%s=%s\n" % (k, cur[k])
-                   for k in ("base", "key", "model", "prompt", "timeout"))
+                   for k in ("base", "key", "model", "prompt", "timeout",
+                             "search", "search_engine", "search_key",
+                             "search_base", "weather_city"))
     try:
         os.makedirs(os.path.dirname(conf_path()), exist_ok=True)
     except OSError:
@@ -118,7 +137,35 @@ def status(refresh=False):
             "account": cfg["model"], "model": cfg["model"],
             "base": cfg["base"], "key": _mask(cfg["key"]),
             "has_key": bool(cfg["key"]), "prompt": cfg["prompt"],
-            "timeout": cfg["timeout"], "error": err}
+            "timeout": cfg["timeout"], "error": err,
+            "search": search_on(cfg), "search_engine": cfg["search_engine"] or "auto",
+            "search_base": cfg["search_base"],
+            "has_search_key": bool(cfg["search_key"]),
+            "search_key": _mask(cfg["search_key"]),
+            "weather_city": cfg["weather_city"]}
+
+
+def search_on(cfg=None):
+    """联网检索开关；默认开（电视上问的都是实时问题，不联网就是答不出来）。"""
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    val = str(cfg.get("search") if cfg.get("search") is not None else "1").strip().lower()
+    return val not in ("0", "off", "false", "no")
+
+
+def _search_context(cfg, q):
+    """搜一把当资料用，返回 (前言文本, meta)。任何异常都吞掉，别让检索拖死问答。"""
+    try:
+        import search_bridge
+    except Exception as exc:                      # noqa: BLE001
+        return "", {"search_error": "检索模块没加载：%r" % (exc,)}
+    try:
+        return search_bridge.context_block(
+            q, engine=cfg.get("search_engine") or "auto",
+            key=cfg.get("search_key") or "",
+            base=cfg.get("search_base") or "",
+            weather_city=cfg.get("weather_city") or "")
+    except Exception as exc:                      # noqa: BLE001
+        return "", {"search_error": "检索失败：%r" % (exc,)}
 
 
 def _endpoint(base):
@@ -131,6 +178,119 @@ def _endpoint(base):
     if b.endswith("/v1") or "/v1/" in b:
         return b + "/chat/completions"
     return b + "/v1/chat/completions"
+
+
+def _models_endpoint(base):
+    b = (base or "").strip().rstrip("/")
+    if not b:
+        return ""
+    if b.endswith("/chat/completions"):
+        return b[: -len("/chat/completions")] + "/models"
+    if b.endswith("/v1") or "/v1/" in b:
+        return b + "/models"
+    return b + "/v1/models"
+
+
+MODELS_CACHE_TTL = 6 * 3600
+
+
+def _models_cache_path():
+    return os.path.join(os.path.dirname(conf_path()), "ai_models.json")
+
+
+def _read_models_cache():
+    try:
+        with open(_models_cache_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def _write_models_cache(base, models):
+    try:
+        os.makedirs(os.path.dirname(_models_cache_path()), exist_ok=True)
+        _atomic_write(_models_cache_path(),
+                      json.dumps({"base": base, "at": int(time.time()),
+                                  "models": models}, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def probe(base, key, timeout=20, use_cache=False):
+    """测连接 + 取模型列表，返回 (ok, models, error, ms)。
+
+    use_cache=True 时，同一个地址 6 小时内拉到过的列表直接回放 —— OpenRouter
+    的 /models 是 900KB 的大 JSON（实测 5～14 秒），每次都重拉太浪费。
+
+    真机痛点（2026-12-09）：面板里模型名要手打，填错一个字符就只得到一句
+    「接口返回 HTTP 404」，看不出是地址错了还是模型名错了。OpenAI 兼容接口
+    都有 GET /v1/models，直接拉回来让用户挑，顺便这一下就是最靠谱的连通性测试。
+    """
+    base = (base or "").strip()
+    url = _models_endpoint(base)
+    if not url:
+        return False, [], "还没填接口地址", 0
+    if use_cache:
+        cache = _read_models_cache()
+        if (cache and cache.get("base") == base
+                and isinstance(cache.get("models"), list)
+                and time.time() - float(cache.get("at") or 0) < MODELS_CACHE_TTL):
+            return True, cache["models"], "", int(cache.get("ms") or 0)
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    started = time.time()
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout,
+                                    context=ssl.create_default_context()) as resp:
+            raw = resp.read()
+        ms = int((time.time() - started) * 1000)
+        try:
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            return False, [], "接口返回的不是 JSON（地址可能不是 OpenAI 兼容接口）", ms
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            items = data.get("models") if isinstance(data, dict) else None
+        names = []
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    name = it.get("id") or it.get("name") or ""
+                else:
+                    name = str(it)
+                if name:
+                    names.append(str(name))
+        names = sorted(set(names))
+        if not names:
+            return False, [], "接口没返回任何模型（可能是只支持 chat/completions 的网关）", ms
+        cache = {"base": base, "at": int(time.time()), "models": names, "ms": ms}
+        try:
+            os.makedirs(os.path.dirname(_models_cache_path()), exist_ok=True)
+            _atomic_write(_models_cache_path(),
+                          json.dumps(cache, ensure_ascii=False))
+        except OSError:
+            pass
+        return True, names, "", ms
+    except urllib.error.HTTPError as exc:
+        ms = int((time.time() - started) * 1000)
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", "replace")
+        except Exception:                     # noqa: BLE001
+            pass
+        if exc.code == 404:
+            return (False, [],
+                    "接口地址不对（HTTP 404）：地址应能拼成「地址 + /models」，"
+                    "常见写法是 https://host/v1", ms)
+        return False, [], _friendly_http_error(exc.code, body), ms
+    except Exception as exc:                  # noqa: BLE001
+        ms = int((time.time() - started) * 1000)
+        return False, [], "连不上：%s: %s" % (exc.__class__.__name__, exc), ms
 
 
 def _text_of(content):
@@ -158,7 +318,7 @@ def _friendly_http_error(code, body):
     return "接口返回 HTTP %d：%s" % (code, body[:200] or "无内容")
 
 
-def ask(prompt, timeout=None, **_ignored):
+def ask(prompt, timeout=None, sys_prompt=None, **_ignored):
     """问一句，返回 (ok, text, meta)。
 
     ok=False 时 text 是给人看的原因；meta 里只有耗时、字数、模型，面板拿它
@@ -169,7 +329,12 @@ def ask(prompt, timeout=None, **_ignored):
     if not base or not model:
         return False, status()["error"] or "AI 助手还没配置接口地址和模型", {}
     url = _endpoint(base)
-    sys_prompt = cfg["prompt"] or DEFAULT_PROMPT
+    sys_prompt = sys_prompt or cfg["prompt"] or DEFAULT_PROMPT
+    smeta = {}
+    if search_on(cfg):
+        ctx, smeta = _search_context(cfg, prompt)
+        if ctx:
+            sys_prompt = sys_prompt + "\n\n" + ctx
     try:
         limit = float(cfg["timeout"] or 0) or float(timeout or DEFAULT_TIMEOUT)
     except (TypeError, ValueError):
@@ -187,28 +352,43 @@ def ask(prompt, timeout=None, **_ignored):
                "Accept": "application/json"}
     if cfg["key"]:
         headers["Authorization"] = "Bearer " + cfg["key"]
-    req = urllib.request.Request(
-        url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers=headers, method="POST")
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    # 免费模型排队会偶发几十秒不回（实测同一句 9 秒 / 84 秒 / 超时三种都遇到过），
+    # 超时或 429 就再打一次：新连接基本能挤进去，比让用户听一句「没回答」强。
     started = time.time()
-    try:
-        with urllib.request.urlopen(req, timeout=limit,
-                                    context=ssl.create_default_context()) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        body = ""
+    raw = None
+    attempts = 2
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=body_bytes,
+                                     headers=headers, method="POST")
         try:
-            body = exc.read().decode("utf-8", "replace")
-        except OSError:
-            pass
-        return False, _friendly_http_error(exc.code, body), {}
-    except urllib.error.URLError as exc:
-        reason = getattr(exc, "reason", exc)
-        return False, "连不上接口（%s）。检查地址、DNS、防火墙。" % (reason,), {}
-    except TimeoutError:
-        return False, "接口 %.0f 秒没回，可能模型太慢或地址不通。" % limit, {}
-    except OSError as exc:
-        return False, "请求接口失败：%r" % (exc,), {}
+            with urllib.request.urlopen(req, timeout=limit,
+                                        context=ssl.create_default_context()) as resp:
+                raw = resp.read()
+            break
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", "replace")
+            except OSError:
+                pass
+            if exc.code == 429 and attempt + 1 < attempts:
+                time.sleep(1.5)
+                continue
+            return False, _friendly_http_error(exc.code, err_body), {}
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError) and attempt + 1 < attempts:
+                continue
+            return False, "连不上接口（%s）。检查地址、DNS、防火墙。" % (reason,), {}
+        except TimeoutError:
+            if attempt + 1 < attempts:
+                continue
+            return False, "接口 %.0f 秒没回，可能模型太慢或地址不通。" % limit, {}
+        except OSError as exc:
+            return False, "请求接口失败：%r" % (exc,), {}
+    if raw is None:
+        return False, "接口没有响应", {}
 
     seconds = round(time.time() - started, 1)
     try:
@@ -228,5 +408,53 @@ def ask(prompt, timeout=None, **_ignored):
         return False, "接口没有返回内容：%s" % (str(err or "空的 choices")[:200]), \
             {"seconds": seconds}
     meta = {"seconds": seconds, "chars": len(text), "stopped": "http",
-            "model": model}
+            "model": model, "search": smeta}
     return True, text, meta
+
+
+_ROUTE_CMD_KEYS = ("cmd", "command", "operation")
+_ROUTE_ANSWER_KEYS = ("answer", "reply", "text")
+
+
+def _parse_route(text):
+    """从模型回答里抠出那一行 JSON。抠不出来就当普通回答。"""
+    body = str(text or "").strip()
+    if body.startswith("```"):
+        body = body.strip("`")
+        if body.lower().startswith("json"):
+            body = body[4:]
+        body = body.strip()
+    start, end = body.find("{"), body.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(body[start:end + 1])
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in _ROUTE_CMD_KEYS:
+        cmd = str(data.get(key) or "").strip()
+        if cmd:
+            return {"kind": "command", "text": cmd}
+    for key in _ROUTE_ANSWER_KEYS:
+        ans = str(data.get(key) or "").strip()
+        if ans:
+            return {"kind": "answer", "text": ans}
+    return None
+
+
+def route(prompt, timeout=None):
+    """桌面没解析出动作的句子交给模型：要么给一条能执行的指令，要么直接回答。
+
+    返回 (ok, payload, meta)。payload["kind"] 是 command / answer / error。
+    """
+    ok, text, meta = ask(prompt, timeout=timeout, sys_prompt=ROUTE_PROMPT)
+    if not ok:
+        return False, {"kind": "error", "text": text}, meta
+    payload = _parse_route(text)
+    if payload is None:
+        payload = {"kind": "answer", "text": text}
+    meta = dict(meta or {})
+    meta.pop("chars", None)
+    return True, payload, meta

@@ -336,10 +336,13 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _emit_auto_login(self, back="/"):
-        """用已保存的凭据直接 302 到官方登录页。
+        """用已保存的凭据**服务端**登录，然后把会话写回浏览器。
 
-        密码全程不出现在 JSON 响应体与前端 JS 变量里：前端只负责跳转，hash 由
-        服务端一次性拼好。这样普通进程 GET /api/creds 拿不到明文口令。
+        审计 v2 F-09（2026-12-09）：原来这里把 NAS 密码拼进 302 的 Location
+        （`/login#tvu=<user>&tvp=<pass>`），只要有人能触发这个跳转（curl 伪造
+        Referer 即可），密码就落进浏览器历史/地址栏/崩溃快照。现在完全不走
+        登录页：后端自己登录（`ensure_server_session`，0.1 秒级），再把这个
+        ost 注入 Chromium，最后 302 回相册自己的页面。URL 里只有页码。
         """
         if not self._referer_is_album():
             return self._json(403, {"ok": False, "error": "forbidden"})
@@ -348,14 +351,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"ok": False, "error": "no_creds"})
         if not back.startswith("/"):
             back = "/"          # 只允许站内回跳，防开放重定向
-        from urllib.parse import quote
-        target = "%s/login#tvu=%s&tvp=%s&tvback=%s" % (
-            detect_nas_url().rstrip("/"),
-            quote(creds["username"], safe=""),
-            quote(creds["password"], safe=""),
-            quote("http://127.0.0.1:%d%s" % (PORT, back), safe=""))
+        ok = False
+        try:
+            ok = bool(ensure_server_session(force=True))
+        except Exception:
+            traceback.print_exc()
+        if ok:
+            # 浏览器里也要有会话，否则桌面内的 NAS 页面（影视/音乐）还是未登录
+            try:
+                if cdp_cookies is not None and read_cookies:
+                    ck = read_cookies()
+                    host = _nas_host()
+                    if ck and host:
+                        cdp_cookies.write_cookies(host, ck)
+            except Exception:
+                traceback.print_exc()
+        dest = "http://127.0.0.1:%d%s" % (PORT, back)
+        dest += ("&" if "?" in dest else "?") + ("justlogin=1" if ok else "loginfail=1")
         self.send_response(302)
-        self.send_header("Location", target)
+        self.send_header("Location", dest)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Length", "0")

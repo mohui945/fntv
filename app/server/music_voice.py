@@ -80,8 +80,8 @@ PAGES = {
 }
 
 
-def ctl_page(page, timeout=6.0):
-    """让正在跑的音乐TV 跳到指定页（收藏 / 每日推荐）。"""
+def ctl_page(page, timeout=6.0, play=False):
+    """让正在跑的音乐TV 跳到指定页（收藏 / 每日推荐），play=True 顺手开播。"""
     import socket as _socket
     try:
         s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
@@ -90,7 +90,10 @@ def ctl_page(page, timeout=6.0):
     except OSError as exc:
         return False, "没连上音乐TV：%r" % (exc,)
     try:
-        s.sendall((json.dumps({"page": page}, ensure_ascii=False) + "\n").encode())
+        req = {"page": page}
+        if play:
+            req["play"] = True
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = s.recv(4096)
@@ -292,7 +295,8 @@ def _serve_ctl(apply_track, start_roam=None, show_page=None):
                     if show_page is None or name not in PAGES:
                         reply(conn, False, reason="不认识的页面")
                         continue
-                    todo.put(("page", name))
+                    # 「播放我收藏的歌」：开页和开播是两件事，一起交过去
+                    todo.put(("page", name, bool(req.get("play"))))
                     reply(conn, True, title=PAGES[name]["title"])
                     continue
                 if req.get("roam"):
@@ -337,7 +341,7 @@ def _serve_ctl(apply_track, start_roam=None, show_page=None):
                 continue
             if isinstance(t, tuple) and t[0] == "page":
                 try:
-                    show_page(t[1])
+                    show_page(t[1], play=bool(t[2]) if len(t) > 2 else False)
                 except Exception as exc:          # noqa: BLE001
                     print("[music-voice] page failed: %r" % (exc,), flush=True)
                 continue
@@ -351,7 +355,38 @@ def _serve_ctl(apply_track, start_roam=None, show_page=None):
     return timer, srv
 
 
-def play(track, app=None, roam=False, page=""):
+def _autoplay_list(win, tries=24, gap=250):
+    """列表页加载完再点「播放全部」。
+
+    刚 activate 的时候列表还是空的：早一步点等于什么都没点（用户反馈的
+    「只开了收藏页不唱」就是漏了这一步）。所以每 250ms 看一眼，最多 6 秒，
+    没好就老实不动——别把播放页压到空列表上。
+    """
+    from PyQt6.QtCore import QTimer
+    page = getattr(win, "pages", {}).get("list")
+    state = {"left": tries}
+
+    def tick():
+        state["left"] -= 1
+        ready = (page is not None and getattr(page, "_loaded", False)
+                 and not getattr(page, "_preparing", False))
+        if ready and hasattr(page, "_play_all"):
+            try:
+                page._play_all()
+                print("[music-voice] 列表已就绪，直接开播（播放全部）", flush=True)
+                return
+            except Exception as exc:              # noqa: BLE001
+                print("[music-voice] 开播失败：%r" % (exc,), flush=True)
+                return
+        if state["left"] <= 0:
+            print("[music-voice] 列表迟迟没加载完，没有开播", flush=True)
+            return
+        QTimer.singleShot(gap, tick)
+
+    QTimer.singleShot(gap, tick)
+
+
+def play(track, app=None, roam=False, page="", play_page=False):
     d = _find_app_dir()
     if d not in sys.path:
         sys.path.insert(0, d)
@@ -387,9 +422,11 @@ def play(track, app=None, roam=False, page=""):
         ctx.playback.start_roam()
         win.show_page("player", None, push=False)
 
-    def show_page(name):
+    def show_page(name, play=False):
         payload = dict(PAGES[name])
         win.show_page("list", payload, push=False)
+        if play:
+            _autoplay_list(win)
 
     if roam:
         start_roam()
@@ -398,7 +435,7 @@ def play(track, app=None, roam=False, page=""):
     if page and page in PAGES:
         # 等首页先画出来再跳，不然窗口刚映射就切页，用户看到一阵白/黑
         from PyQt6.QtCore import QTimer
-        QTimer.singleShot(500, lambda: show_page(page))
+        QTimer.singleShot(500, lambda: show_page(page, play=play_page))
     timer, srv = _serve_ctl(apply_track, start_roam, show_page)
     app._fn_music_ctl = (timer, srv)          # 防止被回收
     try:
@@ -422,6 +459,8 @@ def main():
                     help="只把歌名发给正在放的那个音乐进程，自己不起窗口")
     ap.add_argument("--page", default="",
                     help="直接跳到固定页：favorites（收藏）/ daily（每日推荐）")
+    ap.add_argument("--play", action="store_true",
+                    help="配合 --page：进页面后直接开播（播放全部）")
     ap.add_argument("--roam", action="store_true",
                     help="随机漫游（「放首歌」这类没给歌名的说法）")
     ap.add_argument("--alive", action="store_true",
@@ -436,12 +475,17 @@ def main():
             print("[music-voice] 不认识 --page %r" % (args.page,), flush=True)
             return 2
         if ctl_alive():
-            ok, text = ctl_page(args.page)
+            ok, text = ctl_page(args.page, play=args.play)
             print("[music-voice] page %s -> ok=%s %s" % (args.page, ok, text),
                   flush=True)
-            print(json.dumps({"ok": ok, "title": PAGES[args.page]["title"],
-                              "reason": "" if ok else text}, ensure_ascii=False))
-            return 0 if ok else 3
+            if ok:
+                print(json.dumps({"ok": True, "title": PAGES[args.page]["title"]},
+                                 ensure_ascii=False))
+                return 0
+            # 老实例（商店版 App）不认跳页：不再回一句失败就完事，
+            # 自己开一个窗口跳过去，人至少能看到收藏页在播。
+            print("[music-voice] 在跑的实例不支持跳页，另起窗口打开 %s"
+                  % args.page, flush=True)
         query = args.page                       # 只用来判断「要不要建窗口」
     elif args.roam:
         # 已经在放歌：发一条 roam 过去，同一个窗口开漫游；没在放才自己起窗口。
@@ -460,7 +504,7 @@ def main():
         return 2
     # 已经在放歌：把这句「播放 X」发过去，同一个窗口换队列。
     # 不走这里的后果就是用户看到的现象——音乐软件先退干净、再重新进入。
-    if args.push or (not args.dry_run and ctl_alive()):
+    if (args.push or (not args.dry_run and ctl_alive())) and not args.page:
         ok, text = ctl_push(query)
         print("[music-voice] push %r -> ok=%s %s" % (query, ok, text), flush=True)
         if ok:
@@ -500,7 +544,7 @@ def main():
         if splash is not None:
             splash.close()
             splash = None
-        return play(None, app, page=args.page)
+        return play(None, app, page=args.page, play_page=args.play)
     if args.roam:
         print("[music-voice] roam：直接进随机漫游", flush=True)
         print(json.dumps({"ok": True, "title": "随机漫游"}, ensure_ascii=False))
