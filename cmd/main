@@ -114,6 +114,10 @@ start_process() {
     # 网关转发过来时路径仍带着 /app/fnos-desktop 前缀（trim_http_cgi 只剥 Host 不剥 Path），
     # 面板按这个前缀自剥，否则每个接口都 404。
     export FNOS_TV_PATH_PREFIX="/app/fnos-desktop"
+    # 排障开关：面板会把每个请求的 Host / X-Forwarded-Prefix / Referer 记进日志。
+    # 手机 App 走网关出问题时，只有这份记录能说明请求到底到了哪个路径；
+    # 平时不记（每请求一行会淹掉日志），临时 touch 这个文件再重启应用即可。
+    [ -f /tmp/fnos-tv-debug-req ] && export FNOS_TV_REQ_LOG=1
     mkdir -p "$(dirname "${FNOS_TV_UNIX_SOCKET}")" 2>/dev/null
     nohup python3 "${PANEL}" serve --port "${PORT}" >> "${LOG_FILE}" 2>&1 &
     write_pid "$!"

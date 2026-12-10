@@ -29,7 +29,8 @@ def cdp_port_must_be_free():
     """9333 必须空着，否则整轮 e2e 的失败全是假象。
 
     两个硬编码撞在一起：启动器把 Chromium 的 CDP 固定在
-    `--remote-debugging-port=9333`（QTWEBENGINE_CHROMIUM_FLAGS），
+    `--remote-debugging-port=9333`（QTWEBENGINE_CHROMIUM_FLAGS，2.5.4 起
+    默认**不开**了，跑 e2e 必须先 `export FNOS_TV_DEBUG_CDP=1` 再起启动器），
     `test/tv/cdp_rpc.py` 也把 `one_rpc()` 的地址写死成这个端口。
 
     本地只要有别的东西先占着它——最常见的是排查真机时留下的一条

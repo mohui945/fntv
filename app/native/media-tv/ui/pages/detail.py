@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import time
 import traceback
 
 from PyQt6.QtCore import (QEasingCurve, QPoint, QRect, QRectF, Qt, QTimer,
@@ -722,6 +723,17 @@ class DropMenu(QWidget):
 
 
 # ---------------------------------------------------------------- 页面
+def _norm_title(title):
+    """把「【在线】庆余年 第二季 ·全36集」压成「庆余年 第二季」再比。"""
+    t = str(title or "")
+    for mark in ("【", "["):
+        if mark in t:
+            t = t.split("】")[-1] if "】" in t else t
+            break
+    t = t.split("·")[0]
+    return "".join(str(t).split()).strip()
+
+
 class DetailPage(Page):
     MX = 80                 # 左外边距（1920 设计稿）
     COL_W = 984             # 信息列宽
@@ -782,6 +794,9 @@ class DetailPage(Page):
         self._resume = None
         self._episodes_loaded = False
         self._autoplay_done = False
+        self._pending_season = 0
+        self._tv_resume = None
+        self._tv_resume_at = 0.0
 
         # 焦点 / 滚动
         self._rows = []
@@ -866,6 +881,11 @@ class DetailPage(Page):
         self.sub_index = -1
         self.audio_index = 0
         self._episodes_loaded = False
+        # 语音搜另一部片会复用同一个详情页，这一位不清就会「只自动播第一回」
+        self._autoplay_done = False
+        self._pending_season = 0
+        self._tv_resume = None
+        self._tv_resume_at = 0.0
         self._resume = None
         self._backdrop = None
         self._logo = None
@@ -976,7 +996,33 @@ class DetailPage(Page):
         self.btn_watch.set_on(self._watched)
 
     def _load_resume(self, rid, guid, item):
+        """拉服务器「继续观看」记录。
+
+        剧集以前直接 return，只靠 episodes 里的 progress_ratio，而飞牛那边集
+        数列表里根本没有进度，所以「说个季」只能从第 1 集起。现在剧集也查
+        play_list，按 parent_guid 找到这部剧最近看的那一集。
+        """
         if getattr(item, "type", "") in ("TV", "Season"):
+            def done_tv(data):
+                try:
+                    if rid != self._req_id:
+                        return
+                    # 记录里的 parent_guid 常常是另一个季容器 id，对不上片条目，
+                    # 所以再按剧名比一次；列表本身按最近观看排序，取第一条。
+                    self._tv_resume = self._match_resume(data, guid)
+                    self._tv_resume_at = time.time()
+                    if best:
+                        print("[resume] 服务器续播记录：第%s集 ts=%s/%s"
+                              % (best.get("episode_number"),
+                                 best.get("ts"), best.get("duration")), flush=True)
+                        self._build_play_button()
+                        self._layout_children()
+                        self._update_focus()
+                        self.update()
+                except Exception:
+                    traceback.print_exc()
+
+            async_bg.run_bg(self.ctx.api.play_list, done_tv, lambda e: None)
             return
 
         def done(data):
@@ -1242,6 +1288,7 @@ class DetailPage(Page):
             self._update_focus()
             self.update()
             self._maybe_autoplay()
+            self._consume_pending_season()
         except Exception:
             traceback.print_exc()
 
@@ -1365,7 +1412,10 @@ class DetailPage(Page):
             return None
         return ratio, _fmt_remain(dur - ts), num
 
-    def _resume_episode(self):
+    def _resume_episode(self, ensure=False):
+        ep = self._server_resume_episode(0, ensure=ensure)
+        if ep is not None:
+            return ep
         eps = self._all_episodes()
         if not eps:
             return None
@@ -1376,6 +1426,89 @@ class DetailPage(Page):
                 best, best_ratio = e, r
         if best is not None:
             return best
+        for e in eps:
+            if not getattr(e, "watched", 0):
+                return e
+        return eps[0]
+
+    def _match_resume(self, data, guid=""):
+        """从 play_list 里挑出本剧最近看的那一集。
+
+        记录里的 parent_guid 每集都不一样（服务器没回片条目的 guid），所以主
+        要靠剧名比；列表本身按最近观看排序，取第一条命中即可。
+        """
+        want = _norm_title(getattr(self.item, "title", ""))
+        hits = []
+        for x in data or []:
+            if not isinstance(x, dict) or x.get("type") != "Episode":
+                continue
+            same_parent = bool(guid) and str(x.get("parent_guid") or "") == str(guid)
+            same_title = bool(want) and _norm_title(x.get("tv_title") or "") == want
+            if same_parent or same_title:
+                hits.append(x)
+        # 刚起播会出现一条 ts=0 的记录（开局登记），别让它盖住真正看到一半的那集
+        for x in hits:
+            try:
+                if int(x.get("ts") or 0) > 5:
+                    return x
+            except (TypeError, ValueError):
+                continue
+        return hits[0] if hits else None
+
+    def _ensure_tv_resume(self):
+        """同步拿一次服务器续播记录（3 秒内复用，防止连续请求）。"""
+        now = time.time()
+        if self._tv_resume_at and (now - self._tv_resume_at) < 3.0:
+            return
+        self._tv_resume_at = now
+        try:
+            data = self.ctx.api.play_list()
+        except Exception:
+            traceback.print_exc()
+            return
+        self._tv_resume = self._match_resume(data)
+
+    def _server_resume_episode(self, season=0, ensure=True):
+        """按服务器「继续观看」记录挑这一季的续播集（快看完了就跳下一集）。"""
+        if ensure:
+            self._ensure_tv_resume()
+        rec = self._tv_resume
+        if not isinstance(rec, dict):
+            return None
+        try:
+            num = int(rec.get("episode_number") or 0)
+            ts = int(rec.get("ts") or 0)
+            dur = int(rec.get("duration") or 0)
+        except (TypeError, ValueError):
+            return None
+        if num <= 0:
+            return None
+        pool = (self._episodes_of_season(season) if int(season or 0) > 0
+                else self._all_episodes())
+        if not pool:
+            return None
+        target = num
+        if dur > 0 and ts / float(dur) >= 0.97:
+            target = num + 1
+        for e in pool:
+            if int(getattr(e, "episode_number", 0) or 0) == target:
+                return e
+        for e in pool:
+            if int(getattr(e, "episode_number", 0) or 0) == num:
+                return e
+        return None
+
+    def _resume_episode_in(self, season):
+        ep = self._server_resume_episode(season)
+        if ep is not None:
+            return ep
+        eps = self._episodes_of_season(season)
+        if not eps:
+            return None
+        for e in eps:
+            r = float(getattr(e, "progress_ratio", 0.0) or 0.0)
+            if 0.005 < r < 0.98:
+                return e
         for e in eps:
             if not getattr(e, "watched", 0):
                 return e
@@ -1403,11 +1536,154 @@ class DetailPage(Page):
             return ("第 %d 集" % num) if num else "播放"
         return "播放"
 
+    def _season_index_of(self, season):
+        season = int(season or 0)
+        for i, g in enumerate(self.seasons):
+            if int(g.get("number") or 0) == season:
+                return i
+        # 剧集没有分季信息（整部只有一个 season_number=0 的分组）：说「第一季」
+        # 就是这一组，别判成「没有这一季」。
+        if len(self.seasons) == 1 and season in (0, 1):
+            return 0
+        return -1
+
+    def _episodes_of_season(self, season):
+        idx = self._season_index_of(season)
+        if idx < 0:
+            return []
+        return list(self.seasons[idx].get("episodes") or [])
+
+    def _episode_by_number(self, num, season=0):
+        num, season = int(num or 0), int(season or 0)
+        if num <= 0:
+            return None
+        pool = self._episodes_of_season(season) if season > 0 else self._all_episodes()
+        for e in pool:
+            if int(getattr(e, "episode_number", 0) or 0) == num:
+                return e
+        return None
+
+    def _select_season(self, season):
+        """把详情页的季切过去，选集行才跟着变（不然播的是别季的同号集）。"""
+        idx = self._season_index_of(season)
+        if idx < 0:
+            return False
+        if idx != self.season_index:
+            self.season_index = idx
+            self._build_episode_row()
+            self._build_play_button()
+            self._layout_children()
+            self._update_focus()
+            self.update()
+        return True
+
+    def episodes_ready(self):
+        return bool(self._episodes_loaded)
+
+    def queue_season(self, season):
+        """集数还没回来时先记下要哪一季，加载完直接接上，不再重搜一遍。
+
+        只在「同一部片已经在打开中」时用：返回 True 表示已经记下，调用方就
+        当成功，别再去搜——搜一次要多等五秒，人眼就是卡顿。
+        """
+        if self._episodes_loaded:
+            return False
+        self._pending_season = int(season or 0)
+        if self._pending_season > 0:
+            print("[play] 第 %d 季记下待续播，集数到位就开播" % self._pending_season,
+                  flush=True)
+            return True
+        return False
+
+    def _consume_pending_season(self):
+        try:
+            sea = int(getattr(self, "_pending_season", 0) or 0)
+            if sea <= 0:
+                return
+            self._pending_season = 0
+            if self._autoplay_done:
+                return
+            if self.play_season_number(sea):
+                self._autoplay_done = True
+        except Exception:
+            traceback.print_exc()
+
+    def play_episode_number(self, num, season=0):
+        """按季/集直接播（语音「亮剑第二季第十集」）。
+
+        返回 False 表示季或这一集还没加载出来、或者剧里没这一集——调用方要
+        如实回一句「没找到」，别默默停在详情页让人以为语音没反应。
+        """
+        if int(season or 0) > 0 and not self._select_season(season):
+            return False
+        ep = self._episode_by_number(num, season)
+        if ep is None:
+            return False
+        print("[play] 语音指定第 %d 季第 %d 集：%s"
+              % (int(season or 0), int(num or 0),
+                 getattr(ep, "title", "") or getattr(ep, "guid", "")), flush=True)
+        self.navigate.emit("play", ep)
+        return True
+
+    def play_season_number(self, season):
+        """只说「第二季」：切过去，播这一季接着上次看到的地方（没有就第一集）。"""
+        if not self._select_season(season):
+            return False
+        eps = self._episodes_of_season(season)
+        if not eps:
+            return False
+        best, best_ratio = None, 0.0
+        for e in eps:
+            r = float(getattr(e, "progress_ratio", 0.0) or 0.0)
+            if 0.005 < r < 0.98 and r > best_ratio:
+                best, best_ratio = e, r
+        if best is None:
+            for e in eps:
+                if not getattr(e, "watched", 0):
+                    best = e
+                    break
+        if best is None:
+            best = eps[0]
+        print("[play] 语音指定第 %d 季：%s"
+              % (int(season or 0),
+                 getattr(best, "title", "") or getattr(best, "guid", "")), flush=True)
+        self.navigate.emit("play", best)
+        return True
+
     def _play_target(self):
         item = self.item
         if item is not None and getattr(item, "type", "") in ("TV", "Season"):
-            ep = self._resume_episode()
+            # 语音指定了季/集就按季集来，其次才是「接着上次看」
+            want = int(getattr(self.ctx, "play_episode", 0) or 0)
+            want_season = int(getattr(self.ctx, "play_season", 0) or 0)
+            if want > 0 or want_season > 0:
+                self.ctx.play_episode = 0
+                self.ctx.play_season = 0
+                if want_season > 0:
+                    self._select_season(want_season)
+                if want > 0:
+                    ep = self._episode_by_number(want, want_season)
+                    if ep is not None:
+                        print("[play] 语音指定第 %d 季第 %d 集：%s"
+                              % (want_season, want,
+                                 getattr(ep, "title", "") or getattr(ep, "guid", "")),
+                              flush=True)
+                        return ep
+                    print("[play] 语音指定第 %d 季第 %d 集没找到，退回接着上次看"
+                          % (want_season, want), flush=True)
+                elif want_season > 0:
+                    eps = self._episodes_of_season(want_season)
+                    if eps:
+                        print("[play] 语音指定第 %d 季（%d 集可选），从该季接着看"
+                              % (want_season, len(eps)), flush=True)
+                        ep = self._resume_episode_in(want_season)
+                        if ep is not None:
+                            return ep
+            ep = self._resume_episode(ensure=True)
             if ep is not None:
+                print("[play] 接着上次看：%s（服务器续播记录）"
+                      % (getattr(ep, "title", "") or getattr(ep, "guid", "")),
+                      flush=True)
                 return ep
         return self.item or self.detail
 
@@ -1667,7 +1943,7 @@ class DetailPage(Page):
                     idx = self.season_row.cards.index(card)
                 except ValueError:
                     idx = 0
-            self._select_season(idx)
+            self._select_season_index(idx)
         except Exception:
             traceback.print_exc()
 
@@ -1680,7 +1956,12 @@ class DetailPage(Page):
         except Exception:
             traceback.print_exc()
 
-    def _select_season(self, idx):
+    def _select_season_index(self, idx):
+        """按分组下标切季（左右键 / 遥控切季用）。
+
+        注意别叫 _select_season：那个是按「第几季」的季号切，两个同名会让后
+        定义的把前一个整个盖掉，语音说「第 N 季」就永远跳不动。
+        """
         try:
             if not self.seasons:
                 return

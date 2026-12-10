@@ -8,6 +8,7 @@ fnos-tv-launcher 的 TV 后端服务器 (端口 8765)
 
 import http.server
 import socketserver
+import urllib.error
 import urllib.request
 import urllib.parse
 import re
@@ -19,6 +20,54 @@ PORT = 8765
 HOST = "127.0.0.1"
 TV_STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)))
 NAS_URL = "http://127.0.0.1:1905"
+
+LIVE_SOURCE_FILE = "/usr/local/share/fnos-tv/live_source.json"
+PANEL_LIVE_API = "http://127.0.0.1:18620/api/live-source"
+
+
+class _NoCrossRedirect(urllib.request.HTTPRedirectHandler):
+    """只允许同主机跳转的 opener。
+
+    审计 v2 F-19B：/api/channels 是「把 src 拉下来原样回给页面」的代理。
+    原来任意 http/https 都能拉、而且跟着 302 走到底——一个远端的 m3u 只要
+    302 到 http://127.0.0.1:18620/api/config，就能把面板配置（含 NAS 账号）
+    读出来再回给页面。这里把跨主机跳转直接掐掉，只放行同主机。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlparse(req.full_url)
+        new = urllib.parse.urlparse(newurl)
+        if new.scheme not in ("http", "https") or new.hostname != old.hostname:
+            raise urllib.error.HTTPError(
+                newurl, code, "跨主机跳转已拒绝: %s" % (newurl,), headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_text(url, timeout=15):
+    """带同主机跳转限制地拉一段文本。"""
+    opener = urllib.request.build_opener(_NoCrossRedirect)
+    req = urllib.request.Request(url)
+    req.add_header("User-Agent", "Mozilla/5.0")
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def configured_m3u():
+    """当前配置的直播源地址（面板接口优先，文件兜底）。"""
+    try:
+        req = urllib.request.Request(PANEL_LIVE_API)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            got = json.loads(resp.read().decode("utf-8", "replace"))
+        val = str((got or {}).get("m3u") or "").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    try:
+        with open(LIVE_SOURCE_FILE, encoding="utf-8") as fh:
+            return str((json.load(fh) or {}).get("m3u", "")).strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
 
 
 # 前端分类 id（与 js/app.js 的 CATEGORIES 保持一致）
@@ -144,25 +193,20 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
                              "updated": data.get("updated", "")})
 
     def handle_channels(self):
-        """拉取 M3U 源并转成 JSON：/api/channels?src=<m3u 地址>，不传 src 用默认 1905"""
+        """拉取 M3U 源并转成 JSON：/api/channels?src=<m3u 地址>，不传 src 用配置里的。
+
+        审计 v2 F-19B：这个接口原来接受任意 http/https 地址并把响应体原样
+        回给调用方，等于一个本机 SSRF 代理（任何本机进程都能借它读内网/
+        回环页面）。现在只认「面板里配置过的那一个源」——src 参数必须和
+        配置值一致（或不传），并且跨主机跳转一律拒绝。
+        """
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        src = (query.get("src") or [""])[0].strip()
-        if not src:
-            try:
-                req = urllib.request.Request(
-                    "http://127.0.0.1:18620/api/live-source")
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    got = json.loads(resp.read().decode("utf-8", "replace"))
-                src = str((got or {}).get("m3u") or "").strip()
-            except Exception:
-                src = ""
-        if not src:
-            conf = os.path.join("/usr/local/share/fnos-tv", "live_source.json")
-            try:
-                with open(conf, encoding="utf-8") as fh:
-                    src = (json.load(fh) or {}).get("m3u", "").strip()
-            except (OSError, ValueError, AttributeError):
-                src = ""
+        asked = (query.get("src") or [""])[0].strip()
+        src = configured_m3u()
+        if asked:
+            if not src or asked != src:
+                self.send_json(403, {"error": "只允许拉取面板里配置的直播源"})
+                return
         if not src:
             src = NAS_URL + "/"
         if urllib.parse.urlparse(src).scheme not in ("http", "https"):
@@ -170,10 +214,7 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         try:
-            req = urllib.request.Request(src)
-            req.add_header("User-Agent", "Mozilla/5.0")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                text = resp.read().decode("utf-8", errors="replace")
+            text = fetch_text(src, timeout=15)
         except Exception as e:
             self.send_json(502, {"error": f"拉取直播源失败: {e}"})
             return
@@ -188,7 +229,13 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # 审计 v2 F-19B：原来是 `ACAO: *`，等于任何网页都能跨站读这个
+        # 本机接口（配合 src 就是一个远程 SSRF）。页面本身同源，不需要它。
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin in ("http://127.0.0.1:%d" % PORT,
+                      "http://localhost:%d" % PORT):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)

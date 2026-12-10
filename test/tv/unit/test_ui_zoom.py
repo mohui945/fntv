@@ -1,15 +1,14 @@
 # -*- coding: utf-8 -*-
-"""4K 屏 UI 缩放（1.9.66）。
+"""大屏 UI 缩放：网页按「逻辑屏高 / 1080」换算。
 
-用户报：「光鸭媒体库，大小不对。分辨率高了，然后它显示的小了。」
+历史：4K 上网页变小，当时的修法是 zoomFactor = 物理屏高/1080。
+2026-12-09 换成显示模式自动识别时发现 Qt 报的是**逻辑**尺寸：这台机器
+Xft.dpi=144 → dpr 恒 1.5，1080p 下 geometry.height()=720、4K 下 1440，
+而 Chromium 渲染 CSS px 时还会再乘一次 dpr。所以正确倍数是 逻辑高/1080：
+1080p→0.667、4K→1.333，物理像素正好等于「1080p 设计稿 × 物理高/1080」。
+按老的「物理高/1080 取 0.25 倍数」算，dpr=1.5 时会大 12.5% / 小 6%。
 
-根因：原生首页按屏幕比例算尺寸（home_metrics：unit = (屏宽-80)/9），4K 上自动
-变大；但网页视图不是 —— QtWebEngine 在 devicePixelRatio=1 的 4K 屏上按 1:1
-渲染 CSS 像素，而 tv_inject.js 的注入字号和各网页应用的 CSS 全是固定 px、按
-1080p 写的。真机实测 window.innerWidth=3840、dpr=1，媒体库海报只有 242px 宽
-（占屏宽 6%，1080p 下本应 12%）—— 用户看到的就是「分辨率高了反而变小」。
-
-修法：web 视图 zoomFactor = 屏高 / 1080。这里钉住换算规则与边界。
+这里钉住换算规则与边界。
 """
 import pytest
 
@@ -20,15 +19,14 @@ def L(tvmod):
 
 
 @pytest.mark.parametrize("height,expected", [
-    (1080, 1.0),     # 基准分辨率，不缩放
-    (2160, 2.0),     # 4K（真机 3840x2160）
-    (1440, 1.25),    # 2K：取 0.25 整数倍，避免非整缩放让字体发虚
-    (1600, 1.5),
-    (720, 1.0),      # 低于基准不缩小，clamp 到 1.0
+    (720, 0.667),    # 1080p 屏在 dpr=1.5 下的逻辑高（真机 Xft.dpi=144）
+    (1080, 1.0),     # 设计基准：逻辑高正好 1080
+    (1440, 1.333),   # 4K 屏在 dpr=1.5 下的逻辑高
+    (2160, 2.0),     # dpr=1 的 4K 屏
     (0, 1.0),        # 拿不到屏幕尺寸时保持原样
 ])
 def test_zoom_by_screen_height(L, height, expected):
-    assert L.ui_zoom_factor(height) == pytest.approx(expected)
+    assert L.ui_zoom_factor(height) == pytest.approx(expected, abs=0.002)
 
 
 def test_zoom_handles_garbage_height(L):
@@ -57,9 +55,10 @@ def test_zoom_env_bad_value_falls_back_to_screen(L):
 
 
 def test_zoom_clamped(L):
-    """上限 3 倍：再大就会出现布局溢出。"""
+    """上限 3 倍（再大布局就溢出）、下限 0.5 倍。"""
     assert L.ui_zoom_factor(10000) == 3.0
     assert L.ui_zoom_factor(2160, "99") == 3.0
+    assert L.ui_zoom_factor(100) == 0.5
 
 
 def test_zoom_applied_on_every_load(L):

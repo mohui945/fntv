@@ -47,12 +47,21 @@ def emit(ok, text, meta=None):
 
 
 def main():
-    prompt = " ".join(sys.argv[1:]).strip()
+    args = sys.argv[1:]
+    route = False
+    if args[:1] == ["--route"]:
+        # 二次识别：桌面没解析出动作的句子，交给模型判断「给指令」还是「回答」
+        route = True
+        args = args[1:]
+    prompt = " ".join(args).strip()
     if not prompt:
         emit(False, "问题是空的")
         return 0
     url = "http://127.0.0.1:%d/api/ai/chat" % panel_port()
-    body = json.dumps({"q": prompt}, ensure_ascii=False).encode("utf-8")
+    payload = {"q": prompt}
+    if route:
+        payload["route"] = 1
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url, data=body,
         headers={"Content-Type": "application/json; charset=utf-8"})
@@ -71,6 +80,14 @@ def main():
         return 0
     except (OSError, ValueError) as exc:
         emit(False, "调用面板失败：%r" % (exc,))
+        return 0
+    if data.get("route"):
+        payload = data.get("route") or {}
+        print(json.dumps({"ok": bool(data.get("ok")),
+                          "text": payload.get("text") or "",
+                          "route": payload,
+                          "meta": data.get("meta") or {}},
+                         ensure_ascii=False), flush=True)
         return 0
     if data.get("ok") and data.get("answer"):
         emit(True, str(data["answer"]), data.get("meta") or {})

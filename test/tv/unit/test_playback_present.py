@@ -59,9 +59,14 @@ def test_native_launch_and_exit_handle_resolution(tvmod):
     assert "self._playback_mode = enter_playback_mode()" in src
     assert "if getattr(self, \"_playback_mode\", False):" in src
     assert "ensure_widescreen()" in src
-    # 4K30 下 UI 会卡/半屏，桌面必须常驻 1080p60
-    assert "target = PLAYBACK_MODE" in src
-    assert "FNOS_TV_DESKTOP_4K" in src
+    # 桌面模式不再写死 1080p：规则在 tv_display（4K30 屏自动退回 1080p60，
+    # 4K60 屏自动上 4K），启动器只负责执行
+    disp = _read("app/server/tv_display.py")
+    assert "DISPLAY_MIN_HZ = 50.0" in disp
+    assert "def pick_display_mode(" in disp
+    assert "def playback_fallback(" in disp
+    assert "apply_display_mode()" in src
+    assert "FNOS_TV_DESKTOP_4K" in disp
 
 
 def test_web_overlay_uses_display_gpu():

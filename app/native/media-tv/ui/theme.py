@@ -25,9 +25,21 @@ _scale = 1.0
 
 
 def set_screen(width: int, height: int):
-    """按屏宽计算缩放系数（3840x2160 -> 2.0）。"""
+    """按屏高计算缩放系数（与直播、网页同一基准）。
+
+    以前按宽算（width/1920）：16:9 屏上和按高完全等价，但接 21:9 / 4:3 屏时
+    会和直播（高/1080）、网页（逻辑高/1080）对不上，一个偏大一个偏小。
+    注意 Qt 报的是逻辑尺寸：这台机器 Xft.dpi=144、dpr=1.5，1080p 下
+    geometry 是 1280x720，height/1080 = 0.667，乘 dpr 后物理像素正好 1.0。
+    """
     global _scale
-    _scale = max(0.6, min(4.0, width / BASE_W))
+    try:
+        h = float(height or 0)
+    except (TypeError, ValueError):
+        h = 0.0
+    if h <= 0:
+        h = BASE_H
+    _scale = max(0.6, min(4.0, h / BASE_H))
     return _scale
 
 

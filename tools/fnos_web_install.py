@@ -7,9 +7,10 @@
         --fpk /vol1/1000/fnos-desktop-1.11.45.fpk \
         --app fnos-desktop --version 1.11.45
 
-    # 换机器/换号
-    python3 tools/fnos_web_install.py --host laomi999.fnos.net \
-        --user mohui945 --password m810125228 ...
+    # 换机器/换号：口令只走环境变量，不要写命令行（argv 会进 ps / /proc/<pid>/cmdline）
+    FNOS_WEB_HOST=<your-fnid>.fnos.net FNOS_WEB_USER=<user> \
+    FNOS_WEB_PASSWORD=<password> \
+    python3 tools/fnos_web_install.py --fpk ... --app fnos-desktop --version ...
 
 ## 为什么这么走
 
@@ -35,6 +36,7 @@
 """
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.parse
@@ -147,14 +149,27 @@ def api(c, url, body):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="laomi999.fnos.net", help="面板域名（FN Connect 或局域网 IP:端口）")
-    ap.add_argument("--user", default="mohui945")
-    ap.add_argument("--password", default="m810125228")
+    # 审计 F-15（2026-12-09）：这三项原来写死真机域名/账号/口令，仓库里等于明文
+    # 发凭据。现在默认值一律走环境变量，命令行参数留空就直接报错，不做兜底。
+    ap.add_argument("--host", default=os.environ.get("FNOS_WEB_HOST", ""),
+                    help="面板域名（FN Connect 或局域网 IP:端口），默认读 FNOS_WEB_HOST")
+    ap.add_argument("--user", default=os.environ.get("FNOS_WEB_USER", ""),
+                    help="默认读 FNOS_WEB_USER")
+    ap.add_argument("--password", default=os.environ.get("FNOS_WEB_PASSWORD", ""),
+                    help="不要写在命令行（会进 ps/proc），默认读 FNOS_WEB_PASSWORD")
     ap.add_argument("--fpk", required=True, help="fpk 在 fnOS 机器上的绝对路径")
     ap.add_argument("--app", required=True, help="应用名，如 fnos-desktop")
     ap.add_argument("--version", required=True, help="包里 manifest 的版本号")
     ap.add_argument("--wizard-de", default="tv", help="安装向导选桌面环境")
     a = ap.parse_args()
+
+    missing = [n for n, v in (("host", a.host), ("user", a.user),
+                              ("password", a.password)) if not v]
+    if missing:
+        print("缺少 %s：用环境变量 FNOS_WEB_HOST / FNOS_WEB_USER / "
+              "FNOS_WEB_PASSWORD 提供（别放到命令行参数里）" % "、".join(missing),
+              file=sys.stderr)
+        return 2
 
     import websocket
     tgt = pick_target(a.host)

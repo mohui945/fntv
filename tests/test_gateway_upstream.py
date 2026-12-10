@@ -44,9 +44,18 @@ def _fake_env(monkeypatch, journal, restart_succeeds=True):
         return 0, ""
 
     monkeypatch.setattr(panel, "run", fake_run)
+    import tempfile
+    stamp = os.path.join(tempfile.gettempdir(), "panel-gwfix-test.ts")
+    try:
+        os.unlink(stamp)
+    except OSError:
+        pass
+    monkeypatch.setattr(panel, "APP_REKICK_STAMP", stamp)
     logs = []
     monkeypatch.setattr(panel, "log", lambda msg, *a: logs.append(msg))
-    monkeypatch.setattr(panel, "time", type("T", (), {"sleep": staticmethod(lambda s: None)}))
+    monkeypatch.setattr(panel, "time", type("T", (), {
+        "sleep": staticmethod(lambda s: None),
+        "time": staticmethod(lambda: 0.0)}))
     return calls, logs
 
 
@@ -96,3 +105,48 @@ def test_other_prefix_lines_ignored(monkeypatch):
     other = REGISTER.replace("/app/fnos-desktop", "/app/Harness")
     calls, logs = _fake_env(monkeypatch, [other])
     assert panel._gateway_upstream_state() == "unknown"
+
+
+def test_late_remove_after_register_still_restarts(monkeypatch):
+    """装完那一刻读到 registered，但十秒后又来一条 remove —— 沉降窗口要接住。
+
+    真机 kankan 2026-12-09 20:04：20:04:32 upstream register（新版装好）、
+    20:04:42 upstream remove（卸载那一侧的队列晚到），于是 20:05:36 核对时
+    网关里其实已经没了，手机 App 点开就是 Not Found。
+    """
+    calls, logs = _fake_env(monkeypatch, [REGISTER, REMOVE])
+    panel.ensure_gateway_upstream()
+    assert any(c[:3] == ["systemctl", "restart", panel.GATEWAY_UNIT] for c in calls)
+    assert any("已重新注册" in m for m in logs)
+
+
+def test_panel_imports_socket_for_peercred():
+    """panel 一旦漏 import socket，app.sock 就把不起来，网关那一跳必然 Not Found。
+
+    真机日志：`应用网关 socket 启动失败：name 'socket' is not defined`，
+    每 3 秒重试一次，手机 App 里一直是那句 Not Found，而 18620 完全正常。
+    """
+    assert panel.socket is not None
+
+
+def test_restart_fail_schedules_app_rekick(monkeypatch):
+    """重启网关不管用时，改为安排一次 stop/start 本应用。
+
+    kankan 实测：重启 trim_http_cgi 不产生 register；只 start 一个 running 的
+    应用是 no-op；只有 stop + start 会重新注册（20:33:18 的 register 就是它）。
+    """
+    calls, logs = _fake_env(monkeypatch, [REMOVE], restart_succeeds=False)
+    panel.ensure_gateway_upstream()
+    assert any("systemd-run" in c[0] for c in calls), calls
+    unit_call = [c for c in calls if "systemd-run" in c[0]][0]
+    assert "fnos-tv-gwfix" in " ".join(unit_call)
+    assert any("已安排" in m for m in logs)
+
+
+def test_rekick_respects_cooldown(monkeypatch):
+    """冷却期内不重复安排重拉，免得每次开机都把自己的桌面掐一次。"""
+    calls, logs = _fake_env(monkeypatch, [REMOVE], restart_succeeds=False)
+    panel.ensure_gateway_upstream()
+    panel.ensure_gateway_upstream()
+    assert len([c for c in calls if "systemd-run" in c[0]]) == 1
+    assert any("先等 sac 自己补" in m for m in logs)

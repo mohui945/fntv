@@ -41,6 +41,15 @@
 
   function pad2(n) { return n < 10 ? "0" + n : "" + n; }
 
+  // 审计 v2 F-18：照片名来自 NAS 上的文件名（可能是别人传上来的），
+  // 拼进 innerHTML 会在电视上执行脚本。拼 HTML 的文本一律过 esc()。
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+               "'": "&#39;" }[c];
+    });
+  }
+
   function fmtDay(day) {
     var p = day.split("-");
     if (p.length !== 3) return day;
@@ -82,9 +91,9 @@
       sec.className = "day";
       var head = document.createElement("div");
       head.className = "day-head";
-      head.innerHTML = "<span>" + f.label + "</span>" +
-        "<span class=\"weekday\">" + f.week + "</span>" +
-        "<span class=\"count\">" + d.items.length + " 张</span>";
+      head.innerHTML = "<span>" + esc(f.label) + "</span>" +
+        "<span class=\"weekday\">" + esc(f.week) + "</span>" +
+        "<span class=\"count\">" + esc(d.items.length) + " 张</span>";
       sec.appendChild(head);
       var rowEl = document.createElement("div");
       rowEl.className = "row";
@@ -198,10 +207,12 @@
     el.viewerImg.src = "/orig?id=" + it.id;
     el.viewerNav.textContent = (viewerIdx + 1) + " / " + flat.length;
     var bits = [];
-    bits.push("<span>" + (it.name || "") + "</span>");
-    bits.push("<span class=\"dim\">" + (it.time || "").replace(/:/g, "-").replace(" ", " ") + "</span>");
-    if (it.w && it.h) bits.push("<span class=\"dim\">" + it.w + " × " + it.h + "</span>");
-    if (it.mp) bits.push("<span class=\"dim\">" + it.mp + "</span>");
+    bits.push("<span>" + esc(it.name || "") + "</span>");
+    bits.push("<span class=\"dim\">" + esc((it.time || "").replace(/:/g, "-")) + "</span>");
+    if (it.w && it.h) {
+      bits.push("<span class=\"dim\">" + esc(it.w) + " × " + esc(it.h) + "</span>");
+    }
+    if (it.mp) bits.push("<span class=\"dim\">" + esc(it.mp) + "</span>");
     el.viewerInfo.innerHTML = bits.join("");
     el.viewerInfo.classList.toggle("hidden", !infoVisible);
   }

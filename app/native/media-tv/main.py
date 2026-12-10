@@ -55,8 +55,12 @@ def ctl_alive():
         return False
 
 
-def ctl_push(query, autoplay=False, timeout=6.0):
-    """把「搜这个」发给已经在跑的影视TV；返回 (ok, reason)。"""
+def ctl_push(query, autoplay=False, timeout=6.0, episode=0, season=0):
+    """把「搜这个」发给已经在跑的影视TV；返回 (ok, reason)。
+
+    episode>0 / season>0 表示「直接播第 N 季第 M 集」：搜索词为空时就是
+    让当前详情页跳季/跳集。
+    """
     import json
     import socket as _socket
     try:
@@ -66,8 +70,12 @@ def ctl_push(query, autoplay=False, timeout=6.0):
     except OSError as exc:
         return False, "没连上正在跑的影视TV：%r" % (exc,)
     try:
-        s.sendall((json.dumps({"search": query, "autoplay": bool(autoplay)},
-                              ensure_ascii=False) + "\n").encode())
+        req = {"search": query, "autoplay": bool(autoplay)}
+        if int(episode or 0) > 0:
+            req["episode"] = int(episode)
+        if int(season or 0) > 0:
+            req["season"] = int(season)
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = s.recv(4096)
@@ -131,10 +139,19 @@ def _serve_ctl(win):
                 except ValueError:
                     req = {}
                 q = str(req.get("search") or "").strip()
-                if not q:
+                try:
+                    ep = int(req.get("episode") or 0)
+                except (TypeError, ValueError):
+                    ep = 0
+                try:
+                    sea = int(req.get("season") or 0)
+                except (TypeError, ValueError):
+                    sea = 0
+                if not q and ep <= 0 and sea <= 0:
                     body = {"ok": False, "reason": "没说搜什么"}
                 else:
-                    todo.put((q, bool(req.get("autoplay"))))
+                    # 空搜索词 + 季/集 = 在当前详情页跳（「第六集」「第二季」）
+                    todo.put((q, bool(req.get("autoplay")), ep, sea))
                     body = {"ok": True}
                 try:
                     conn.sendall((json.dumps(body, ensure_ascii=False) + "\n").encode())
@@ -146,10 +163,82 @@ def _serve_ctl(win):
     def drain():
         try:
             while True:
-                q, autoplay = todo.get_nowait()
-                print("[ctl] search %r autoplay=%s" % (q, autoplay), flush=True)
+                q, autoplay, ep, sea = todo.get_nowait()
+                print("[ctl] search %r autoplay=%s season=%d episode=%d"
+                      % (q, autoplay, sea, ep), flush=True)
+                if q and (ep > 0 or sea > 0):
+                    # 已经在看同一部：别再搜一遍（搜一次要好几秒，还会把正在
+                    # 播的画面切走），直接在详情页跳季/跳集。
+                    page = win.pages.get("detail")
+                    cur = ""
+                    try:
+                        obj = getattr(page, "item", None) or getattr(page, "detail", None)
+                        cur = str(getattr(obj, "title", "") or "")
+                    except Exception:
+                        cur = ""
+                    # 这套库的季是各自一个条目：正在看「庆余年 第二季」时说
+                    # 第一季，不能原地跳，得重新搜条目；只有标题里就是这一季
+                    # （或没指定季/第一季）才原地跳。
+                    from core.textnum import cn_num
+                    import re as _re
+                    m = _re.search(r"第([一二三四五六七八九十0-9]+)季", cur or "")
+                    if m:
+                        # 标题里写了季：只有就是这一季，才能原地跳
+                        got = m.group(1)
+                        want = cn_num(sea) if sea > 0 else ""
+                        title_has_season = bool(want) and got in (want, str(sea))
+                    else:
+                        # 标题没写季：这条一般是整部（等于第一季），只认第一季/
+                        # 不指定季；说第二季必须去搜真正的第二季条目
+                        title_has_season = int(sea or 0) <= 1
+                    if cur and (q in cur or cur in q) and title_has_season:
+                        # 标题已经是这一季的条目时，条目内部那一季就是 season 1
+                        eff = 1 if (sea > 1 and title_has_season) else sea
+                        if page is not None and ep > 0:
+                            # 条目内部只有一季，集号按条目算
+                            ok = bool(page.play_episode_number(ep, 0))
+                        elif page is not None and eff > 0:
+                            # 这部剧正在放（播放页上的那集就在本片集列表里）：
+                            # 「播放第二季」只是指这部片，别把人从第 12 集打回第 1 集
+                            playing = None
+                            pl = win.pages.get("player")
+                            if pl is not None and win.current_name == "player":
+                                playing = getattr(pl, "item", None)
+                            same_show = bool(
+                                playing is not None and any(
+                                    str(getattr(e, "guid", "")) == str(
+                                        getattr(playing, "guid", ""))
+                                    for e in (getattr(page, "episodes", None) or [])))
+                            if same_show:
+                                print("[ctl] 这部剧正在放，季请求原地不动", flush=True)
+                                ok = True
+                            else:
+                                ok = bool(page.play_season_number(eff))
+                            if not ok and not page.episodes_ready():
+                                # 集数还在路上：记下待续播，等加载完直接接上，
+                                # 别为了同一部片再搜一遍（要多等五秒）
+                                ok = bool(page.queue_season(eff))
+                        else:
+                            # 只说片名、人就在这部片详情页：原地不动就算成功
+                            ok = True
+                        print("[ctl] 同片直跳 season=%d episode=%d -> %s"
+                              % (sea, ep, ok), flush=True)
+                        if ok:
+                            continue
+                if not q and (ep > 0 or sea > 0):
+                    # 就在当前详情页跳季/跳集，找不到就明说
+                    page = win.pages.get("detail")
+                    if page is not None and ep > 0:
+                        ok = bool(page.play_episode_number(ep, sea))
+                    elif page is not None:
+                        ok = bool(page.play_season_number(sea))
+                    else:
+                        ok = False
+                    print("[ctl] jump season=%d episode=%d -> %s"
+                          % (sea, ep, ok), flush=True)
+                    continue
                 win.show_page("search", None, push=False)
-                win.pages["search"].start_external_search(q, autoplay)
+                win.pages["search"].start_external_search(q, autoplay, ep, sea)
         except _queue.Empty:
             pass
 
@@ -190,6 +279,10 @@ class AppContext:
         self.provider = MediaProvider(self.api)
         self.images = ImageStore(self.api)
         self.window = None
+        # 语音「播亮剑第 10 集」：等详情页的剧集列表到位后按集数挑，挑完清掉
+        self.play_episode = 0
+        # 语音里的「第二季」：0 = 不指定季
+        self.play_season = 0
         # 登录失败原因（首页空态用它给出可操作提示，而不是只写「没有内容」）
         self.login_error = ""
         # 本次启动是否真的现场登录过（token 为空/失效）——登录成功后要重拉首页，
@@ -590,13 +683,17 @@ def make_app(argv):
     parser.add_argument("--search", default="", help="启动后直接搜索这个关键词")
     parser.add_argument("--autoplay", action="store_true",
                         help="配合 --search：搜到第一个影视结果后直接播放")
+    parser.add_argument("--episode", type=int, default=0,
+                        help="配合 --search/--autoplay：直接播第 N 集")
+    parser.add_argument("--season", type=int, default=0,
+                        help="配合 --episode：第 N 季（不填按剧集自带的季）")
     args, qt_args = parser.parse_known_args(argv)
 
     # 已经有影视TV 在跑：把关键词发过去，自己不开第二个窗口。
     # 语音「播放某某」以前是杀掉重开，用户看到的就是「先退出再进来」。
     if args.search and not args.screenshot and ctl_alive():
         import json as _json
-        ok, why = ctl_push(args.search, args.autoplay)
+        ok, why = ctl_push(args.search, args.autoplay, args.episode, args.season)
         print("[ctl] push %r -> ok=%s %s" % (args.search, ok, why), flush=True)
         # 启动器要按这一行判断成败，别让它去猜中文日志
         print(_json.dumps({"ok": ok, "reason": why}, ensure_ascii=False), flush=True)
@@ -678,7 +775,8 @@ def make_app(argv):
         # 语音入口：搜索页正常显示（用户能看到搜了什么/几个结果），autoplay
         # 只负责把第一个结果送进详情/播放，不改变搜索页的交互。
         win.show_page("search", None, push=False)
-        win.pages["search"].start_external_search(args.search, args.autoplay)
+        win.pages["search"].start_external_search(args.search, args.autoplay,
+                                                  args.episode, args.season)
     # 常驻控制口：之后语音再说什么，同一窗口换搜索词，不重启进程。
     ctl_timer, ctl_srv = _serve_ctl(win)
     app._fn_media_ctl = (ctl_timer, ctl_srv)      # 防回收

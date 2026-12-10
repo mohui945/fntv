@@ -116,7 +116,10 @@ def test_panel_page_retries_instead_of_red_error():
     src = _src()
     assert "function panelOfflineTick" in src
     assert "function panelOnline" in src
-    assert "panelOfflineTick()" in src, "拉不到状态要进重试态"
+    assert "panelOfflineTick(e)" in src, "拉不到状态要进重试态（并把错误原文带进去）"
+    # 失败不能只是傻等：连续失败要自己重载页面，否则真机上会永远停在「重启中」
+    assert "location.reload()" in src, "连续失败要能自愈重载"
+    assert "sessionStorage.getItem('fnosTvReloadAt')" in src, "重载要节流，不能变成死循环"
     # 旧的「一失败就写死红字」不能回来
     assert "catch(function(){msg('msg','无法连接面板服务',false);})" not in src
 

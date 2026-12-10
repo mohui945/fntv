@@ -715,10 +715,48 @@ class SchemeHandler(QWebEngineUrlSchemeHandler):
         # fnosnative:// 请求就会撞上。
         self._buffers = {}
 
+    # 允许发起 fnosnative:// 的来源主机。飞牛自带的影视/音乐/相册页都在
+    # NAS 域下，自建页面（直播/相册/文件）在 127.0.0.1，除此之外一律拒绝。
+    # 审计 v2 F-19C：原来 requestStarted 完全不看 initiator，浏览器里只要
+    # 有个页面能发 fnosnative://play，就能把电视切到一个任意 URL 的原生播放
+    # （顺带带上当前会话 cookie 与 referer）。
+    LOCAL_ORIGINS = ("127.0.0.1", "localhost")
+
+    def _origin_allowed(self, host):
+        host = (host or "").lower()
+        if host in self.LOCAL_ORIGINS:
+            return True
+        try:
+            nas = (getattr(getattr(self._player, "win", None), "nas_host", "") or "").lower()
+        except Exception:
+            nas = ""
+        return bool(nas) and host == nas
+
     def requestStarted(self, job):
         try:
             url = job.requestUrl().toString()
         except RuntimeError:
+            return
+        try:
+            initiator = job.initiator()
+            src_host = initiator.host() if initiator is not None else ""
+        except (AttributeError, RuntimeError, TypeError):
+            src_host = ""
+        if not self._origin_allowed(src_host):
+            print("[native] 拒绝来自 %r 的 fnosnative 请求：%s"
+                  % (src_host or "(空)", url[:80]), flush=True)
+            # 回一个空响应而不是直接 drop：drop 会让页面里的 <img>/<audio>
+            # 一直挂在 pending 上，看着像播放卡住。
+            try:
+                buf = QBuffer()
+                buf.setData(QByteArray(b""))
+                buf.open(QIODevice.OpenModeFlag.ReadOnly)
+                self._buffers[id(job)] = buf
+                job.destroyed.connect(
+                    lambda *_a, k=id(job): self._buffers.pop(k, None))
+                job.reply(b"text/plain", buf)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
             return
         buf = QBuffer()
         buf.setData(QByteArray(b"ok"))

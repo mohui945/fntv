@@ -786,8 +786,14 @@ async function loadSidebarChannels() {
 
     if (!Array.isArray(channels) || channels.length === 0) {
         try {
+            // 后端只接受面板里配置的那一个源（带错的 src 会 403），
+            // 所以带 src 拿不到就退回「不带 src」再问一次。
             const src = (localStorage.getItem("fnos_tv_source") || "").trim();
-            const res = await fetch(src ? "/api/channels?src=" + encodeURIComponent(src) : "/api/channels");
+            let url = src ? "/api/channels?src=" + encodeURIComponent(src) : "/api/channels";
+            let res = await fetch(url);
+            if (!res.ok && src) {
+                res = await fetch("/api/channels");
+            }
             if (res.ok) channels = await res.json();
         } catch (e) {
             console.warn("获取频道列表失败:", e);

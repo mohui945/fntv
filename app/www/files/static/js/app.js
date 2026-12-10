@@ -73,6 +73,16 @@
     document.documentElement.style.setProperty("--cols", String(cols));
   }
 
+  // 审计 v2 F-18：文件名是外部输入（SMB/U 盘/下载目录都可能放恶意文件名），
+  // 拼进 innerHTML 就等于让人在电视上执行任意脚本。所有拼 HTML 的文本
+  // No.1 走这个转义函数。
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+               "'": "&#39;" }[c];
+    });
+  }
+
   function fmtSize(n) {
     if (!n && n !== 0) return "";
     if (n < 1024) return n + " B";
@@ -316,9 +326,9 @@
     if (!it) return;
     el.viewerImg.src = rawUrl(it.path);
     el.viewerNav.textContent = (viewerIdx + 1) + " / " + viewerList.length;
-    el.viewerInfo.innerHTML = "<span>" + it.name + "</span>" +
-      "<span class='dim'>" + fmtSize(it.size) + "</span>" +
-      "<span class='dim'>" + fmtTime(it.mtime) + "</span>";
+    el.viewerInfo.innerHTML = "<span>" + esc(it.name) + "</span>" +
+      "<span class='dim'>" + esc(fmtSize(it.size)) + "</span>" +
+      "<span class='dim'>" + esc(fmtTime(it.mtime)) + "</span>";
   }
 
   function closeViewer() {

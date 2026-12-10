@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -32,6 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -198,12 +200,226 @@ def _tts_argv(text):
             "-a", "150", "--stdout", py or text], {}
 
 
-def speak(text):
-    """把回应语播出来。必须走 PulseAudio（paplay），不能直接怼 ALSA：
-    AEC 要拿默认 sink 的 monitor 当参考，绕过 PulseAudio 的回声就减不掉。"""
+def split_pieces(text, max_len=36):
+    """把一段话切成适合「一句一句读 + 一句一句显示」的小块。
+
+    按句读切，超长的再按逗号/顿号切一刀，还超就硬切。字幕同步靠它：
+    每块读完才换下一句，读者跟得上，也方便中途按键叫停。
+    """
+    text = " ".join(str(text or "").split())
+    if not text:
+        return []
+    out, buf = [], ""
+    for ch in text:
+        buf += ch
+        if ch in "。！？!?；;\n" and len(buf.strip()) >= 2:
+            out.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        out.append(buf.strip())
+    pieces = []
+    for seg in out:
+        if len(seg) <= max_len:
+            pieces.append(seg)
+            continue
+        # 长的按逗号再切，实在不行按字数硬切
+        part = ""
+        for ch in seg:
+            part += ch
+            if ch in "，、,：: " and len(part) >= max_len // 2:
+                pieces.append(part.strip())
+                part = ""
+            elif len(part) >= max_len:
+                pieces.append(part.strip())
+                part = ""
+        if part.strip():
+            pieces.append(part.strip())
+    return [x for x in pieces if x]
+
+
+_TTS_ENGINE = {"mod": None, "tried": False}
+
+
+def _tts_engine():
+    """按绝对路径拿 tts_engine（懒加载，避免和它互相 import 成环）。
+
+    唤醒回应语也要跟回答同一个音色——用户听到的两个声音不该一个播音腔、
+    一个机械音。这里只调用「合成到文件 + 播」这两步，不调 tts_engine.speak()：
+    那个函数失败时会反过来调本模块的 speak()，就成了递归。
+    """
+    if _TTS_ENGINE["tried"]:
+        return _TTS_ENGINE["mod"]
+    _TTS_ENGINE["tried"] = True
+    key = "fnos_tv_tts_engine"
+    mod = sys.modules.get(key)
+    if mod is not None:
+        _TTS_ENGINE["mod"] = mod
+        return mod
+    try:
+        import importlib.util
+        # 唤醒进程跑的是 /usr/local/bin/fnos-tv-wake-word.py，同目录里没有
+        # tts_engine.py（2.5.15 就是栽在「复制过去的脚本 import 不到兄弟模块」），
+        # 所以按候选目录逐个找，不能只看 __file__ 旁边。
+        bases = (Path(__file__).resolve().parent,
+                 Path("/usr/local/apps/@appcenter/fnos-desktop/server"),
+                 Path("/usr/local/bin"))
+        path = None
+        for base in bases:
+            cand = base / "tts_engine.py"
+            if cand.is_file():
+                path = cand
+                break
+        if path is None:
+            log("找不到 tts_engine.py，回应语只能用机械音")
+            return None
+        spec = importlib.util.spec_from_file_location(key, str(path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[key] = mod
+        spec.loader.exec_module(mod)
+        _TTS_ENGINE["mod"] = mod
+        return mod
+    except Exception as exc:                    # noqa: BLE001
+        log("回应语音模块加载失败：%r" % (exc,))
+        return None
+
+
+_CACHE_DIR = Path(tempfile.gettempdir()) / "fnos-tv-tts-cache"
+_CACHE_MAX = 8
+
+
+def _cache_path(text):
+    """回应语的缓存文件名。key 里带音色，换了音色自然换文件，播不到旧的。"""
+    voice = ""
+    engine = _tts_engine()
+    if engine is not None:
+        try:
+            voice = str(engine.edge_voice() or "")
+        except Exception:                       # noqa: BLE001
+            voice = ""
+    raw = (voice + "|" + str(text or "")).encode("utf-8")
+    digest = hashlib.sha1(raw).hexdigest()[:16]
+    return _CACHE_DIR / ("say-%s.wav" % digest)
+
+
+def _prune_cache():
+    """只留最近几条：回应语就一两句，缓存不该在 /tmp 里越堆越多。"""
+    try:
+        files = sorted(_CACHE_DIR.glob("say-*.wav"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for old in files[_CACHE_MAX:]:
+        try:
+            os.unlink(str(old))
+        except OSError:
+            pass
+
+
+def _speak_edge(text, app_name, cache=False, play=True):
+    """播音腔念一句；成功返回 True，没有播音腔运行时返回 False。
+
+    cache=True 时把 wav 留在缓存目录里（唤醒回应语这种固定短句），下次直接播，
+    省掉每次 1~2 秒的合成；play=False 只合成不播，供改配置后预先热缓存。
+    """
+    engine = _tts_engine()
+    if engine is None:
+        return False
+    path = None
+    if cache:
+        try:
+            path = _cache_path(text)
+        except Exception:                       # noqa: BLE001
+            path = None
+    if path is not None and path.is_file():
+        try:
+            if path.stat().st_size > 1000:
+                if not play:
+                    return True
+                return bool(engine.play_piece(str(path), app_name=app_name))
+        except OSError:
+            pass
+    tmp = tempfile.NamedTemporaryFile(prefix="fnos-wake-", suffix=".wav", delete=False)
+    tmp.close()
+    kept = False
+    try:
+        used = engine.synthesize_piece(text, tmp.name)
+        if not used:
+            log("播音腔合成没结果（edge-tts 运行时不可用），这一句退回机械音")
+            return False
+        if path is not None:
+            try:
+                _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                os.chmod(str(_CACHE_DIR), 0o755)
+                # 先写临时再改名：别让另一半读到只写了一半的 wav
+                os.replace(tmp.name, str(path))
+                os.chmod(str(path), 0o644)
+                kept = True
+                _prune_cache()
+                if not play:
+                    return True
+            except OSError as exc:
+                log("回应语缓存写入失败：%r" % (exc,))
+        return bool(engine.play_piece(str(path if kept else tmp.name),
+                                      app_name=app_name))
+    except Exception as exc:                    # noqa: BLE001
+        log("播音腔念回应语失败：%r" % (exc,))
+        return False
+    finally:
+        if not kept:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+
+
+def warm_reply(text):
+    """改动回应语/音色后先把缓存热好，下次唤醒立刻出声。"""
     text = " ".join(str(text or "").split())
     if not text:
         return False
+    ok = _speak_edge(text, "fnos-tv-wake-reply-warm", cache=True, play=False)
+    log("回应语已预合成：%s" % ("成功" if ok else "失败（下次唤醒现合成）"))
+    return ok
+
+
+def _prewarm_reply(text):
+    """后台把回应语合成进缓存，别占着监听线程。"""
+    text = " ".join(str(text or "").split())
+    if not text:
+        return
+
+    def work():
+        # 边缘网络偶发抽风（实测同一句 1.5 秒成功、偶尔直接失败）：预热失败
+        # 就隔几秒再来，别让下一次唤醒白等一次合成。
+        for attempt in range(3):
+            try:
+                if warm_reply(text):
+                    return
+            except Exception as exc:            # noqa: BLE001
+                log("预热回应语失败：%r" % (exc,))
+            if attempt < 2:
+                time.sleep(3)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    return thread
+
+
+def speak(text, app_name="fnos-tv-wake-reply", cache=False):
+    """把回应语播出来。必须走 PulseAudio（paplay），不能直接怼 ALSA：
+    AEC 要拿默认 sink 的 monitor 当参考，绕过 PulseAudio 的回声就减不掉。
+
+    cache=True 走缓存（唤醒回应语这种固定短句）：第一次合成后留在盘上，
+    之后唤醒零等待；音色或文案一变，key 跟着变，不会播到旧的。
+    """
+    text = " ".join(str(text or "").split())
+    if not text:
+        return False
+    # 先试播音腔（edge-tts，和 AI 回答同一个音色），不行再退回 espeak 机械音。
+    if _speak_edge(text, app_name, cache=cache):
+        return True
     argv, extra_env = _tts_argv(text)
     if not argv:
         log("没找到 espeak-ng，回应语跳过（可 apt install espeak-ng）")
@@ -223,7 +439,7 @@ def speak(text):
         # application.name 记住静音状态，而「静下正在播的内容」正好用同一个
         # paplay 静过音，新起的这条流会被它自动恢复成静音——回应语就哑了。
         subprocess.run(["paplay",
-                        "--property=application.name=fnos-tv-wake-reply",
+                        "--property=application.name=" + str(app_name),
                         "--property=media.role=event",
                         tmp.name], stderr=subprocess.DEVNULL, timeout=15)
         return True
@@ -544,6 +760,8 @@ class Listener:
         last_trigger = 0.0
         was_paused = False
         cfg_check = time.monotonic()
+        warmed_reply = " ".join(str(self.cfg.get("wake_reply") or "").split())
+        _prewarm_reply(warmed_reply)
         while not _STOP:
             # 指令那段录完了（或用户一直没说话、被 3 秒静音收掉）就恢复输出
             # 2 秒宽限：录音进程从收到 socket 到真起来要一会儿，这期间
@@ -576,6 +794,27 @@ class Listener:
                     log("唤醒配置变了，重启监听")
                     self.cfg = fresh
                     break
+                # 回应语或音色改了：立刻把新的一句热合成好，下次唤醒直接播。
+                # key 里带文案和音色，旧缓存不会被拿出来播。
+                want_reply = " ".join(str(fresh.get("wake_reply") or "").split())
+                if want_reply != warmed_reply:
+                    log("回应语改了（%r -> %r），重新预热缓存"
+                        % (warmed_reply, want_reply))
+                    warmed_reply = want_reply
+                    self.cfg = fresh
+                    _prewarm_reply(want_reply)
+                # 面板换了回答音色：回应语缓存是按「音色+文案」存的，换音色等于
+                # 换 key，得先把新音色的那句热好，否则唤醒要等 1~2 秒合成。
+                engine = _tts_engine()
+                if engine is not None:
+                    try:
+                        now_voice = str(engine.edge_voice() or "")
+                    except Exception:           # noqa: BLE001
+                        now_voice = ""
+                    if now_voice != getattr(self, "_wake_voice", None):
+                        self._wake_voice = now_voice
+                        log("回答音色为 %s，预热回应语缓存" % (now_voice or "-"))
+                        _prewarm_reply(warmed_reply)
                 # 默认输出换了（比如插上 3.5mm 音响）：回声消除的参考信号
                 # 还挂旧 sink 就减错声音，这里顺手让选源自我纠正一次，
                 # 源变了就重开一路，不重启整个进程。
@@ -643,7 +882,7 @@ class Listener:
             reply = str(self.cfg.get("wake_reply") or "")
             # 先压住正在播的内容，再放「主人我在」：回应语是另一条流，不受影响
             mute_for_command()
-            speak(reply)
+            speak(reply, cache=True)
             # 回应语放完再停整条输出：说话人的指令要在干净环境里录
             stop_output_for_listen()
             _MUTE_LOCK["at"] = time.monotonic()

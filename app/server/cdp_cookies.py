@@ -11,12 +11,80 @@ QtWebEngine 支持开远程调试端口（QTWEBENGINE_CHROMIUM_FLAGS=--remote-de
 
 import asyncio
 import json
+import os
+import socket as _socket
 import time
 import urllib.request
 
 # 启动器默认已经开了 --remote-debugging-port=9333（见 fnos-tv-launcher.py），
 # 9222 是手工调试时的备用端口。
 CDP_PORTS = (9333, 9222)
+
+# ---------------------------------------------------------------- 本机 cookie 桥
+# 审计 v2 F-14（2026-12-09）：CDP 端口完全没有鉴权，本机任何一个账号连上
+# 就能读全部会话 cookie、导航任意页面、在页面里执行 JS。默认已经不开这个
+# 端口了（要调试得显式设 FNOS_TV_DEBUG_CDP=1），改为启动器在进程内用
+# Qt 的 cookieStore 读/写，再通过一个 0600 的 unix socket 暴露给同 UID 的
+# 后端进程（相册 / 原生播放）。socket 文件权限由内核校验，别的账号连不上，
+# 也就不用再开任何 TCP 端口。
+BRIDGE_PATH = os.path.join(os.path.expanduser("~"), ".local", "state",
+                           "fnos-tv", "cookie.sock")
+
+
+def _bridge_call(line, timeout=1.5):
+    """往桥发一行请求，读回一行应答；通道不通返回空串（调用方自己兜底）。"""
+    s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(BRIDGE_PATH)
+        s.sendall(line.encode("utf-8", "replace") + b"\n")
+        data = b""
+        while b"\n" not in data and len(data) < 65536:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data.decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def bridge_available():
+    return os.path.exists(BRIDGE_PATH)
+
+
+# 启动器自己也在用同一套接口，但它就在持有 cookieStore 的那个进程里：
+# 再绕一圈 unix socket 会把自己（主线程）卡在等应答上，所以进程内直接注册
+# 直连实现，优先于 socket。
+_LOCAL = {}
+
+
+def set_local_provider(read_fn, write_fn):
+    _LOCAL["read"] = read_fn
+    _LOCAL["write"] = write_fn
+
+
+def _bridge_read(host, timeout=1.5):
+    resp = _bridge_call("GET %s" % host, timeout)
+    if resp.startswith("OK"):
+        return resp[2:].strip()
+    return ""
+
+
+def _bridge_write(host, header, timeout=2.0):
+    header = " ".join(header.split("\n"))
+    resp = _bridge_call("PUT %s\t%s" % (host, header), timeout)
+    if not resp.startswith("OK"):
+        return 0
+    try:
+        return int(resp.split()[1])
+    except (IndexError, ValueError):
+        return 0
 
 
 def _targets(timeout=1.5, retries=3):
@@ -74,6 +142,19 @@ def read_cookies(host, timeout=3.0):
     """
     if not host:
         return ""
+    local = _LOCAL.get("read")
+    if local is not None:
+        try:
+            vals = local(host) or {}
+        except Exception:
+            vals = {}
+        return "; ".join("%s=%s" % (k, v) for k, v in vals.items()
+                         if k in ("ost", "osrt") and v)
+    # 优先走同 UID 的 unix socket 桥（启动器进程内读 Qt cookieStore）。
+    # 桥在线就是权威：它读的是量子里的内存 cookie，读不到就真的没有，
+    # 不要再退回去连（默认已关的）调试端口空等。
+    if bridge_available():
+        return _bridge_read(host, timeout)
     ws_url = _ws_url()
     if not ws_url:
         return ""
@@ -96,7 +177,9 @@ def read_cookies(host, timeout=3.0):
 
 
 def available():
-    """调试端口是否可用（启动器没开 CDP 时后端要退回读盘方案）。"""
+    """cookie 通道是否可用：unix 桥在线，或显式开了调试端口。"""
+    if bridge_available():
+        return True
     return bool(_targets())
 
 def _run(coro, timeout=3.0):
@@ -130,6 +213,16 @@ def write_cookies(host, cookie_header, timeout=3.0):
     """
     if not host or not cookie_header:
         return 0
+    local = _LOCAL.get("write")
+    if local is not None:
+        try:
+            return int(local(host, cookie_header))
+        except Exception:
+            return 0
+    # 优先走同 UID 的 unix socket 桥：启动器在进程内用 Qt cookieStore 写入，
+    # 立刻对页面生效；不再需要任何 TCP 调试端口。
+    if bridge_available():
+        return _bridge_write(host, cookie_header, timeout=timeout)
     ws_url = _ws_url()
     if not ws_url:
         return 0

@@ -272,7 +272,7 @@ laomi 构建 APK → scp 到 kankan → adb install -r → adb screencap 回传�
 
 ## 9. M0 验证记录（真机已通）
 
-时间：2026-12-01。环境：laomi（打包机）+ 测试机 kankan（100.66.1.13，TV 会话 mohui945/DISPLAY=:0）+ vivo Y35 经 USB 挂 kankan。
+时间：2026-12-01。环境：laomi（打包机）+ 测试机 kankan（100.66.1.13，TV 会话 <NAS user>/DISPLAY=:0）+ vivo Y35 经 USB 挂 kankan。
 
 链路实测：手机 Compose 界面点键 → `POST http://<tv>:18690/cmd` → `app/server/tv_remote_agent.py` → `xdotool key` → launcher。
 
@@ -307,13 +307,13 @@ M0 收尾清单：
 - 关键坑：安卓 Wi-Fi 上单发 `255.255.255.255` 在这台 AP 上没回包（`InterfaceAddress.broadcast` 也可能为空）。改成 **广播 + 本机 /24 逐地址探测**（256 个 UDP 包，几十毫秒）后一次扫到。
 - 端到端：App 启动自动扫描 → 列表出现 `kankan 192.168.5.41:18690` → 点击行自动填地址并试连 → 返回 `HTTP 200 {"k":"back","sym":"Escape","ok":true}`。
 
-**FN Connect 实测（外部网络 云主机 → laomi999.fnos.net）**
+**FN Connect 实测（外部网络 云主机 → <fnid>.fnos.net）**
 
 | 入口 | 结果 |
 |---|---|
-| `https://laomi999.fnos.net/` (443) | 200，0.19s，fnOS 桌面 UI（nginx，任意路径回落 index.html） |
-| `https://laomi999.fnos.net:18620/` | 超时（TV 面板端口不对外） |
-| `https://laomi999.fnos.net:18690/` | 超时（遥控代理端口不对外） |
+| `https://<fnid>.fnos.net/` (443) | 200，0.19s，fnOS 桌面 UI（nginx，任意路径回落 index.html） |
+| `https://<fnid>.fnos.net:18620/` | 超时（TV 面板端口不对外） |
+| `https://<fnid>.fnos.net:18690/` | 超时（遥控代理端口不对外） |
 | `:5666` / `:5667` | 超时 |
 | `http://` (80) | Connection refused |
 
@@ -327,10 +327,10 @@ M0 阶段建议走 ① 做可用版本、③ 做不折腾路由器的版本；�
 
 10 里"FN Connect 只映射 443、第三方应用端口全不通"的结论是**只看了未登录态**，不完整。真机登录后看到的事实：
 
-- FN Connect 会给**每个应用开一个子域**：`https://fnos-desktop.laomi999.fnos.net/`（应用 id + FN 域名），不是共用 443 根路径。
-- 未登录直接访问该子域 → `403` + 页面文案「FN Connect 暂无权限访问该服务」；根域 `https://laomi999.fnos.net/` 只给到 OS 面板登录页。
+- FN Connect 会给**每个应用开一个子域**：`https://fnos-desktop.<fnid>.fnos.net/`（应用 id + FN 域名），不是共用 443 根路径。
+- 未登录直接访问该子域 → `403` + 页面文案「FN Connect 暂无权限访问该服务」；根域 `https://<fnid>.fnos.net/` 只给到 OS 面板登录页。
 - 用 fnOS 账号密码登录成功后，桌面里点「飞牛TV桌面」，该子域立刻可用，面板 API 全部 200：`/api/status`、`/api/tv-apps`、`/api/installed-apps`、`/api/config`、`/api/live-source`…
-- 登录态是**跨子域**的（浏览器第二个标签直开该子域即可用），说明会话 cookie 挂在 `laomi999.fnos.net` 域下。
+- 登录态是**跨子域**的（浏览器第二个标签直开该子域即可用），说明会话 cookie 挂在 `<fnid>.fnos.net` 域下。
 
 所以远程控制完全可行，路径是：**FN Connect 子域 + 已登录会话**，不需要 DDNS、不需要端口映射。前提是客户端必须先过账号密码这一关。
 
@@ -341,7 +341,7 @@ M0 阶段建议走 ① 做可用版本、③ 做不折腾路由器的版本；�
 不在 App 里复刻 fnOS 登录（那是走 `og/grpc` 网关的 `user.login` 私有链路，还要处理 2FA/设备信任，成本高且易碎）。可行且稳的做法：
 
 1. 首次连接远程设备时，App 内开一个 WebView 指向 `https://<fnid>.fnos.net/login`，让用户完成登录（保持登录勾上，延长会话）。
-2. 登录后 `CookieManager` 读取 `laomi999.fnos.net` 域的 cookie，直接用于 `https://fnos-desktop.<fnid>.fnos.net/api/remote/*` 的请求头。
+2. 登录后 `CookieManager` 读取 `<fnid>.fnos.net` 域的 cookie，直接用于 `https://fnos-desktop.<fnid>.fnos.net/api/remote/*` 的请求头。
 3. 会话失效（403）时回到 WebView 重新登录，而不是弹一堆错误。
 
 局域网路径和远程路径因此统一成同一套 `/api/remote/*` 接口，只是 baseUrl 不同：`http://<lan-ip>:18620` vs `https://<app>.<fnid>.fnos.net`。
@@ -379,9 +379,9 @@ FN Connect 只反代应用子域（== 面板 18620），所以遥控命令必须
 | 方向键 ▶ | TV 画面 md5 变化（焦点移动），链路生效 |
 | 返回键 | 面板回 200；桌面首页无弹层时画面不变（与 M0 观察一致） |
 | 切到 FN Connect 模式 | 面板显示「需要先登录 FN Connect / FN_NO_COOKIE」，符合预期 |
-| 登录入口 | WebView 打开 `https://laomi999.fnos.net/login`，页面标题「kankan - 飞牛 fnOS」，含账号/密码/保持登录 |
+| 登录入口 | WebView 打开 `https://<fnid>.fnos.net/login`，页面标题「kankan - 飞牛 fnOS」，含账号/密码/保持登录 |
 | 网络变化自动切回 | 在 FN 模式下 `svc wifi disable` → `enable`，App 自动切回「局域网 192.168.5.41 可用」，模式段选中局域网 |
-| 远程链路（未登录） | `https://fnos-desktop.laomi999.fnos.net/api/remote/ping` → 403「FN Connect 暂无权限访问该服务」 |
+| 远程链路（未登录） | `https://fnos-desktop.<fnid>.fnos.net/api/remote/ping` → 403「FN Connect 暂无权限访问该服务」 |
 | 面板转发（已登录等价路径） | `http://100.66.1.13:18620/api/remote/cmd {"t":"state"}` → `{"ok":true}`；`/api/remote/ping` → `{"ok":true}` |
 
 待办：手机端首次登录需要本人输入账号密码（App 不做代填）；登录后应能直接走子域遥控，此时 `/api/remote/*` 已就位。
@@ -453,15 +453,15 @@ ws {"req":"encrypted","iv":"MZaFwdSS6DEK/GN+j4AQ+g==","rsa":"csoMl4qBdFitIKiw+eX
 
 服务端对这批凭据的回复始终是 `errno 131072 / 用户名或密码错误`，说明请求带着凭据到达了后端并解密成功，是凭据本身不匹配，不是填充或加密环节的问题。
 
-页面标题显示 `kankan`，说明这是经 FN Connect 中继到这台设备的登录页：账号大概率要用 FN Connect 绑定的那个飞牛账号（FNID `laomi999` 对应的账号），而不是 NAS 本地的 `mohui945`。
+页面标题显示 `kankan`，说明这是经 FN Connect 中继到这台设备的登录页：账号大概率要用 FN Connect 绑定的那个飞牛账号（FNID `<fnid>` 对应的账号），而不是 NAS 本地的 `<NAS user>`。
 
 ## 12. 2026-12-01：密码谜题收尾 + FN Connect 到底能不能走
 
 ### 12.1 `131072` 的正解
 
-先给结论：`mohui945 / m810125228` 是对的，密码从来只有这一个。
+先给结论：`<NAS user> / <REDACTED>` 是对的，密码从来只有这一个。
 
-问题出在设备的凭据链上。这台机器同时跑着 `usersrv`（读 `/etc/shadow`）、samba/winbind（域 `KANKAN`），`/etc/shadow` 里 mohui945 那条 `$6$22SeHK1HipRADBtG$…` 用 `openssl passwd -6` 逐字符验证完全对得上，但面板登录（websocket `user.login`，走 `usersrv`）一直回 `131072`。而 SSH 走 PAM 是能进的 —— PAM 走的是另一条比对路径，所以外面看不出异常。
+问题出在设备的凭据链上。这台机器同时跑着 `usersrv`（读 `/etc/shadow`）、samba/winbind（域 `KANKAN`），`/etc/shadow` 里 <NAS user> 那条 `$6$22SeHK1HipRADBtG$…` 用 `openssl passwd -6` 逐字符验证完全对得上，但面板登录（websocket `user.login`，走 `usersrv`）一直回 `131072`。而 SSH 走 PAM 是能进的 —— PAM 走的是另一条比对路径，所以外面看不出异常。
 
 修的办法是拿 `chpasswd` 把同一个密码重新写一遍，把 shadow / samba / winbind 三方重新对齐。写完立刻 `succ`，重启 `usersrv` 再测还是 `succ`，说明修的是真实状态不是缓存。
 
@@ -469,18 +469,18 @@ ws {"req":"encrypted","iv":"MZaFwdSS6DEK/GN+j4AQ+g==","rsa":"csoMl4qBdFitIKiw+eX
 
 ### 12.2 FN Connect 能通到哪一步
 
-实测（`FNID=laomi999`，基础版，中继 2 Mbps）：
+实测（`FNID=<fnid>`，基础版，中继 2 Mbps）：
 
 | 目标 | 结果 |
 |---|---|
-| `https://laomi999.fnos.net/` | 200，fnOS 面板 SPA |
-| `wss://laomi999.fnos.net:443/websocket?type=main` | 登录成功，拿到 uid / token / machineId |
-| `https://laomi999.fnos.net/v` | 200，飞牛影视打开 |
-| `https://laomi999.fnos.net/app/doubao/` | 200，逗包 CLI 打开 |
-| `https://fnos-desktop.laomi999.fnos.net/` | **403**，本机 trim-connect 渲染的「暂无权限访问该服务」 |
-| `https://workbuddy.laomi999.fnos.net/` | **403**，同上 |
-| `https://hongguotv.laomi999.fnos.net/` | **403**，同上 |
-| `https://laomi999.fnos.net/app/fnos-desktop/` | **Not Found**（网关路径里没有这个应用） |
+| `https://<fnid>.fnos.net/` | 200，fnOS 面板 SPA |
+| `wss://<fnid>.fnos.net:443/websocket?type=main` | 登录成功，拿到 uid / token / machineId |
+| `https://<fnid>.fnos.net/v` | 200，飞牛影视打开 |
+| `https://<fnid>.fnos.net/app/doubao/` | 200，逗包 CLI 打开 |
+| `https://fnos-desktop.<fnid>.fnos.net/` | **403**，本机 trim-connect 渲染的「暂无权限访问该服务」 |
+| `https://workbuddy.<fnid>.fnos.net/` | **403**，同上 |
+| `https://hongguotv.<fnid>.fnos.net/` | **403**，同上 |
+| `https://<fnid>.fnos.net/app/fnos-desktop/` | **Not Found**（网关路径里没有这个应用） |
 
 所以中继本身是通的，账号也是通的。**卡的是应用这一层，而且不是我们这一家**——workbuddy（`http://${host}:28471/`）、hongguotv 一样 403。
 
@@ -547,7 +547,7 @@ WHERE service_name = 'fnos-desktop.Application';
 
 **踩过的无效尝试，别再试**：所有 cookie/header 组合打子域（全 403）；`entrance-token` / `secret` / `X-Fnos-*` 自定义头；改 `appcenter.app` 的 `is_stop` 等状态位；往 `conf.d` 加 nginx location（一分钟被守护删掉）；改 `app_service.url` 成 `127.0.0.1:18620/app/...` 骗 `trim_http_cgi`。
 
-**另一个已知遗留**：用 `adb shell input text` 往输入框注入会丢字符（`m810125228` → `m0125228`），换 `BasicTextField` → `OutlinedTextField` 无改善，判断是 adb 逐 keyevent 注入与输入法 commit 时序问题，不是 App 的 bug。真机手动输入不受影响。
+**另一个已知遗留**：用 `adb shell input text` 往输入框注入会丢字符（`<REDACTED>` → `m0125228`），换 `BasicTextField` → `OutlinedTextField` 无改善，判断是 adb 逐 keyevent 注入与输入法 commit 时序问题，不是 App 的 bug。真机手动输入不受影响。
 
 ### 12.6 M0 功能补齐与 bug 清理（已实测）
 
@@ -592,7 +592,7 @@ CTL_SOCKET = "fnos-tv-ctl-%d" % os.getuid()   # /tmp/fnos-tv-ctl-1000，0600
 
 **5. 面板「当前会话」重复 11 条**
 
-不是面板 bug，是 `loginctl list-sessions` 里有 11 条 `State=closing`、`Seat=` 为空的 tty 残骸。旧代码只取前三列（SESSION/UID/USER）就往界面上贴，于是同一个 `mohui945` 列了 12 遍。
+不是面板 bug，是 `loginctl list-sessions` 里有 11 条 `State=closing`、`Seat=` 为空的 tty 残骸。旧代码只取前三列（SESSION/UID/USER）就往界面上贴，于是同一个 `<NAS user>` 列了 12 遍。
 
 修：`list-sessions` 输出第 4 列是 SEAT，没有 seat 的直接跳过；同一 user 只保留一条。实测 12 条 → 1 条（`3805 / seat0`）。
 
@@ -615,7 +615,7 @@ CTL_SOCKET = "fnos-tv-ctl-%d" % os.getuid()   # /tmp/fnos-tv-ctl-1000，0600
 | 直连 `127.0.0.1:18690` 六个键 + pointer/click/scroll | 全 `ok: true` |
 | 面板 `18620/api/remote/cmd` 转发 | 全通 |
 | 网关 `5666/app/fnos-desktop/api/*` | 200 |
-| 公网 `laomi999.fnos.net/app/fnos-desktop/api/*` | status 200 / 6217B、tv-apps 200 / 1610B、config 275B、installed-apps 1826B |
+| 公网 `<fnid>.fnos.net/app/fnos-desktop/api/*` | status 200 / 6217B、tv-apps 200 / 1610B、config 275B、installed-apps 1826B |
 | 公网遥控：state / key / pointer / click / scroll | 全 `ok: true` |
 | `volume` up / down / mute | 返回真实 `level`（20 → 25 → 30），屏幕有 OSD |
 | `voice` | `ok: true`，走启动器录音 |
@@ -631,7 +631,7 @@ CTL_SOCKET = "fnos-tv-ctl-%d" % os.getuid()   # /tmp/fnos-tv-ctl-1000，0600
 - 真机 App 的新版（触控板 + 语音键）没装上去 —— 测这一轮时 USB 断了，`adb devices` 是空的。代码编译通过，但触控板手势、语音键按钮在真机上还没点过。
 - `cmd/install_callback` 的 `fix_gateway()` 只验证了 SQL 本身幂等，没走一次完整的 fpk 安装。当前面板是手工 `setsid` 起的，不走应用中心的托管启动；要真正闭环得从 Web UI 应用中心重装一次。
 - `_reap_stale_native` 只认"有 X 窗口的"残留进程。被 `hide()` 掉窗口的应用进程（比如手动在终端起的那份）扫不到，会一直占着单实例锁。
-- 用 `adb shell input text` 往输入框注入仍会丢字符（`m810125228` → `m0125228`），换 `BasicTextField` → `OutlinedTextField` 无改善，判断是 adb 逐 keyevent 注入与输入法 commit 时序问题，不是 App 的 bug；真机手动输入不受影响。
+- 用 `adb shell input text` 往输入框注入仍会丢字符（`<REDACTED>` → `m0125228`），换 `BasicTextField` → `OutlinedTextField` 无改善，判断是 adb 逐 keyevent 注入与输入法 commit 时序问题，不是 App 的 bug；真机手动输入不受影响。
 
 ---
 
@@ -691,19 +691,19 @@ CTL_SOCKET = "fnos-tv-ctl-%d" % os.getuid()   # /tmp/fnos-tv-ctl-1000，0600
 | `cmd/main start` → 面板 + `app.sock` | 起；`FNOS_TV_UNIX_SOCKET=/usr/local/apps/@appcenter/fnos-desktop/app.sock` |
 | unix socket / 18620 / 网关 5666 | 200 / 200 / 200 |
 | 局域网 `192.168.5.41:5666/app/fnos-desktop/api/status` | 200，`version 1.11.35` |
-| 公网 `laomi999.fnos.net/app/fnos-desktop/api/status` | 200 |
+| 公网 `<fnid>.fnos.net/app/fnos-desktop/api/status` | 200 |
 | 公网 `remote/cmd`：key down / volume up | `ok: true` / `level 35` |
 | 直连 18690：7 键 + pointer/click×2/scroll + volume×3 + state | 全 `ok`，volume 35 ↔ 30 |
 | 面板 18620：state/key/pointer/click/scroll/volume/voice/open/home | 全通；`open 相册`→`page:web`，`open 红果TV`→`native:true`，`home`→`native:false`，`open 不存在`→`app_not_found` |
 | `systemctl restart lightdm` 之后 | `fnos-tv-session` 自动起 `tv_remote_agent.py --port 18690 --token-file /tmp/tv-remote-token` + `fnos-tv-launcher`，零手工 |
-| 真机 App 登录 | 账号密码 → `FN Connect 已连接 · laomi999`、"登录成功，会话 7 天有效" |
+| 真机 App 登录 | 账号密码 → `FN Connect 已连接 · <fnid>`、"登录成功，会话 7 天有效" |
 | 真机 App 按键 | 点 ▼ ×3：TV 从「全部应用 第 1/2 页」翻到第 2/2 页、焦点落到「语音助手」；▶◀ 回第 1 页 |
 | 真机 App 触控板 | `input swipe` 拖动 → `xdotool getmouselocation` Y 1079 → 996 |
 | 真机 App OK / 返回 | OK 不打开（焦点在「语音助手」磁贴，符合预期）；返回 `list → home` |
 
 ### 这轮踩到的两个坑（都不是产品 bug）
 
-- **`adb shell input text` 丢字符不是 App 的问题**：讯飞输入法（`com.iflytek.inputmethod`）下 `m810125228` 变成 `m0125228`，`input keyevent` 也进不了 Compose 输入框。`adb shell ime set com.vivo.ai.ime/.main.IMEService` 之后一次输入就准。以后自动化测登录先切输入法。
+- **`adb shell input text` 丢字符不是 App 的问题**：讯飞输入法（`com.iflytek.inputmethod`）下 `<REDACTED>` 变成 `m0125228`，`input keyevent` 也进不了 Compose 输入框。`adb shell ime set com.vivo.ai.ime/.main.IMEService` 之后一次输入就准。以后自动化测登录先切输入法。
 - **从 `/vol2` scp 出去的 APK 权限是 0000**，`adb install` 报 `Permission denied`，`chmod 644` 再装（`build_fpk.sh` 里注释提过同样的事）。
 
 ### 仍未验证
@@ -1023,8 +1023,8 @@ App 的 `TvApi.sendVoice` 远程分支一直指向 `/api/remote/voice`，但面�
 ### 踩的坑：scp 被 000 权限静默吃掉
 
 改完本地是 309739 字节，远端一直是 309376 字节。查下来：之前某次传输在
-`/tmp/panel.py` 留了个 `----------`（000）属主 mohui945 的文件，
-`sshpass scp` 以 mohui945 身份写它被拒，但我当时把 stderr 丢进了 `/dev/null`，
+`/tmp/panel.py` 留了个 `----------`（000）属主 <NAS user> 的文件，
+`sshpass scp` 以 <NAS user> 身份写它被拒，但我当时把 stderr 丢进了 `/dev/null`，
 于是「传了」和「没传」看起来一模一样，排查了三轮都在对着旧代码调。
 
 **教训**：往 /tmp 传同名文件前先 `rm -f`；scp 不要吞 stderr。
@@ -1268,7 +1268,7 @@ POST /app/ticket  {"ticket":"<44 字符 base64，每次不同>"}
 
 `tools/fnos_web_install.py` 走 Chrome DevTools 协议（`127.0.0.1:9222`）：
 
-1. 找 `laomi999.fnos.net` 那个 page target；
+1. 找 `<fnid>.fnos.net` 那个 page target；
 2. 看 `document.cookie` 里有没有 `entry-token`（长度 >20 即视为已登录）——
    这个 cookie 不是 HttpOnly，能直接读，也是唯一的会话凭证；
 3. 没登录就 `Page.navigate` 到 `/login`，用 `HTMLInputElement.prototype` 的
@@ -1330,8 +1330,9 @@ var b64 = btoa(unescape(encodeURIComponent(url)));
 f.src = "fnosnative://play?u=" + encodeURIComponent(b64) + "&t=0";
 ```
 
-launcher 只带 `--remote-debugging-port=9333`，用 `tools/cdp.py` 在文件管理页里跑这段
-就行，不用去电视上按遥控器。
+launcher 默认不带 `--remote-debugging-port`；需要远程调试时先停桌面再以
+`FNOS_TV_DEBUG_CDP=1` 起一次，用 `tools/cdp.py` 在文件管理页里跑这段就行，
+不用去电视上按遥控器。调完记得退出这个开关。
 
 ### 结果
 
@@ -1743,7 +1744,7 @@ VoiceOverlay 里（浮层目前是短句，长文本要加滚动/分页），可
 其余不认识的语音照旧显示「没听懂」，没有改动。
 
 **为什么必须走面板，不能直接调 CLI**
-豆包 CLI 的登录态挂在 root 的常驻服务上。TV 启动器跑在 mohui945，直接跑
+豆包 CLI 的登录态挂在 root 的常驻服务上。TV 启动器跑在 <NAS user>，直接跑
 `doubao auth status` 得到 `login_required`；把 `/root/.local/share/doubao_cli`
 整份 rsync 到用户目录、改归属，再查还是 `login_required`（登录态不是那几个文件）。
 于是在 `panel.py` 加了 `/api/ai/*` 的**回环直连免密**：对端回环 + Host 回环 +
@@ -2096,3 +2097,89 @@ curl --data-binary @/tmp/silent.wav http://127.0.0.1:18690/voice
 ↓ 进影片墙、→ 换一张、↓ 换行：焦点与滚动正常
 ← 两次回分类列，↓ 到「电影」：右栏标题变「电影」，墙上只剩 2 部（末世行者/生化危机），与左栏「2 部」一致
 ```
+
+## §12.24 AI 助手：测试连接 / 获取模型 / 筛选（2.5.13）
+
+**起因**（2026-12-09 真机）：面板「AI 助手」只有地址、密钥、模型三个输入框，
+模型名得手打。填错一个字符，返回的只是「接口返回 HTTP 404」，分不清是地址错了
+还是模型名错了；密钥到底有效也没地方验证。
+
+**改法**
+
+- `ai_bridge.probe(base, key, use_cache)`：GET「地址 + /models」（`_models_endpoint()`
+  兼容填到 `/v1`、填完整 `/chat/completions`、只填域名三种写法），带 `Bearer`，
+  返回 `(ok, models, error, ms)`。401/403/404/429 复用 `_friendly_http_error()`，
+  404 单独给「地址要能拼成 地址 + /models」的提示。
+- `POST /api/ai/probe`：地址/密钥留空就用已保存那份（试连接不必先存一遍）；
+  `cache=1` 走模型列表缓存。列表落盘 `<conf>/ai_models.json`（0600），同一地址 6 小时有效。
+- 面板：「测试连接」实时打一次，「获取模型」拉列表并填下拉（`aiModelSel`），
+  旁边 `aiModelFilter` 模糊筛（大小写不敏感，如填 `free` 只剩 `xxx:free`），
+  `aiModelCount` 显示「命中/总数」，选中的写回 `aiModel`（仍允许手打自定义名）。
+
+**实测（laomi，OpenRouter）**
+
+```
+curl -X POST /api/ai/probe  {"cache":0} → ok=True  439 个模型  5979ms
+curl -X POST /api/ai/probe  {"cache":1} → ok=True  439 个模型  0.01s（命中缓存）
+筛 "free" → google/gemma-4-31b-it:free、nvidia/nemotron-3.5-super-vl:free …
+```
+
+429 模型 941KB JSON，首次拉 5～14 秒（随网络浮动），故二次拉列表走缓存，
+按钮文案写「获取模型中（首次拉列表可能几秒）」。
+
+## §12.25 AI 能联网了：免 key 检索 + 实时天气 + 回答改成朗读（2.5.14）
+
+**起因**（2026-12-09 用户原话）：看下有没有免费好用的搜索接口，给 AI 接上，
+不然啥都回答不了我。回答不要单独弹页面，内容合成语音直接回答。
+
+先量化问题：同一句「成都天气怎么样」，不联网时模型答「今天阴天，15~24°C」——
+八度小毛雨的雨天，答错整整一档；联网后答 8℃ / 小毛雨 / 明天 12~6℃，与
+Open-Meteo 实时数据一致。
+
+**免费搜索接口：在 laomi 上逐个实测（2026-12-09）**
+
+```
+可用、免 key：
+  www.so.com        360 搜索，487KB HTML，0.5 秒，能抠出标题+摘要     ← 内置兜底
+  www.baidu.com     百度，2.6MB，1.7~2.5 秒，结构更吵                ← 二线兜底
+  api.open-meteo.com 天气直连，1.2 秒，geocoding + forecast 都免 key
+可用、要 key（实测域名可达，401/405 = 只是缺 key）：
+  api.tavily.com    Tavily，免费 1000 次/月，摘要最干净               ← 推荐
+  api.bochaai.com   博查，中文结果好，注册有免费额度
+  google.serper.dev Serper，403=缺 key
+  自建 SearXNG      给个实例地址即可，JSON API 无 key
+在 laomi 上连不上的（别写进代码）：
+  DuckDuckGo（html/lite/api 全超时）、Bing（返回反爬页而不是结果）、
+  searx.space 及各类公共 SearXNG 实例（8 秒全超时）、api.search.brave.com、r.jina.ai
+```
+
+**代码**
+
+- 新增 `app/server/search_bridge.py`：`search()` 统一出 `{title,url,snippet}`，
+  `engine="auto"` 按「有 key 的 API > 自建 SearXNG > 360 > 百度」挑；
+  `weather()` 走 Open-Meteo（失败重试一次，实测有过 SSL 握手超时）；
+  `context_block()` 拼「实时天气 + 网页检索」前言，天气城市从问句里抠。
+- `ai_bridge`：配置扩 `search / search_engine / search_key / search_base /
+  weather_city`，`ask()` 先检索再问模型（`search_on()` 默认开）；
+  meta 带回 `search:{engine,results,weather}`。免费模型排队偶发超时（同句实测
+  9s / 84s / 超时三种都遇到），超时与 429 各重试一次。
+- 面板「AI 助手」加一组控件：开关、搜索源下拉、搜索 key、SearXNG 地址、
+  默认城市；`/api/ai/config` 改成只改提交上来的字段（密钥留空=不改）。
+- TV 端不再弹整屏答案页：`wake_word.split_pieces()` 按句读切块，逐句
+  espeak-ng + paplay 念出来，底部浮层当字幕跟着句子走，读完 1.2 秒自动收，
+  任意键立刻停。`_answer_show()` 里那句 `AnswerCard` 已不再调用。
+
+**实测**
+
+```
+panel /api/ai/chat 问「成都天气怎么样」→ ok, 15.2s
+  search={'weather': '成都 现在 8℃，小毛雨…', 'engine': '360 搜索', 'results': 4}
+  答：成都现在 8℃，小毛雨，体感 6℃，湿度 82%，风速 4 km/h。今天 12~5℃，降水概率 6%
+朗读：mohui945 下 wake_word.speak('现在八度，有小毛雨，出门带把伞。') → True（出声）
+单测 197 passed（新增 tests/test_search_bridge.py 7 条：HTML 解析、源优先级、抠城市、分段）
+```
+
+**已知**：360 的摘要是网页里截的，遇到天气卡片会把 CSS 一起带出来（已剪到 `{`
+之前）；模型挑的是 `openrouter/free`（OpenRouter 自动路由），响应时间从 6 秒到
+80 秒不等，电视端 75 秒超时会让它说「AI 超时」——想稳就换成具体某个 `:free`
+（如 `liquid/lfm-3-1.7b:free` 实测 6.8 秒）或直接上付费 key。

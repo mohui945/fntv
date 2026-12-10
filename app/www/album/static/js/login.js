@@ -175,16 +175,16 @@
     busy = true;
     errText = "";
     render();
-    var back = location.origin + location.pathname;
-    var target = nasUrl + "/login#tvu=" + encodeURIComponent(user) +
-      "&tvp=" + encodeURIComponent(pass) +
-      "&tvback=" + encodeURIComponent(back);
-    // 先记住账号口令（下次会话过期可以静默自动登录），最多等 800ms
+    // 审计 v2 F-09：口令只走 POST 落盘到相册后端，由后端**服务端**登录并把
+    // 会话写回浏览器；绝不再拼 /login#tvu=<pass> 这种把明文放进 URL 的跳转
+    // （URL 会进浏览器历史、地址栏和崩溃快照）。后端登录失败会 302 回本页
+    // 并带 loginfail=1，那边会弹出「账号或密码不正确」。
+    var dest = "/api/auto-login?back=" + encodeURIComponent(location.pathname);
     var done = false;
     function go() {
       if (done) return;
       done = true;
-      location.href = target;
+      location.href = dest;
     }
     try {
       fetch("/api/creds", {

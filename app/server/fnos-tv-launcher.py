@@ -41,6 +41,7 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import shlex
 from urllib.parse import urlsplit
@@ -51,19 +52,28 @@ import urllib.request
 from urllib.parse import quote
 from enum import Enum
 
-# QtWebEngine 必须在 QApplication 之前初始化（Qt6 widgets 同样要求）
+# QtWebEngine 必须在 QApplication 之前初始化（Qt6 widgets 同样要求）。
+# 调试端口**默认不开**：CDP 没有任何鉴权，本机任何账号连上就能读全部会话
+# cookie、导航任意页面、在页面里执行 JS（审计 v2 F-14）。要抓页面状态时
+# `FNOS_TV_DEBUG_CDP=1 fnos-tv-launcher` 手工开，排查完别常驻。
+_DEBUG_CDP = (os.environ.get("FNOS_TV_DEBUG_CDP") or "").strip().lower() in (
+    "1", "true", "yes", "on")
 os.environ.setdefault(
     "QTWEBENGINE_CHROMIUM_FLAGS",
     # 视频硬解：Vega 核显走 VAAPI；渲染异常时 tv_apps.json 里 "hwaccel": false
-    # 会追加 --disable-gpu 兜底。调试端口只监听回环，供自动化测试读取网页状态。
-    "--enable-features=VaapiVideoDecoder --ignore-gpu-blocklist --remote-debugging-port=9333")
+    # 会追加 --disable-gpu 兜底。
+    "--enable-features=VaapiVideoDecoder --ignore-gpu-blocklist"
+    + (" --remote-debugging-port=9333" if _DEBUG_CDP else ""))
 
 import threading
 import time
+import tempfile
 
-from PyQt6.QtCore import (QCoreApplication, QEvent, QProcess, QRect, QRectF, QSize,
-                             QTimer, QUrl, Qt, pyqtSignal)
-from PyQt6.QtNetwork import QHostAddress, QLocalServer, QTcpServer
+from PyQt6.QtCore import (QByteArray, QCoreApplication, QDateTime, QEvent, QObject,
+                             QProcess, QRect, QRectF, QSize, QTimer, QUrl, Qt,
+                             pyqtSignal)
+from PyQt6.QtNetwork import (QHostAddress, QLocalServer, QNetworkCookie,
+                             QTcpServer)
 from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QLinearGradient,
                          QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion)
 from PyQt6.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -83,6 +93,19 @@ try:
     import fnos_tv_voice_intent as voice_intent
 except Exception:                     # 模块没部署时语音只影响听写，不影响启动
     voice_intent = None
+# 语音能力声明：谁声明了 search/keywords，语音就按声明路由（不认识具体应用名）。
+# 没部署这个模块时，退回老的三品类写死路由，桌面照样能用。
+try:
+    import fnos_tv_voice_registry as voice_registry
+except Exception as _vr_exc:
+    voice_registry = None
+    print("[tv] 语音能力声明模块未加载：%r（退回内置路由）" % (_vr_exc,), flush=True)
+
+# 复合指令拆分 / 「打开收藏」升「打开并播收藏」这类文本判断，纯函数放独立
+# 模块。不能在这里 import：启动器实际跑在 /usr/local/bin，那个目录里没有
+# voice_route.py（2.5.27 真机就是 ModuleNotFoundError，拆分形同没装）。
+voice_route = None
+_VOICE_ROUTE_TRIED = False
 
 VOICE_SCRIPT = "/usr/local/bin/fnos-tv-voice-input.py"
 # 常驻唤醒词监听：自己开麦克风、自己判断有没有「你好飞牛」，命中后通过
@@ -94,7 +117,7 @@ WAKE_LOG = "/tmp/fnos-tv-wake.out"
 # 路径发过去拿文字；服务没起来时 voice_input.py 会自动回退本地加载。
 ASR_SERVER = "/usr/local/bin/fnos-tv-asr-server.py"
 ASR_SOCKET = "/tmp/fnos-tv-asr-%d.sock" % os.getuid()
-ASR_PROTOCOL = 3            # 和 voice_asr_server.py 的 PROTOCOL 对齐（3 = 只剩 Vosk）
+ASR_PROTOCOL = 4            # 和 voice_asr_server.py 的 PROTOCOL 对齐（4 = Vosk + SenseVoice）
 # 唤醒后那次录音：无人声 3 秒收尾（面板里「停顿结束」对唤醒同样生效，
 # 这里是唤醒默认，语音键仍按面板值 1.2 秒）
 WAKE_SILENCE_MS = 3000
@@ -102,6 +125,9 @@ WAKE_SILENCE_MS = 3000
 # 单独进程跑，几秒的等待不能压在 Qt 主线程上。
 VOICE_AI_SCRIPT = "/usr/local/bin/fnos-tv-voice-ai.py"
 VOICE_MUSIC_SCRIPT = "/usr/local/bin/fnos-tv-voice-music.py"
+# 声明式落地调用器：把一条 JSON 推给应用的 socket / HTTP，回一行 JSON。
+# 单独进程跑，应用搜一次要几秒到二十几秒，压主线程遥控器就卡住了。
+VOICE_CALL_SCRIPT = "/usr/local/bin/fnos-tv-voice-call"
 # 已经在放歌的那个音乐进程监听的 socket（和 music_voice.CTL_PATH 一致）。
 MUSIC_CTL_PATH = "/tmp/fnos-tv-music-%d.sock" % os.getuid()
 # 已经在跑的影视TV 监听的 socket（和 media-tv/main.py 的 CTL_PATH 一致）。
@@ -424,25 +450,26 @@ OK_KEYS = (Qt.Key.Key_Return, Qt.Key.Key_Enter)
 VOLUME_KEYS = (Qt.Key.Key_VolumeUp, Qt.Key.Key_VolumeDown)
 
 # ---------------------------------------------------------------- UI 缩放
-# 原生首页是「按屏幕比例」算尺寸的（home_metrics：unit = (屏宽-80)/9），4K 上
-# 会自动变大；但网页视图不是——QtWebEngine 在 devicePixelRatio=1 的 4K 屏上按
-# 1:1 渲染 CSS 像素，而 tv_inject.js 的注入样式和各网页应用自己的 CSS 全是
-# **固定 px、按 1080p 写的**。真机 3840×2160 实测：window.innerWidth=3840、
-# dpr=1，媒体库海报只有 242px 宽（占屏宽 6%，1080p 下是 12%）——用户看到的
-# 就是「分辨率高了，显示反而变小了」。
+# 原生首页是「按屏幕比例」算尺寸的（home_metrics：unit = 屏宽/9.3），换分辨率
+# 会自己变大；网页视图不会——各网页应用和 tv_inject.js 的 CSS 全是**固定 px、
+# 按 1080p 写的**。不补一个倍数，4K 上媒体库海报就只有屏宽的 6%（1080p 是 12%），
+# 用户看到的就是「分辨率高了，显示反而变小了」。
 #
-# 修法：把 web 视图的 zoomFactor 设成 屏高/1080。一个 CSS px 变成 2×2 物理
-# 像素，1080p 的设计稿在 4K 上恢复原本的视觉比例，且与原生首页比例一致。
+# 这里的坑是「逻辑像素」：Qt 报的 geometry 是逻辑尺寸，而 dpr 由 Xft.dpi 决定。
+# 这台机器 Xft.dpi=144 → dpr 恒 1.5，1080p 下 geometry.height()=720、4K 下 1440。
+# Chromium 渲染 CSS px 时还会再乘一次 dpr，所以正确的倍数是 **逻辑高/1080**
+# （1080p→0.667、4K→1.333），物理像素正好是「1080p 设计稿 × 物理高/1080」。
+# 以前按「物理高/1080 再取 0.25 的倍数」算：dpr=1 时对，dpr=1.5 时 1080p 得 0.75
+# （网页大 12.5%）、4K 得 1.25（小 6%），跟原生首页的比例对不上。
 UI_ZOOM_BASE_H = 1080
-UI_ZOOM_MIN = 1.0
+UI_ZOOM_MIN = 0.5
 UI_ZOOM_MAX = 3.0
 
 
 def ui_zoom_factor(screen_h, override=None):
-    """按屏幕高度算网页缩放倍数（纯函数，可单测）。
+    """按屏幕**逻辑**高度算网页缩放倍数（纯函数，可单测）。
 
-    1080p -> 1.0，2160p(4K) -> 2.0。取 0.25 的整数倍：非整倍数（如 1.3333）
-    会让小字号在合成时发虚，而 1.25/1.5 这类倍数仍是整数像素对齐的。
+    1080p（逻辑 720）-> 0.667，4K（逻辑 1440）-> 1.333。
     override 来自 FNOS_TV_UI_ZOOM，`off`/`1`/`1.5` 都可以；非法值忽略。
     """
     if isinstance(override, str):
@@ -461,7 +488,7 @@ def ui_zoom_factor(screen_h, override=None):
         h = 0.0
     if h <= 0:
         return 1.0
-    factor = round((h / UI_ZOOM_BASE_H) * 4) / 4.0
+    factor = round(h / UI_ZOOM_BASE_H, 3)
     return max(UI_ZOOM_MIN, min(UI_ZOOM_MAX, factor))
 
 # 返回键探针：页面自己处理(HANDLED) / 页面是应用首页(ROOT) / 都不会(NOT)
@@ -674,6 +701,40 @@ def _nas_host(nas_url):
         return urlparse(nas_url).hostname or ""
     except Exception:
         return ""
+
+
+# 原生入口允许的可执行文件位置（与面板 native_cmd_ok 同一份规则）。
+_NATIVE_ROOTS = ("/usr/local/bin/", "/usr/local/apps/", "/var/apps/")
+_NATIVE_VOL_RE = re.compile(r"^/vol[0-9]+/@appcenter/")
+
+
+def _native_path_ok(path):
+    if path.startswith(_NATIVE_ROOTS) or _NATIVE_VOL_RE.match(path):
+        return True
+    return False
+
+
+def _native_argv(cmd):
+    """把清单里的 native cmd 拆成 argv；不合规返回 None。
+
+    审计 2026-12-09（F-02）：这里原来直接 proc.start("/bin/sh", ["-c", cmd])，
+    面板里存的任何字符串都会变成 shell 命令。现在只接受「白名单目录下的
+    绝对路径 + 普通参数」，直接 exec，不经过 shell。
+    """
+    try:
+        argv = shlex.split(cmd, posix=True)
+    except ValueError:
+        return None
+    if not argv or len(argv) > 32:
+        return None
+    exe = argv[0]
+    if not exe.startswith("/") or ".." in exe.split("/"):
+        return None
+    if any(set(a) & set(";|&$`<>") for a in argv):
+        return None
+    if not _native_path_ok(exe) or not _native_path_ok(os.path.realpath(exe)):
+        return None
+    return argv
 
 
 TV_INJECT_JS = r"""/*
@@ -1739,6 +1800,11 @@ def load_conf(path=None):
                         entry = {"name": name, "type": "native", "cmd": cmd}
                         if isinstance(item.get("icon"), str) and item["icon"].strip():
                             entry["icon"] = item["icon"].strip()
+                        if voice_registry is not None:
+                            decl = voice_registry.normalize_voice(
+                                item.get("voice"), name)
+                            if decl:
+                                entry["voice"] = decl
                         apps.append(entry)
                         continue
                     url = item.get("url")
@@ -1761,6 +1827,11 @@ def load_conf(path=None):
                     entry = {"name": name, "url": url}
                     if isinstance(item.get("icon"), str) and item["icon"].strip():
                         entry["icon"] = item["icon"].strip()
+                    # 网页型应用也能声明语音能力（落地一般走它自己的 HTTP 接口）
+                    if voice_registry is not None:
+                        decl = voice_registry.normalize_voice(item.get("voice"), name)
+                        if decl:
+                            entry["voice"] = decl
                     apps.append(entry)
                 if apps:
                     conf["apps"] = apps
@@ -2682,6 +2753,188 @@ def make_open_interceptor():
 
 
 
+class TvCookieBridge(QObject):
+    """进程内 cookie 桥：Qt cookieStore ↔ 本机 unix socket（0600）。
+
+    审计 v2 F-14 的替代方案。以前相册/原生播放靠 `--remote-debugging-port`
+    读浏览器 cookie，而 CDP 没有鉴权——本机任何账号连上就能读全部会话、
+    导航页面、执行 JS。现在浏览器这边一个端口都不开：启动器自己在进程里
+    用 Qt 的 cookieStore 读写，再把结果通过这个 socket 给同 UID 的后端。
+    别的账号连不上（S_IFSOCK 0600 + I_IPC 由内核按 UID 校验）。
+
+    协议（一行一个请求，一行一个应答）：
+      GET <host>              -> OK <cookie header> / OK（空）
+      PUT <host>\t<cookie>    -> OK <写入个数>
+    """
+
+    _readJob = pyqtSignal(object)
+    _writeJob = pyqtSignal(object)
+
+    def __init__(self, profile, path, read_fn=None, parent=None):
+        super().__init__(parent)
+        self._profile = profile
+        self._path = path
+        self._read_fn = read_fn      # 读走主窗口现有的 cookie 镜像（name -> value）
+        self._srv = None
+        self._readJob.connect(self._do_read)
+        self._writeJob.connect(self._do_write)
+
+    # ---- 后台线程：监听 ----
+    def start(self):
+        try:
+            os.makedirs(os.path.dirname(self._path), mode=0o700, exist_ok=True)
+            try:
+                os.chmod(os.path.dirname(self._path), 0o700)
+            except OSError:
+                pass
+            if os.path.exists(self._path):
+                os.unlink(self._path)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(self._path)
+            os.chmod(self._path, 0o600)      # 只有本账号能连
+            srv.listen(16)
+            self._srv = srv
+        except OSError as exc:
+            print("[tv] cookie 桥启动失败：%r" % (exc,), flush=True)
+            return False
+        threading.Thread(target=self._accept_loop, name="ck-bridge", daemon=True).start()
+        print("[tv] cookie 桥就绪：%s" % self._path, flush=True)
+        return True
+
+    def _accept_loop(self):
+        while True:
+            try:
+                conn, _ = self._srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,),
+                             name="ck-conn", daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            conn.settimeout(3.0)
+            buf = b""
+            while b"\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            line = buf.split(b"\n")[0].decode("utf-8", "replace").strip()
+            if line.startswith("GET "):
+                job = {"host": line[4:].strip(), "box": {},
+                       "event": threading.Event()}
+                self._readJob.emit(job)
+                job["event"].wait(2.0)
+                parts = ["%s=%s" % (k, v) for k, v in job["box"].items()]
+                conn.sendall(("OK " + "; ".join(parts) + "\n").encode())
+            elif line.startswith("PUT "):
+                host, _, header = line[4:].partition("\t")
+                job = {"host": host.strip(), "header": header, "n": 0,
+                       "event": threading.Event()}
+                self._writeJob.emit(job)
+                job["event"].wait(2.0)
+                conn.sendall(("OK %d\n" % job["n"]).encode())
+            else:
+                conn.sendall(b"ERR\n")
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    # ---- 主线程：真正碰 cookieStore ----
+    @staticmethod
+    def _ck_str(ba):
+        # PyQt6 里 name()/value() 是 QByteArray，domain()/path() 是 str，
+        # 两种都得认（混用会让「按域名过滤」永远不成立，读出来是空的）。
+        if isinstance(ba, str):
+            return ba
+        try:
+            return bytes(ba.data()).decode("latin-1")
+        except Exception:
+            return ""
+
+    # ---- 本进程内可直接调用（必须是主线程）：供启动器自己读写用 ----
+    def read_now(self, host):
+        box = {}
+        self._read_job({"host": host, "box": box})
+        return box
+
+    def write_now(self, host, header):
+        return self._write_job({"host": host, "header": header, "n": 0})
+
+    def _do_read(self, job):
+        job["box"].update(self._read_job({"host": job["host"], "box": {}}))
+        job["event"].set()
+
+    def _do_write(self, job):
+        job["n"] = self._write_job({"host": job["host"],
+                                    "header": job["header"], "n": 0})
+        job["event"].set()
+
+    def _read_job(self, job):
+        """读：直接用主窗口那份 cookie 镜像。
+
+        不再自己 loadAllCookies 现读——实测这台机上 loadAllCookies 不触发
+        cookieAdded，只有浏览器真的写入 cookie 时才有信号；主窗口
+        `_setup_cookie_mirror()` 已经常驻监听并把 name->value 存好了，
+        domain 过滤在这里没有意义（整机只有一个 NAS）。
+        """
+        host = job["host"]
+        box = job["box"]
+        if self._read_fn is None:
+            return box
+        try:
+            for name, value in (self._read_fn(host) or {}).items():
+                if name in ("ost", "osrt") and value:
+                    box[name] = value
+        except Exception:
+            pass
+        return box
+
+    def _write_job(self, job):
+        host = job["host"]
+        store = self._profile.cookieStore()
+        n = 0
+        for part in (job["header"] or "").split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            name, _, value = part.partition("=")
+            name, value = name.strip(), value.strip()
+            if not name or not value:
+                continue
+            ck = QNetworkCookie()
+            ck.setName(QByteArray(name.encode("latin-1", "ignore")))
+            ck.setValue(QByteArray(value.encode("latin-1", "ignore")))
+            ck.setDomain(host)
+            ck.setPath("/")
+            # 必须给过期时间：Qt 的 loadAllCookies 不回话「会话 cookie」
+            # （实测不设过期时间，写完立刻读就是空的）。
+            try:
+                ck.setExpirationDate(QDateTime.currentDateTime().addSecs(
+                    30 * 24 * 3600))
+            except Exception:
+                pass
+            for setter in ("setSecure", "setHttpOnly"):
+                try:
+                    getattr(ck, setter)(True)
+                except Exception:
+                    pass
+            try:
+                store.setCookie(ck)          # Qt 6 的签名是 setCookie(cookie)
+                n += 1
+            except Exception:
+                try:
+                    store.setCookie(ck, QWebEngineCookieStore.CookieSource.FirstParty)
+                    n += 1
+                except Exception:
+                    pass
+        return n
+
+
 class ElevatedOsd(QLabel):
     """置顶提示卡片：独立小窗口，能压在 mpv 叠层之上。
 
@@ -3215,13 +3468,13 @@ class VoiceOverlay(QWidget):
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             p.setPen(pen)
             k = min(1.0, age / 0.3)
-            p.drawLine(cx - ir * 0.62, cy + ir * 0.02,
-                       cx - ir * 0.62 + int(ir * 0.55 * k), cy + int(ir * 0.5 * k))
+            p.drawLine(int(cx - ir * 0.62), int(cy + ir * 0.02),
+                       int(cx - ir * 0.62 + ir * 0.55 * k), int(cy + ir * 0.5 * k))
             if k > 0.45:
                 k2 = (k - 0.45) / 0.55
-                p.drawLine(cx - ir * 0.10, cy + int(ir * 0.52 * k),
-                           cx - ir * 0.10 + int(ir * 1.0 * k2),
-                           cy + int(ir * 0.5 - ir * 1.05 * k2))
+                p.drawLine(int(cx - ir * 0.10), int(cy + ir * 0.52 * k),
+                           int(cx - ir * 0.10 + ir * 1.0 * k2),
+                           int(cy + ir * 0.5 - ir * 1.05 * k2))
         else:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(tone_col)
@@ -3272,6 +3525,50 @@ class VoiceOverlay(QWidget):
     def _elide(p, font, text, width):
         return QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight,
                                             max(10, int(width)))
+
+def _voice_route_mod():
+    """取语音文本路由模块（懒加载一次，失败不刷日志）。"""
+    global voice_route, _VOICE_ROUTE_TRIED
+    if voice_route is None and not _VOICE_ROUTE_TRIED:
+        _VOICE_ROUTE_TRIED = True
+        voice_route = _load_app_module("voice_route")
+        if voice_route is None:
+            print("[tv] 语音文本路由模块未加载（复合指令不拆）", flush=True)
+    return voice_route
+
+
+def _load_app_module(name):
+    """按绝对路径导入桌面自己的模块。
+
+    为什么不能用普通 import：启动器被复制到 /usr/local/bin 跑，那个目录里只有
+    native_player.py 等被单独拷过去的模块，wake_word.py 还留在 server 目录，
+    `import wake_word` 会 ModuleNotFoundError（2.5.14 真机就是这样，AI 回答
+    一个字没念出来，只留一句「朗读模块不可用」）。
+    """
+    import importlib.util
+    bases = (os.path.dirname(os.path.abspath(__file__)),
+             "/usr/local/apps/@appcenter/fnos-desktop/server",
+             "/usr/local/bin")
+    for base in bases:
+        path = os.path.join(base, name + ".py")
+        if not os.path.isfile(path):
+            continue
+        key = "fnos_tv_" + name
+        if key in sys.modules:
+            return sys.modules[key]
+        try:
+            spec = importlib.util.spec_from_file_location(key, path)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[key] = mod
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as exc:              # noqa: BLE001
+            print("[tv] 加载 %s 失败：%r" % (name, exc), flush=True)
+            sys.modules.pop(key, None)
+    return None
+
 
 class AnswerCard(QWidget):
     """语音问答的回答页：整屏、与桌面色系一致、上下翻页。
@@ -4119,6 +4416,33 @@ class MainWindow(QMainWindow):
                 QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
         except (AttributeError, TypeError):
             pass
+        # 审计 v2 F-14：CDP 端口默认不开了，后端（相册/原生播放）改用这个
+        # unix socket 桥读写浏览器会话。socket 0600 只认本账号，别的账号连不上。
+        try:
+            self.cookie_bridge = TvCookieBridge(
+                self.profile,
+                os.path.expanduser("~/.local/state/fnos-tv/cookie.sock"),
+                read_fn=self._cookie_mirror_snapshot)
+            if not self.cookie_bridge.start():
+                print("[tv] cookie 桥未启动：后端会退回自己服务端登录（不影响页面）",
+                      flush=True)
+            # 本进程自己读写 cookie 走直连（同一个进程里绕 socket 会卡主线程）。
+            # 注意 cdp_cookies.py 装在 APPDEST/server（以及相册服务副本目录），
+            # 不在 /usr/local/bin 里，必须先补路径，否则这里 import 会失败，
+            # 之后每次读都要绕 socket —— 而主线程读就会自己等自己（实测 2.5.4
+            # 真机日志：cookie 直连注册失败 / No module named 'cdp_cookies'）。
+            try:
+                for _p in ("/usr/local/bin/fnos-tv-album",
+                           os.path.dirname(os.path.abspath(__file__))):
+                    if os.path.isdir(_p) and _p not in sys.path:
+                        sys.path.insert(0, _p)
+                import cdp_cookies as _cdp
+                _cdp.set_local_provider(self.cookie_bridge.read_now,
+                                        self.cookie_bridge.write_now)
+            except Exception as _exc:
+                print("[tv] cookie 直连注册失败：%r" % (_exc,), flush=True)
+        except Exception as _exc:
+            print("[tv] cookie 桥初始化异常：%r" % (_exc,), flush=True)
         st = self.profile.settings()
         st.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
 
@@ -4182,6 +4506,15 @@ class MainWindow(QMainWindow):
         self._voice_overlay = None
         self._voice_proc = None
         self._voice_mode = "idle"      # idle / listening / thinking / done / error / answer
+        # AI 回答改成朗读：文字只用来当浮层字幕，不再弹整屏答案页。
+        # 状态用普通属性，读它的只有同进程线程和定时器，够用了。
+        self._speak_stop = False
+        self._speak_pieces = []
+        self._speak_idx = 0
+        self._speak_done = True
+        self._speak_tick = QTimer(self)
+        self._speak_tick.setInterval(240)
+        self._speak_tick.timeout.connect(self._speak_tick_timeout)
         # 语音问答：回答页 + 一个独立的 QProcess（大模型一次要好几秒）
         self._answer_card = None
         self._voice_ai_proc = None
@@ -4783,12 +5116,9 @@ class MainWindow(QMainWindow):
         # 这里必须先于 listening/done 分支判断，否则「没听懂」那两个状态会
         # 抢先把手里的键吃掉，回答页永远翻不动。
         if vm == "answer":
-            if key == Qt.Key.Key_Up:
-                self._answer_page(-1)
-            elif key == Qt.Key.Key_Down:
-                self._answer_page(1)
-            elif key in OK_KEYS or key in ESC_KEYS:
-                self._answer_close()
+            # 2.5.14 起答案是「念给你听」+ 底部字幕，没有翻页了：
+            # 任意键（含方向键）都当"别念了"，顺手把字幕收掉。
+            self._answer_close()
             return True
         if vm in ("listening", "thinking"):
             if key in OK_KEYS:
@@ -5861,7 +6191,15 @@ class MainWindow(QMainWindow):
         # 五花八门（红果叫「红果短剧 TV」），里面有没有关键词全靠运气。
         self._native_cmd = cmd
         print("[tv] 启动原生应用: %s" % cmd, flush=True)
-        proc.start("/bin/sh", ["-c", cmd])
+        argv = _native_argv(cmd)
+        if argv is None:
+            print("[tv] 原生入口命令不合规，拒绝执行: %r" % (cmd,), flush=True)
+            self._native_finished()
+            return
+        # 审计 2026-12-09（F-02）：不再经过 /bin/sh -c。面板已经只放行
+        # 「指向已安装应用的绝对路径」，这里再兜一层：拆成 argv 直接 exec，
+        # 清单里就算混进了 `;` `|` `$()` 也只是参数，不会变成 shell 语法。
+        proc.start(argv[0], argv[1:])
 
     def _reap_orphan_mpv(self, where):
         """收掉应用退出后残留的 mpv；原生应用还在跑时不动它。"""
@@ -6436,18 +6774,38 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # 别因为镜像失败影响启动
             print("[tv] cookie mirror setup failed: %r" % (exc,), flush=True)
 
+    def _cookie_mirror_snapshot(self, host=None):
+        """给 cookie 桥用的只读快照（name -> value）。"""
+        try:
+            return dict(self._mirror or {})
+        except Exception:
+            return {}
+
     def _flush_cookie_mirror(self):
+        tmp = None
         try:
             if not self._mirror:
                 return
             text = "; ".join("%s=%s" % (k, v) for k, v in self._mirror.items())
-            tmp = TV_COOKIE_MIRROR + ".part"
-            with open(tmp, "w", encoding="utf-8") as fh:
+            # 审计 2026-12-09（F-09）：原来固定写 /tmp/fnos-tv-cookies.part，
+            # /tmp 是全局可写，别人抢先建同名文件/链接就能让这次写入落到
+            # 别处，或者让 replace 失败。随机名 + O_EXCL + 0600，一次成功。
+            tmp = "%s.%s.tmp" % (TV_COOKIE_MIRROR, secrets.token_hex(6))
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(text)
-            os.chmod(tmp, 0o600)
+                os.fchmod(fh.fileno(), 0o600)
             os.replace(tmp, TV_COOKIE_MIRROR)
+            tmp = None
         except OSError:
             pass
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _web_recreate(self):
         """重建 Web 视图（进入应用页时调用）。"""
@@ -7506,6 +7864,35 @@ class MainWindow(QMainWindow):
             self._voice_active_name = self._active_window_name()
             self._voice_start(force_command=True)
             return {"ok": True, "t": "voice"}
+        if t == "speak":
+            # 面板「回答语音」卡片的试听：让电视念一句指定文本。
+            # 只发声，不录音、不改浮层状态；合成放到线程里，别堵住控制口。
+            text = " ".join(str(req.get("text") or "").split())[:120]
+            if not text:
+                return {"ok": False, "error": "text 为空"}
+
+            def _preview():
+                try:
+                    engine = _load_app_module("tts_engine")
+                    if engine is None:
+                        print("[tts] 试听失败：tts_engine 没找到", flush=True)
+                        return
+                    engine.speak(text, app_name="fnos-tv-tts-preview")
+                except Exception as exc:  # noqa: BLE001
+                    print("[tts] 试听异常：%r" % (exc,), flush=True)
+
+            print("[tts] 面板试听：%s" % text[:40], flush=True)
+            threading.Thread(target=_preview, daemon=True).start()
+            return {"ok": True, "t": "speak", "text": text}
+        if t == "voice_text":
+            # 自检/验收用：把一段文本当成识别结果灌进来，后面走的是同一条
+            # 分发链路（声明匹配 → 意图 → 落地），不碰麦克风。
+            # 只在本机控制口上：遥控器、手机都不发这个。
+            text = str(req.get("text") or "").strip()
+            if not text:
+                return {"ok": False, "error": "text 为空"}
+            QTimer.singleShot(0, lambda: self._voice_command(text))
+            return {"ok": True, "t": "voice_text", "text": text}
         if t == "voice_begin":
             # 手机按下语音键就发过来，比音频早好几秒。有了这一声，用户手指
             # 一按电视上立刻有反应，不用等录完、传完、识别完才出现东西。
@@ -7556,6 +7943,24 @@ class MainWindow(QMainWindow):
             self._voice_watchdog_stop()
             QTimer.singleShot(0, lambda: self._voice_command(text))
             return {"ok": True, "t": "voice_text", "text": text}
+        if t == "speak":
+            # 同上（另一套控制口）：面板试听只发声，不碰语音状态
+            text = " ".join(str(req.get("text") or "").split())[:120]
+            if not text:
+                return {"ok": False, "error": "text 为空"}
+
+            def _preview2():
+                try:
+                    engine = _load_app_module("tts_engine")
+                    if engine is None:
+                        return
+                    engine.speak(text, app_name="fnos-tv-tts-preview")
+                except Exception as exc:  # noqa: BLE001
+                    print("[tts] 试听异常：%r" % (exc,), flush=True)
+
+            print("[tts] 面板试听：%s" % text[:40], flush=True)
+            threading.Thread(target=_preview2, daemon=True).start()
+            return {"ok": True, "t": "speak", "text": text}
         if t == "volume":
             v = str(req.get("v") or "up").lower()
             if v == "up":
@@ -7885,6 +8290,23 @@ class MainWindow(QMainWindow):
         elif name == "devices":
             pass
 
+    def _voice_exact_app(self, text):
+        """整句（剥掉「打开/启动」这类动词后）正好等于某个磁贴名时返回它。
+
+        只认整串相等，不做子串匹配：说「红果搜赵传」不能被它吃掉。
+        """
+        s = re.sub(r"^(请|帮我|给我|我要|我想|打开|启动|进入|切到)+",
+                   "", str(text or "").strip()).strip()
+        s = re.sub(r"(吧|啊|呀|一下|看看)$", "", s).strip()
+        if not s:
+            return ""
+        for app in getattr(self, "catalog", []) or []:
+            if app.get("type") == "voice":
+                continue
+            if str(app.get("name") or "").strip() == s:
+                return s
+        return ""
+
     def _voice_match_app(self, text):
         """「打开相册」这种按应用名说的指令。
 
@@ -7919,7 +8341,11 @@ class MainWindow(QMainWindow):
     # 「随便说一句要等 8 秒，最后还答非所问」。用前缀把「我这是在提问」这件事
     # 说清楚，误触率几乎为零，代价是用户要多说三个字。
     AI_PREFIXES = ("问一下", "问下", "帮我查一下", "帮我查", "查一下", "查查",
-                   "我想知道", "请问", "问一句", "帮我问问", "搜一下")
+                   "我想知道", "请问", "问一句", "帮我问问", "搜一下",
+                   "介绍一下", "介绍下", "说说", "讲讲", "聊一聊", "聊下",
+                   # 「看下天气」「说下这周该干嘛」其实是问话，不是让应用搜东西；
+                   # 缺了这几条会被应用声明当成「在音乐里搜『下天气』」。
+                   "看下", "看一下", "看看", "查下", "说下", "讲下", "问个")
 
     def _voice_ai_prompt(self, text):
         """命中 AI 前缀就返回要去掉前缀的问题，否则返回空串。"""
@@ -7930,21 +8356,33 @@ class MainWindow(QMainWindow):
                 return rest
         return ""
 
-    def _voice_command(self, text):
-        # 文本到手，识别这一步已经结束；后面的执行/AI 问答各有自己的兜底
-        self._voice_watchdog_stop()
-        ask = self._voice_ai_prompt(text)
-        if ask:
-            self._voice_ai_ask(ask)
-            return
-        if voice_intent is None:
-            self._voice_show("语音指令不可用", "语音模块没有部署完整。",
-                             "按任意键关闭", "error")
-            self._voice_hide.start(2200)
-            return
-        intent = voice_intent.parse_command(text, context=self._voice_context())
+    def _voice_intent_for(self, text):
+        """一句话 → 意图；认不出来返回 None。
+
+        顺序是「应用名 → 应用声明 → 通用意图 → 应用名兜底」，和原来一致；
+        区别只是抽成函数，好让复合指令逐句算意图。
+        """
+        intent = None
+        # 应用名优先：「打开红果短剧 TV」整句就是名字，必须先认出来。名字里
+        # 常含应用自己的关键词（红果短剧 TV 含「红果」），不先拦这一下就会被
+        # 声明匹配当成「在红果里搜『短剧 TV』」。
+        exact = self._voice_exact_app(text)
+        if exact:
+            intent = {"action": "open_app", "query": exact}
+        # 声明优先：哪个应用在自己的 voice 里声明了关键词/页词，这句话就归它。
+        if intent is None and voice_registry is not None:
+            try:
+                intent = voice_registry.match(text, getattr(self, "catalog", []))
+            except Exception as exc:                     # noqa: BLE001
+                print("[voice] 声明匹配异常：%r" % (exc,), flush=True)
+                intent = None
+        if intent is not None:
+            print("[voice] 命中声明：%s" % (intent,), flush=True)
+        elif voice_intent is not None:
+            intent = voice_intent.parse_command(text, context=self._voice_context())
+        else:
+            return None
         action = str(intent.get("action") or "none")
-        q = str(intent.get("query") or "")
         # 应用名匹配只在「可能是在说某个应用」时做：说「打开相册」会被解析成
         # video(相册)，交给应用清单兜一下；说「音量五十」是明确动作，
         # 再去比应用名只会拖慢并增加误判。
@@ -7952,17 +8390,143 @@ class MainWindow(QMainWindow):
             app_name = self._voice_match_app(text)
             if app_name:
                 intent = {"action": "open_app", "query": app_name}
+                action = "open_app"
+        if str(intent.get("action") or "none") == "none":
+            return None
+        route = _voice_route_mod()
+        if route is not None:
+            ep = route.episode_number(text)
+            sea = route.season_number(text)
+            if ep > 0 or sea > 0:
+                intent = dict(intent)
+                if ep > 0:
+                    intent["episode"] = ep
+                if sea > 0:
+                    intent["season"] = sea
+                q_now = str(intent.get("query") or "")
+                if q_now:
+                    # 「亮剑第二季第10集」里的季集只用来选片，别当关键词去搜
+                    stripped = route.strip_episode(route.strip_season(q_now))
+                    if stripped:
+                        intent["query"] = stripped
+                    else:
+                        print("[voice] 搜索词只剩季/集数，按空词处理", flush=True)
+                        intent["query"] = ""
+        # 「播放我收藏的歌曲」也会先被通用意图认成 musicfavorites（只有页面、
+        # 没有 op）。这里把「要放」转成 op，执行时不看品类看 op。
+        action_now = str(intent.get("action") or "")
+        if (action_now in ("musicfavorites", "musicdaily") and route is not None
+                and route.wants_play(text)):
+            intent = dict(intent)
+            page = "favorites" if action_now == "musicfavorites" else "daily"
+            intent["op"] = "page:%s:play" % page
+        # 声明只认页面词（收藏/每日推荐），是不是「要放」得看动词：
+        # 「播放我收藏的歌曲」= 打开收藏并开播，不是只打开让你自己按。
+        if route is not None:
+            op = str(intent.get("op") or "")
+            if op.startswith("page:") and route.wants_play(text):
+                intent = dict(intent)
+                intent["op"] = route.upgrade_op(op, text)
+        return intent
+
+    def _voice_command(self, text, second=False):
+        # 文本到手，识别这一步已经结束；后面的执行/AI 问答各有自己的兜底
+        self._voice_watchdog_stop()
+        if not second:
+            ask = self._voice_ai_prompt(text)
+            if ask:
+                self._voice_ai_ask(ask)
+                return
+        if voice_intent is None and voice_registry is None:
+            self._voice_show("语音指令不可用", "语音模块没有部署完整。",
+                             "按任意键关闭", "error")
+            self._voice_hide.start(2200)
+            return
+        # 一句话里塞了两件事：「打开音乐，播放我收藏的歌曲」。老实现整句交给
+        # 声明匹配，只做了第一件，用户看到的就是「执行对了一半」。
+        # 拆开逐句执行的前提是每一句都能认出来——有一句认不出就退回整句，
+        # 该问助手还是问助手，别把半句闲话当指令。
+        clauses = []
+        route = _voice_route_mod()
+        if route is not None and not second:
+            clauses = route.split_clauses(text)
+        if len(clauses) > 1:
+            items = []
+            for clause in clauses:
+                it = self._voice_intent_for(clause)
+                if it is None:
+                    items = None
+                    break
+                items.append((clause, it))
+            if items:
+                items = self._voice_coalesce(items)
+                print("[voice] 复合指令拆成 %d 段：%s"
+                      % (len(items), " / ".join(c for c, _ in items)), flush=True)
+                self._voice_queue.extend(items)
+                self._voice_cmd_at = time.monotonic()
+                self._voice_pump()
+                return
+        intent = self._voice_intent_for(text)
+        if intent is None:
+            if second:
+                self._voice_show("没听懂", "换个说法，或直接在面板里点播",
+                                 "按任意键关闭", "error")
+                self._voice_hide.start(2600)
+                return
+            # 规则没看懂的句子别直接判「没听懂」：开着语音助手就交给她，
+            # 让她自己判断是「再来一条准确指令」还是「直接回答」（二次操作）。
+            print("[voice] 规则没解析出动作，交给助手识别：%s" % text[:40],
+                  flush=True)
+            self._voice_ai_ask(text, route=True)
+            return
         self._voice_queue.append((text, intent))
         # 记下「这条指令真的进执行队列了」的时刻：代理补发 voice_error 时靠它判断
         # 该不该弹「没听清」（见 ctl 的 voice_error 分支）。
         self._voice_cmd_at = time.monotonic()
         self._voice_pump()
 
-    def _voice_ai_ask(self, prompt):
+    def _voice_same_app(self, a, b):
+        """两个应用名是不是同一个（容忍「音乐」/「音乐tv」这种写法差）。"""
+        def norm(x):
+            x = "".join(str(x or "").split()).lower()
+            return x[:-2] if x.endswith("tv") else x
+        return bool(norm(a)) and norm(a) == norm(b)
+
+    def _voice_coalesce(self, items):
+        """「打开音乐TV，播放我收藏的歌曲」合成一条：在音乐里打开收藏并开播。
+
+        分开执行的话，第一条刚拉起应用、第二条多半还没看到它在跑，
+        就会再起一个音乐窗口（两个进程互相盖、两路声音一起响）。
+        """
+        if len(items) < 2:
+            return items
+        out = []
+        for text, it in items:
+            action = str(it.get("action") or "")
+            if out:
+                prev_text, prev = out[-1]
+                prev_action = str(prev.get("action") or "")
+                prev_plain = (prev_action == "open_app"
+                              or (prev_action == "app"
+                                  and str(prev.get("op") or "open") in ("", "open")))
+                same = (action == "app" and prev_plain
+                        and self._voice_same_app(prev.get("query") or prev.get("app"),
+                                                 it.get("app")))
+                if same:
+                    # 只留下「打开并做点什么」这一条；应用由它自己带起来
+                    out[-1] = (prev_text + "，" + text, it)
+                    continue
+            out.append((text, it))
+        return out
+
+    def _voice_ai_ask(self, prompt, route=False):
         """把问题丢给子进程，等它回一行 JSON。
 
         为什么用 QProcess 而不是在主线程里直接请求：一次问答要好几秒，
         主线程等就是在卡桌面（连遥控器都按不动）。
+
+        route=True 是二次识别：这句话桌面自己没解析出动作，让模型判断该
+        补一条指令还是直接回答。
         """
         if self._voice_ai_proc is not None:
             self._voice_show("上一个问题还在等回答", "稍等一下再问", "请稍等", "think")
@@ -7982,7 +8546,12 @@ class MainWindow(QMainWindow):
         proc.finished.connect(self._voice_ai_finished)
         self._voice_ai_buf = ""
         self._voice_ai_proc = proc
-        proc.start(sys.executable or "/usr/bin/python3", [VOICE_AI_SCRIPT, prompt])
+        self._voice_ai_route = bool(route)
+        cmd = [VOICE_AI_SCRIPT]
+        if route:
+            cmd.append("--route")
+        cmd.append(prompt)
+        proc.start(sys.executable or "/usr/bin/python3", cmd)
         self._voice_ai_timer.start(75000)
 
     def _voice_ai_read(self):
@@ -8010,18 +8579,39 @@ class MainWindow(QMainWindow):
         proc, self._voice_ai_proc = self._voice_ai_proc, None
         if proc is not None:
             proc.deleteLater()
+        route = data.get("route") or {}
+        was_route = bool(getattr(self, "_voice_ai_route", False))
+        self._voice_ai_route = False
+        if data.get("ok") and str(route.get("kind") or "") == "command":
+            cmd = str(route.get("text") or "").strip()
+            if cmd and self._voice_mode == "thinking":
+                print("[voice] 助手改写成指令：%s" % cmd[:48], flush=True)
+                # 二次执行：这次不再回问模型（second=True），解析不出就提示没听懂，
+                # 免得来回改成死循环。
+                QTimer.singleShot(0, lambda: self._voice_command(cmd, second=True))
+                return
         if data.get("ok") and data.get("text"):
             if self._voice_mode != "thinking":
                 # 用户已经按键取消，回来的答案就别再弹了
                 print("[voice] 回答到达时已被取消，丢弃", flush=True)
                 return
             self._answer_show(str(data["text"]), data.get("meta") or {})
-        else:
+            return
+        if was_route:
+            # 二次识别没成（多半是 AI 还没配好或接口不通）：退回原来那句
+            # 「没听懂」，别让一次闲话把电视说成网络故障。
+            print("[voice] 二次识别没结果：%s"
+                  % str(data.get("text") or "")[:60], flush=True)
             self._voice_mode = "error"
-            self._voice_show("AI 没有回答",
-                             str(data.get("text") or "调用失败，稍后再试")[:60],
+            self._voice_finish(3200, ok=False)
+            self._voice_show("没听懂", "换个说法，或直接在面板里点播",
                              "按任意键关闭", "error")
-            self._voice_hide.start(3200)
+            return
+        self._voice_mode = "error"
+        self._voice_show("AI 没有回答",
+                         str(data.get("text") or "调用失败，稍后再试")[:60],
+                         "按任意键关闭", "error")
+        self._voice_hide.start(3200)
 
     def _voice_ai_timeout(self):
         proc, self._voice_ai_proc = self._voice_ai_proc, None
@@ -8038,29 +8628,162 @@ class MainWindow(QMainWindow):
         self._voice_hide.start(3600)
 
     def _answer_show(self, text, meta):
-        if self._answer_card is None:
-            self._answer_card = AnswerCard(self)
-        self._voice_mode = "answer"
-        self._voice_hide.stop()
-        if self._voice_overlay is not None:
-            self._voice_overlay.hide()
+        """AI 回答：直接念出来，底部浮层当字幕。
+
+        为什么不弹整屏答案页（2026-12-09 用户原话：回答不要单独弹页面，
+        内容合成语音直接回答）：提问是躺着看电视时张个嘴的事，弹一整页还得
+        按键关掉，比不说话更烦。所以现在只念，字幕跟着句子走，读完自己消失，
+        想打断按任意键。
+        """
+        text = " ".join(str(text or "").split())
+        if not text:
+            return
+        meta = meta or {}
+        smeta = meta.get("search") or {}
         note = ""
+        if smeta.get("engine"):
+            note = "已联网 · %s" % smeta["engine"]
+        elif smeta.get("weather"):
+            note = "实时天气"
         try:
             secs = float(meta.get("seconds") or 0)
         except (TypeError, ValueError):
             secs = 0.0
         if secs:
-            note = "豆包 · 用时 %.1f 秒" % secs
-        print("[voice] AI 回答 %d 字（%s）" % (len(text), note or "-"), flush=True)
-        self._answer_card.show_card(self.geometry(), "AI 回答", text, note)
+            note = (note + " · " if note else "") + "%.1f 秒" % secs
+        pieces = self._split_speech(text)
+        print("[voice] AI 回答 %d 字，朗读 %d 段（%s）"
+              % (len(text), len(pieces), note or "-"), flush=True)
+        self._answer_speak(pieces, note)
+
+    def _split_speech(self, text):
+        try:
+            wake = _load_app_module("wake_word")
+            return wake.split_pieces(text) or [text]
+        except Exception as exc:          # noqa: BLE001
+            print("[voice] 分段失败，整段读：%r" % (exc,), flush=True)
+            return [text]
+
+    def _answer_speak(self, pieces, note=""):
+        self._speak_pieces = list(pieces)
+        self._speak_idx = 0
+        self._speak_stop = False
+        self._speak_done = False
+        self._voice_mode = "answer"
+        self._voice_hide.stop()
+        if self._answer_card is not None:
+            self._answer_card.hide()
+        title = "AI 回答" + ("（%s）" % note if note else "")
+        self._voice_show(title, self._speak_pieces[0], "任意键停止朗读", "done")
+        self._speak_tick.start()
+        threading.Thread(target=self._speak_worker,
+                         args=(self._speak_pieces,), daemon=True).start()
+
+    def _speak_worker(self, pieces):
+        tts = _load_app_module("tts_engine")
+        wake = _load_app_module("wake_word") if tts is None else None
+        if tts is None and wake is None:
+            print("[voice] 朗读模块不可用（tts_engine / wake_word 都没找到）",
+                  flush=True)
+        self._speak_shown = -1
+        ok_any = False
+        temps = []
+
+        def _kick(i):
+            """后台把第 i 段合成成 wav（与播放并行），返回 (线程, 路径)。"""
+            if tts is None or i >= len(pieces) or not pieces[i]:
+                return None
+            tmp = tempfile.NamedTemporaryFile(prefix="fnos-speak-", suffix=".wav",
+                                              delete=False)
+            tmp.close()
+            path = tmp.name
+            temps.append(path)
+
+            def work():
+                try:
+                    tts.synthesize_piece(pieces[i], path)
+                except Exception as exc:          # noqa: BLE001
+                    print("[voice] 预合成第 %d 段异常：%r" % (i + 1, exc), flush=True)
+
+            thread = threading.Thread(target=work, daemon=True)
+            thread.start()
+            return thread, path
+
+        nxt = _kick(0)
+        try:
+            for i, piece in enumerate(pieces):
+                if self._speak_stop:
+                    break
+                self._speak_idx = i
+                if not piece:
+                    nxt = _kick(i + 1)
+                    continue
+                print("[voice %s] 朗读第 %d/%d 段：%s"
+                      % (time.strftime("%H:%M:%S"), i + 1, len(pieces), piece[:24]),
+                      flush=True)
+                # 先把下一段丢给后台，再放当前这段：边播边合成，
+                # 段与段之间不再各停一次合成时间（长回答尤其明显）。
+                ahead = _kick(i + 1)
+                played = False
+                if nxt is not None:
+                    thread, path = nxt
+                    thread.join()
+                    try:
+                        ready = (os.path.isfile(path)
+                                 and os.path.getsize(path) > 2000)
+                    except OSError:
+                        ready = False
+                    if ready:
+                        played = tts.play_piece(path, app_name="fnos-tv-ai-answer")
+                if not played:
+                    # 合成失败或只有机械音（espeak 边合成边出声，拆不出文件）
+                    if tts is not None:
+                        played = tts.speak(piece, app_name="fnos-tv-ai-answer")
+                    elif wake is not None:
+                        played = wake.speak(piece, app_name="fnos-tv-ai-answer")
+                if played:
+                    ok_any = True
+                nxt = ahead
+        finally:
+            for path in temps:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        self._speak_done = True
+        print("[voice] 朗读结束（%d 段，%s）"
+              % (len(pieces), "出声" if ok_any else "没出声"), flush=True)
+
+    def _speak_tick_timeout(self):
+        if self._speak_stop or self._speak_done:
+            self._speak_tick.stop()
+            if self._voice_mode == "answer":
+                self._voice_mode = "idle"
+                self._voice_hide.start(1200)
+            print("[voice] 字幕收尾（第 %d/%d 段）"
+                  % (self._speak_idx + 1, len(self._speak_pieces)), flush=True)
+            return
+        if not self._speak_pieces:
+            return
+        i = max(0, min(self._speak_idx, len(self._speak_pieces) - 1))
+        if i == getattr(self, "_speak_shown", -1):
+            return
+        self._speak_shown = i
+        self._voice_show("AI 回答", self._speak_pieces[i], "任意键停止朗读", "done")
 
     def _answer_page(self, delta):
         if self._answer_card is not None:
             self._answer_card.page(delta)
 
     def _answer_close(self):
+        self._speak_stop = True
+        self._speak_done = True
+        self._speak_tick.stop()
         if self._answer_card is not None:
             self._answer_card.hide()
+        if self._voice_overlay is not None:
+            self._voice_overlay.hide_overlay()
+        self._voice_hide.stop()
         self._voice_mode = "idle"
 
     def _voice_pump(self):
@@ -8096,7 +8819,12 @@ class MainWindow(QMainWindow):
                              "按任意键关闭", "error")
             return
         self._voice_mode = "done"
-        self._voice_show(labels.get(action, "正在执行…"),
+        label = labels.get(action)
+        if label is None and action == "app":
+            op = str(intent.get("op") or "")
+            label = {"search": "正在搜索…", "roam": "正在放…"}.get(
+                op, "正在打开 %s…" % (intent.get("app") or ""))
+        self._voice_show(label or "正在执行…",
                          "“%s”" % (text[:48] + ("（还有 %d 条）" % self._voice_queued_n
                                                 if self._voice_queued_n else "")),
                          "请稍等", "think")
@@ -8341,53 +9069,286 @@ class MainWindow(QMainWindow):
                 self._voice_mode = "done"
                 self._voice_finish(2400)
                 return
-            if action == "live":
-                extra = ["--channel", q] if q else []
-                self._voice_open_app("直播", extra, "正在打开直播…")
-            elif action == "video":
-                if q and self._media_ctl_alive():
-                    # 已经在看影视TV：同一窗口换关键词，不退出重进
-                    self._voice_media_push(q)
-                else:
-                    extra = ["--search", q, "--autoplay"] if q else []
-                    self._voice_open_app("影视TV", extra, "正在打开影视TV…")
-            elif action in ("musicfavorites", "musicdaily"):
-                page = "favorites" if action == "musicfavorites" else "daily"
-                title = "收藏" if page == "favorites" else "每日推荐"
-                if not os.path.isfile(VOICE_MUSIC_SCRIPT):
-                    self._voice_open_app("音乐tv", [], "正在打开音乐TV…")
-                    return
-                if self._music_ctl_alive():
-                    self._voice_music_page_push(page, title)
-                else:
-                    self._voice_launch_cmd("%s --page %s" % (VOICE_MUSIC_SCRIPT, page))
+            if action == "app":
+                # 声明命中：应用名和动作都来自清单里的 voice 字段
+                self._voice_app_op(str(intent.get("app") or ""),
+                                   str(intent.get("op") or "search"), q,
+                                   episode=int(intent.get("episode") or 0),
+                                   season=int(intent.get("season") or 0))
                 return
-            elif action == "music":
-                if not q and os.path.isfile(VOICE_MUSIC_SCRIPT):
-                    # 「放首歌」这类没给歌名的：进音乐 TV 并且直接随机漫游，
-                    # 不能只把应用打开停在「听点什么」等用户再按一下。
-                    if self._music_ctl_alive():
-                        self._voice_music_roam_push()
-                    else:
-                        self._voice_launch_cmd("%s --roam" % VOICE_MUSIC_SCRIPT)
+            if action in ("live", "video", "music", "musicfavorites", "musicdaily"):
+                # 通用意图（说了品类、没说应用）：交给声明里有这个品类的应用。
+                # 没任何应用声明该品类时才退回内置名字，保证老清单照旧能用。
+                kind = {"musicfavorites": "music", "musicdaily": "music"}.get(
+                    action, action)
+                app = (voice_registry.kind_app(self.catalog, kind)
+                       if voice_registry is not None else None)
+                if app is None:
+                    app = self._voice_legacy_app(action)
+                if app is None:
+                    self._voice_mode = "error"
+                    self._voice_show("没有能接的应用",
+                                     "清单里没有声明「%s」能力的应用" % kind,
+                                     "按任意键关闭", "error")
+                    self._voice_finish(2400, ok=False)
                     return
-                if q and os.path.isfile(VOICE_MUSIC_SCRIPT):
-                    if self._music_ctl_alive():
-                        # 已经在放歌：把这句歌名发过去，同一个窗口换队列。
-                        # 不走这里就是「先退出音乐软件、再重新进」——那是
-                        # _voice_launch_cmd 的语义（替换正在跑的应用）。
-                        self._voice_music_push(q)
-                    else:
-                        self._voice_launch_cmd(
-                            "%s --query %s" % (VOICE_MUSIC_SCRIPT, shlex.quote(q)))
+                if action in ("musicfavorites", "musicdaily"):
+                    # 意图里已经算好 op（比如「播放我收藏的歌曲」是
+                    # page:favorites:play）就用它，别把开播又抹掉
+                    op = str(intent.get("op") or "") or (
+                        "page:" + ("favorites" if action == "musicfavorites"
+                                   else "daily"))
+                elif action == "music" and not q:
+                    op = "roam"          # 「放首歌」这类没给歌名的
                 else:
-                    self._voice_open_app("音乐tv", [], "正在打开音乐TV…")
-            else:
-                self._voice_finish(900)
+                    op = "search"
+                self._voice_app_op(str(app.get("name") or ""), op, q,
+                                   episode=int(intent.get("episode") or 0),
+                                   season=int(intent.get("season") or 0))
+                return
+            self._voice_finish(900)
         except Exception as exc:
             self._voice_mode = "error"
             self._voice_show("执行失败", "%r" % (exc,), "按任意键关闭", "error")
             self._voice_finish(2600, ok=False)
+
+    # 内置应用的兜底入口：老清单（2.5.0 之前）里没有 voice 声明，或者某个
+    # 品类压根没人声明时，还按老名字找，不至于「升级完语音就不认人了」。
+    _LEGACY_APP_BY_KIND = {"video": ("影视TV",), "music": ("音乐tv", "音乐"),
+                           "live": ("直播",)}
+
+    def _voice_legacy_app(self, action):
+        kind = {"musicfavorites": "music", "musicdaily": "music"}.get(action, action)
+        for name in self._LEGACY_APP_BY_KIND.get(kind, ()):
+            idx = self._voice_app_index(name)
+            if idx >= 0:
+                return self.catalog[idx]
+        return None
+
+    def _voice_app_running(self, app):
+        """这个应用现在是不是正开着（看 declare 的 detect 片段 / 磁贴命令）。"""
+        if getattr(self, "_native_proc", None) is None:
+            return False
+        cmd = str(app.get("cmd") or "").strip()
+        frags = []
+        decl = app.get("voice") if isinstance(app, dict) else None
+        if isinstance(decl, dict):
+            frags = [d for d in decl.get("detect") or [] if d]
+        # 磁贴命令名也要比：影视TV 的 declare 写的是 media-tv，实际命令行是
+        # fnos-tv-media-run，只比 detect 会永远判成「没开」，于是一次语音就
+        # 重启一次应用（用户看到影视TV 退一遍再进来）。
+        if cmd:
+            frags.append(cmd.rsplit("/", 1)[-1])
+        return self._voice_cmdline_matches(frags)
+
+    def _voice_cmdline_matches(self, fragments):
+        low = str(getattr(self, "_native_cmd", "") or "").lower()
+        return bool(low) and any(str(f).lower() in low for f in fragments if f)
+
+    def _voice_app_op(self, name, op, q, episode=0, season=0):
+        """按声明执行一个应用的语音动作：socket → http → 换进程起 args。
+
+        episode>0 / season>0 = 「播第 N 季第 M 集」：影视TV 认这两个参数
+        （季集只用来选片，不混进搜索词）。
+        """
+        idx = self._voice_app_index(name)
+        app = self.catalog[idx] if idx >= 0 else None
+        if not app:
+            self._voice_mode = "error"
+            self._voice_show("没有这个应用", "应用清单里没有「%s」" % name,
+                             "按任意键关闭", "error")
+            self._voice_finish(2400, ok=False)
+            return
+        if voice_registry is None:
+            self._voice_open_app(name, [], "正在打开 %s…" % name)
+            return
+        # page:favorites:play —— 页面 + 要放东西。声明里只有页面本身（args/payload
+        # 都是「打开页」），开播那一步由应用在页面声明里用 "play" 补上（args 和
+        # payload extras）。应用没声明就只开页，别把不认识的参数丢给它。
+        page, want_play = "", False
+        route = _voice_route_mod()
+        if route is not None and op.startswith("page:"):
+            page, want_play = route.split_page_op(op)
+            op = "page:" + page
+        spec = voice_registry.op_spec(app, op) if op not in ("", "open") else None
+        if spec is None:
+            # 没声明这个动作：不猜，只把应用打开（和「打开某某」一致）
+            self._voice_open_app(name, [], "正在打开 %s…" % name)
+            return
+        if (episode > 0 or season > 0) and not q and not op.startswith("page:"):
+            # 「播第十集」「第二季」：没有片名，就只在当前详情页跳季/跳集。
+            if self._voice_app_running(app):
+                label = ("正在跳到第 %d 季第 %d 集" % (season, episode)
+                         if season > 0 and episode > 0 else
+                         "正在跳到第 %d 季" % season if season > 0 else
+                         "正在跳到第 %d 集" % episode)
+                self._voice_call(app, spec, q, label, episode=episode, season=season)
+            else:
+                # 光说「第六集」而没有打开的影片：拉起一个空窗口什么也不会
+                # 发生，不如直接说清楚。
+                self._voice_mode = "error"
+                self._voice_show("先选部片",
+                                 "说「播放亮剑第二季第 10 集」，或先在影视TV 里进详情",
+                                 "按任意键关闭", "error")
+                self._voice_finish(2600, ok=False)
+            return
+        play_spec = spec.get("play") if isinstance(spec.get("play"), dict) else None
+        if want_play and not play_spec:
+            print("[voice] %s 的「%s」页没声明开播参数，只开页"
+                  % (name, page), flush=True)
+            want_play = False
+        title = {"search": "正在搜索", "roam": "随便放点"}.get(
+            op, "正在打开")
+        if op.startswith("page:"):
+            title = "正在打开「%s」" % (spec.get("words") or [op[5:]])[0]
+        if want_play:
+            title = title + "并播放"
+        sock = str(spec.get("socket") or "")
+        if sock and self._voice_app_running(app):
+            # 应用已经在跑：把请求打进它自己的接口，同一个窗口换内容，
+            # 不退出重进（影视/音乐因此不会「先黑一下再从头加载」）。
+            # 跳页例外：商店版的音乐 App 那个 socket 只认歌名（回「没说歌名」），
+            # 把页请求发过去等于丢进黑洞，交给下面的 --page 入口。
+            self._voice_call(app, spec, q, title, play=want_play,
+                             page_op=op.startswith("page:"), episode=episode,
+                             season=season)
+            return
+        http = str(spec.get("http") or "")
+        if http:
+            self._voice_call(app, spec, q, title, play=want_play,
+                             page_op=op.startswith("page:"), episode=episode,
+                             season=season)
+            return
+        cmd = voice_registry.build_argv(spec, app, q, os.getuid())
+        if cmd and season > 0:
+            cmd += " --season %d" % int(season)
+        if cmd and episode > 0:
+            cmd += " --episode %d" % int(episode)
+        if cmd and want_play:
+            cmd = self._voice_argv_with_play(cmd, spec, app)
+        if cmd:
+            self._voice_show(title, "正在启动，请稍等…", "请稍等", "think")
+            QTimer.singleShot(300, lambda: self._voice_launch_cmd(cmd))
+            return
+        self._voice_open_app(name, [], "正在打开 %s…" % name)
+
+    def _voice_argv_with_play(self, cmd, spec, app):
+        """把 --page favorites 那条命令补成 --page favorites --play。"""
+        play = (spec or {}).get("play")
+        args = play.get("args") if isinstance(play, dict) else None
+        # 只加参数，别再拼一遍 run：build_argv 会兜回 app 的 cmd，重复起命令
+        extra = [shlex.quote(str(a)) for a in (args or [])
+                 if isinstance(a, str) and "{" not in a]
+        return (cmd + " " + " ".join(extra)).strip() if extra else cmd
+
+    def _voice_call(self, app, spec, q, title, fallback=True, play=False,
+                    page_op=False, episode=0, season=0):
+        """socket / http 落地：起 fnos-tv-voice-call，回包再决定显示什么。"""
+        name = str(app.get("name") or "")
+        sock = str(spec.get("socket") or "")
+        http = str(spec.get("http") or "")
+        if sock and self._voice_app_running(app):
+            target = ["--socket", sock.replace("{uid}", str(os.getuid()))]
+        elif http:
+            target = ["--http", str(voice_registry.fill(
+                http, q, os.getuid(), name))]
+            if str(spec.get("method") or "POST") == "GET":
+                target += ["--method", "GET"]
+        elif sock:
+            target = ["--socket", sock.replace("{uid}", str(os.getuid()))]
+        else:
+            self._voice_open_app(name, [], "正在打开 %s…" % name)
+            return
+        payload = voice_registry.payload_for(spec, q, os.getuid(), name)
+        if play:
+            extra = (spec.get("play") or {}).get("payload")
+            if isinstance(extra, dict):
+                payload.update(extra)
+            else:
+                payload["play"] = True
+        if episode > 0:
+            # 影视TV 的 socket 协议认 episode：搜到片后直接落第 N 集
+            payload["episode"] = int(episode)
+        if season > 0:
+            payload["season"] = int(season)
+        timeout = float(spec.get("timeout") or 3.0)
+        if not os.path.isfile(VOICE_CALL_SCRIPT):
+            # 老机器上没这个脚本：退回「换进程起」，至少这句指令不掉地上
+            cmd = voice_registry.build_argv(spec, app, q, os.getuid())
+            if cmd and play:
+                cmd = self._voice_argv_with_play(cmd, spec, app)
+            if cmd:
+                self._voice_launch_cmd(cmd)
+            else:
+                self._voice_open_app(name, [], "正在打开 %s…" % name)
+            return
+        self._voice_show(title, ("正在搜「%s」…" % q) if q else "请稍等",
+                         "请稍等", "think")
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        state = {"out": ""}
+
+        def _read(p=proc):
+            try:
+                state["out"] += bytes(p.readAllStandardOutput()).decode(
+                    "utf-8", "replace")
+            except (AttributeError, RuntimeError):
+                pass
+
+        proc.readyReadStandardOutput.connect(_read)
+        proc.finished.connect(
+            lambda *_: self._voice_call_done(app, spec, q, title,
+                                             state["out"], fallback,
+                                             play=play, page_op=page_op))
+        self._voice_push_proc = proc          # 防回收：被 GC 就收不到 finished
+        args = target + ["--payload", json.dumps(payload, ensure_ascii=False),
+                         "--timeout", "%.1f" % min(timeout, 40.0)]
+        proc.start(VOICE_CALL_SCRIPT, args)
+
+    def _voice_call_done(self, app, spec, q, title, out, fallback=True,
+                         play=False, page_op=False, episode=0):
+        ok = False
+        note = ""
+        title_txt = ""
+        for line in reversed((out or "").strip().splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                res = json.loads(line)
+            except ValueError:
+                continue
+            ok = bool(res.get("ok"))
+            title_txt = str(res.get("title") or "")
+            note = str(res.get("reason") or "")
+            break
+        name = str(app.get("name") or "")
+        print("[voice] %s 落地 %r -> ok=%s title=%r reason=%r"
+              % (name, q, ok, title_txt, note), flush=True)
+        if ok:
+            self._voice_mode = "done"
+            self._voice_show(title_txt or title, ("「%s」" % q) if q else "已经打开",
+                             "按语音键可再说一次", "listen")
+            self._voice_finish(1400, ok=True)
+            return
+        cmd = voice_registry.build_argv(spec, app, q, os.getuid()) if fallback else ""
+        if cmd and page_op:
+            # 在跑的实例不认跳页（商店版音乐 App 的 socket 只认歌名）：
+            # 换成本桌面自己的入口，带页参数（要开播就带 --play）重起一次。
+            if play:
+                cmd = self._voice_argv_with_play(cmd, spec, app)
+            print("[voice] %s 跳页没通（%s），改用本桌面入口重起"
+                  % (str(app.get("name") or ""), note or "无回包"), flush=True)
+            self._voice_launch_cmd(cmd)
+            return
+        if cmd and not self._voice_app_running(app):
+            # 接口没通但应用本来就没开：直接带参数把它拉起来，别让这句话掉地上
+            self._voice_launch_cmd(cmd)
+            return
+        self._voice_mode = "error"
+        self._voice_show("没做成", note or "「%s」没有响应" % name,
+                         "按任意键关闭", "error")
+        self._voice_finish(2400, ok=False)
 
     def _voice_app_index(self, name):
         for i, app in enumerate(getattr(self, "catalog", []) or []):
@@ -8423,10 +9384,16 @@ class MainWindow(QMainWindow):
 
         给 voice_intent.parse_command 当默认值用。判断只看命令行——窗口名
         不可靠，第三方壳什么名字都有；命令行是本桌面自己拼的，稳定。
+        品类来自应用自己的声明（voice.kinds + voice.detect）；没声明的老清单
+        才退回下面这几条内置片段。
         """
         low = str(getattr(self, "_native_cmd", "") or "").lower()
         if not low:
             return ""
+        if voice_registry is not None:
+            kind = voice_registry.context_kind(getattr(self, "catalog", []), low)
+            if kind:
+                return kind
         if "voice-music" in low or "music_voice" in low or "fn-music-tv" in low:
             return "music"
         if "media-tv" in low:
@@ -8447,7 +9414,7 @@ class MainWindow(QMainWindow):
         except OSError:
             return False
 
-    def _media_ctl_send(self, q, timeout=1.5):
+    def _media_ctl_send(self, q, episode=0, timeout=1.5):
         """直接连影视TV 的控制口发一句搜索；返回 (ok, reason)。
 
         为什么不走子进程 stdout：fnos-tv-media-run 这层壳把 stdout 全量
@@ -8462,8 +9429,10 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             return False, "影视TV 没接上：%r" % (exc,)
         try:
-            s.sendall((json.dumps({"search": q, "autoplay": True},
-                                  ensure_ascii=False) + "\n").encode())
+            req = {"search": q, "autoplay": True}
+            if int(episode or 0) > 0:
+                req["episode"] = int(episode)
+            s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
             buf = b""
             while not buf.endswith(b"\n"):
                 chunk = s.recv(4096)
@@ -8483,7 +9452,7 @@ class MainWindow(QMainWindow):
             return False, "影视TV 回了个看不懂的结果"
         return bool(res.get("ok")), str(res.get("reason") or "")
 
-    def _voice_media_push(self, q):
+    def _voice_media_push(self, q, episode=0):
         """把关键词交给正在跑的影视TV，不重启应用。
 
         和音乐同一个毛病：以前和「打开应用」共用 _voice_launch_cmd，先杀
@@ -8497,7 +9466,7 @@ class MainWindow(QMainWindow):
                                  "正在打开影视TV…")
             return
         self._voice_show("搜索", "正在影视库里找「%s」…" % q, "请稍等", "think")
-        ok, reason = self._media_ctl_send(q)
+        ok, reason = self._media_ctl_send(q, episode)
         print("[voice] media push %r -> ok=%s reason=%r" % (q, ok, reason), flush=True)
         self._voice_mode = "done" if ok else "error"
         if ok:
@@ -8760,6 +9729,9 @@ class MainWindow(QMainWindow):
         self._voice_reset()
 
     def _voice_reset(self):
+        self._speak_stop = True
+        if getattr(self, "_speak_tick", None) is not None:
+            self._speak_tick.stop()
         self._voice_mode = "idle"
         self._voice_watchdog_stop()
         self._voice_tick.stop()
@@ -9067,10 +10039,12 @@ class MainWindow(QMainWindow):
             self._boot_login_poll.timeout.connect(self._boot_login_check)
             self._boot_login_poll.start(1200)
             base = self.nas_url.rstrip("/")
-            url = "%s/login#tvu=%s&tvp=%s&tvback=%s" % (
-                base, quote(user, safe=""), quote(pwd, safe=""), base)
-            self.web.load(QUrl(url))
-            print("[tv] 开机静默登录：已打开登录页", flush=True)
+            # 审计 v2 F-09：绝不再把账号口令拼进 /login#tvu=…&tvp=…。
+            # 这里只打开干净的登录页，口令由主进程用 runJavaScript 直接写进
+            # 表单字段（不进 URL、不进浏览器历史）。这条只是服务端登录彻底
+            # 失败后的兜底 UI。
+            self.web.load(QUrl(base + "/login"))
+            print("[tv] 开机静默登录：已打开登录页（表单由此处填充）", flush=True)
         except Exception as exc:
             print("[tv] 开机登录失败：%r" % (exc,), flush=True)
             self._splash_hide()
@@ -9130,8 +10104,10 @@ class MainWindow(QMainWindow):
 
     def _boot_login_check(self):
         try:
-            # 不要自己再塞一遍填充：注入的 tv_login_helper.js 会填并点一次，
-            # 两边同时操作会让 SPA 反复重置（实测自分填把 helper 的流程打乱）。
+            # 页面地址里不再带 tvu/tvp（见 F-09），注入的 tv_login_helper 不会
+            # 主动填表，所以这里每轮自己推一次（幂等，已填过就只点登录）。
+            if not self._album_cookies_ready():
+                self._boot_login_fill()
             if self._album_cookies_ready():
                 self._boot_login_poll.stop()
                 self._splash_hide()
@@ -9549,157 +10525,123 @@ def set_root_black():
         pass
 
 
-def _parse_xrandr_output(text: str):
-    """解析 xrandr --current 输出。
+# ---------------------------------------------------------------- 显示模式
+# 规则与解析都在 tv_display.py（面板也用同一份），这里只负责「读 xrandr、
+# 调 xrandr、打日志」。模块没部署上时宁可什么都不做，也不能让桌面起不来。
+try:
+    import tv_display as _disp
+except Exception as _disp_exc:                 # noqa: BLE001 — 缺模块不挡桌面
+    _disp = None
+    print("[tv] 显示模式模块缺失：%r（本次不调整分辨率）" % (_disp_exc,), flush=True)
 
-    返回 (connected_output, current_mode, available_modes)。
-    """
-    connected = None
-    current_mode = None
-    modes = set()
-    for line in text.splitlines():
-        line = line.rstrip()
-        # 连接行：HDMI-A-0 connected primary 1920x1080+0+0 ...
-        if " connected " in line or " connected)" in line:
-            parts = line.split()
-            connected = parts[0]
-            for p in parts:
-                if "x" in p and ("+" in p or p.endswith(")")):
-                    cur = p.lstrip("*+").rstrip(")")
-                    # 「1920x1080+0+0」这种带偏移的写法要去掉偏移再比：
-                    # 留着 +0+0 会让 current_mode == "1920x1080" 永远不成立，
-                    # 于是每次进应用、每次回桌面都重新下一次 xrandr modeset，
-                    # 屏幕整体重配置一次 —— 用户看到的就是退出应用时「屏在晃」。
-                    cur = cur.split("+")[0]
-                    if "x" in cur:
-                        current_mode = cur
-                    break
-            continue
-        # 模式行：   1920x1080     60.00 +  59.94 ...
-        if connected and line and line[0] in (" ", "\t"):
-            parts = line.split()
-            if parts:
-                mode = parts[0].lstrip("*+")
-                if "x" in mode:
-                    modes.add(mode)
-    return connected, current_mode, modes
+PLAYBACK_MODE = getattr(_disp, "PLAYBACK_MODE", "1920x1080")
+PLAYBACK_RATE = getattr(_disp, "PLAYBACK_RATE", 60.0)
+DISPLAY_CONF = getattr(_disp, "DISPLAY_CONF", "/usr/local/share/fnos-tv/display.json")
 
 
-def _parse_preferred_mode(text):
-    """从 xrandr 输出里找出 marked preferred（标记 +）的模式。"""
-    preferred = None
-    for line in text.splitlines():
-        parts = line.split()
-        if not parts or "x" not in parts[0]:
-            continue
-        mode = parts[0].lstrip("*+")
-        if "+" in parts[1:] or "preferred" in parts[1:]:
-            preferred = mode
-    return preferred
-
-
-def _is_wide_16_9(mode):
+def _xrandr_text():
+    """`xrandr` 原文（带刷新率与 * / + 标记）；拿不到就空串。"""
     try:
-        w, h = mode.split("x")[0:2]
-        return abs(int(w) / int(h) - 16 / 9) < 0.02
-    except (ValueError, ZeroDivisionError):
+        proc = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=10)
+        return proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def desired_display_mode():
+    """auto（默认）/ max / WxH@hz / WxH / off —— 面板配置 > 环境变量。"""
+    if _disp is None:
+        return "auto"
+    return _disp.desired_mode(_disp.read_conf(DISPLAY_CONF), os.environ)
+
+
+def display_status():
+    """当前输出/档位/可选档位（面板也自己算一份，这里给日志与调试用）。"""
+    if _disp is None:
+        return {}
+    outs = _disp.parse_xrandr_modes(_xrandr_text())
+    name, info = _disp.find_output(outs)
+    if not info:
+        return {}
+    cur = info.get("current") or (None, None)
+    return {
+        "output": name, "current": cur[0], "rate": cur[1],
+        "preferred": info.get("preferred"),
+        "modes": [{"res": res, "rates": [r[0] for r in rates]}
+                  for res, rates in info.get("modes") or []],
+        "want": desired_display_mode(),
+    }
+
+
+def apply_display_mode(quiet=False):
+    """按 auto / 手动档位设一次输出模式；已经在目标档位就不动。
+
+    为什么「不动」：多下一次 modeset 会整块屏重配置一次，用户看到的就是
+    「屏在晃」。启动、3 秒复查、退出应用三条路都会走到这里。
+    """
+    if _disp is None:
         return False
-
-
-def _best_16_9(modes):
-    """在没有 16:9 原生模式时，挑一个同宽（或最大）的 16:9 模式。"""
-    cands = [m for m in modes if _is_wide_16_9(m)]
-    if not cands:
-        return None
-
-    def _area(mode):
-        try:
-            w, h = mode.split("x")[0:2]
-            return int(w) * int(h)
-        except ValueError:
-            return 0
-
-    return max(cands, key=_area)
-
-
-PLAYBACK_MODE = "1920x1080"
+    want = desired_display_mode()
+    if want.lower() in ("off", "keep", "none", "0"):
+        return False
+    decision = _disp.decide(_disp.parse_xrandr_modes(_xrandr_text()), want)
+    if not decision["res"]:
+        if not quiet and decision["why"]:
+            print("[tv] 显示模式：%r 没有可用档位，保持现状" % (want,), flush=True)
+        return False
+    if not decision["switch"]:
+        return False
+    args = ["xrandr", "--output", decision["output"], "--mode", decision["res"]]
+    if decision["hz"]:
+        args += ["--rate", "%.2f" % decision["hz"]]
+    try:
+        subprocess.run(args, capture_output=True, text=True, timeout=15)
+        if not quiet:
+            cur = decision["current"]
+            print("[tv] 显示模式：%s -> %s@%s（%s）"
+                  % (("%s@%g" % cur) if cur[0] else "?", decision["res"],
+                     ("%g" % decision["hz"]) if decision["hz"] else "?", decision["why"]),
+                  flush=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def enter_playback_mode():
-    """进入视频应用前把输出切到 1080p60，退出后 restore_native_mode()。
+    """进应用前把输出降到 1080p60 —— 只在当前档位撑不住的时候降。
 
-    为什么不在 4K 上直接播：真机 2026-11-24 实测，HDMI 走 Intel 4K30 时，
-    AMD/Intel 的 EGL 呈现都被 XPresent 阻塞；关掉 XPresent 后虽然解码满速，
-    AMD Oland 做 1080p→4K 合成仍只有约 12fps（frame-drop 持续增长）。
-    1080p60 下同一路直播 frame-drop=0、显示 60fps，普通视频完全顺畅；
-    4K 片源由 mpv 缩到 1080p 输出，软解也能接近实时。
-    返回 True 表示确实切了模式，退出时要恢复。
+    旧实现无条件降：4K60 的机器每进一次应用就黑一下、退出再黑回来。现在先看
+    当前刷新率，≥50Hz 就不动（桌面和应用同一模式）；只有 4K30 / 1080i 这类
+    档位才降到 1080p60 播。返回 True 表示确实切了，退出时要恢复。
     """
+    if _disp is None:
+        return False
+    outs = _disp.parse_xrandr_modes(_xrandr_text())
+    target = _disp.playback_fallback(outs)
+    if not target:
+        return False
+    name, _info = _disp.find_output(outs)
+    res, hz = target
     try:
-        proc = subprocess.run(["xrandr", "--current"], capture_output=True,
-                              text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    connected, current_mode, modes = _parse_xrandr_output(proc.stdout)
-    if not connected or current_mode == PLAYBACK_MODE:
-        return False
-    if PLAYBACK_MODE not in modes:
-        return False
-    try:
-        subprocess.run(["xrandr", "--output", connected, "--mode", PLAYBACK_MODE],
+        subprocess.run(["xrandr", "--output", name, "--mode", res,
+                        "--rate", "%.2f" % hz],
                        capture_output=True, text=True, timeout=10)
-        print("[tv] 播放模式：%s -> %s" % (current_mode, PLAYBACK_MODE), flush=True)
+        print("[tv] 播放模式：-> %s@%g" % (res, hz), flush=True)
         return True
     except (OSError, subprocess.SubprocessError):
         return False
 
 
 def ensure_widescreen():
-    """按显示器原生分辨率设置模式；只有原生不是 16:9 时才强制成宽屏。
+    """保留这个名字给老的调用点：现在一律按 tv_display 的自动规则设一次。
 
-    规则（用户 2026-11-07 明确要求）：
-      1. 显示器是多少分辨率就跑多少 —— 优先 EDID 的 preferred 模式；
-      2. 只有这个原生分辨率**不是 16:9** 时，才挑一个最合适的 16:9 模式
-         （同宽/最大面积），避免画面被拉伸变形；
-      3. 绝不为了 16:9 把分辨率降下来（旧逻辑会把 4K 屏压成 1080p）。
-    切不动就保持现状，不报错。
+    4K60 屏自动 4K60、4K30 屏自动 1080p60、4:3 老屏用 preferred；切不动就
+    保持现状，不报错。
     """
     try:
-        proc = subprocess.run(["xrandr", "--current"], capture_output=True,
-                              text=True, timeout=10)
-        verbose = subprocess.run(["xrandr", "--verbose"], capture_output=True,
-                                 text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return
-    connected, current_mode, modes = _parse_xrandr_output(proc.stdout)
-    if not connected:
-        return
-
-    preferred = _parse_preferred_mode(verbose.stdout)
-
-    # 这台电视的 4K 只有 30Hz（Intel HD500 + HDMI 1.4）：4K30 下 Qt 首页
-    # 光标移动、应用列表翻页都会明显卡顿，回首页时还会出现半屏旧帧/半屏新帧。
-    # 1080p60 下 UI 和视频都跟手，且播放本来就要切 1080p60。所以桌面直接
-    # 常驻 1080p60，不再在「播放 1080 / 回桌面 4K」之间来回切。
-    # 想看 4K 桌面可设 FNOS_TV_DESKTOP_4K=1。
-    if PLAYBACK_MODE in modes and os.environ.get("FNOS_TV_DESKTOP_4K") != "1":
-        target = PLAYBACK_MODE
-    else:
-        target = preferred
-        if not target or not _is_wide_16_9(target):
-            alt = _best_16_9(modes | ({target} if target else set()))
-            if alt:
-                target = alt
-            elif not target:
-                target = current_mode
-
-    if not target or target == current_mode:
-        return
-    try:
-        subprocess.run(["xrandr", "--output", connected, "--mode", target],
-                       capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        pass
+        apply_display_mode()
+    except Exception as exc:                   # 任何异常都不该拦着桌面起来
+        print("[tv] 设置显示模式失败：%r" % (exc,), flush=True)
 
 
 def _pactl_ok():

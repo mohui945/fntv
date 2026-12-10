@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY_MAP = {
@@ -53,6 +54,7 @@ MAX_HOLD_MS = 3000
 DISCOVER_PORT = 18691
 DISCOVER_MAGIC = "fnos-tv-discover"
 DISCOVER_REPLY = "fnos-tv-here"
+_AGENT_STARTED = time.time()
 
 # 与 fnos-tv-launcher.py 里的 CTL_SOCKET 必须一致（QLocalServer 落在 /tmp 下）
 CTL_SOCKET = "/tmp/fnos-tv-ctl-%d" % os.getuid()
@@ -313,8 +315,95 @@ def voice_execute(text):
     return ok
 
 
+# 配对窗口（审计 2026-12-09 F-05）。原来发现协议是谁问谁拿长期 token：
+# 同网段任何一台机器发一个 UDP 包就当上遥控器。现在默认只在「配对窗口」
+# 开着的时候发 token：
+#   * 窗口文件由 root 面板写（/usr/local/share/fnos-tv/remote-pair，内容是
+#     到期时间戳），面板里点「允许新手机配对」就写一次；
+#   * 电视装好后还没成功配过任何手机时，代理启动后自动开 10 分钟，
+#     保证第一次装机不用先去点按钮；
+#   * 配对成功一次就在用户目录留标记，之后只认面板开的窗口。
+PAIR_FILE = os.environ.get(
+    "FNOS_TV_REMOTE_PAIR_FILE", "/usr/local/share/fnos-tv/remote-pair")
+PAIR_MARKER = os.path.join(
+    os.path.expanduser("~"), ".local", "state", "fnos-tv", "remote-paired")
+FIRST_PAIR_GRACE = 600
+
+
+def _pair_window_left():
+    """配对窗口剩余秒数；0 表示关闭。"""
+    now = time.time()
+    until = 0.0
+    try:
+        with open(PAIR_FILE, encoding="utf-8") as fh:
+            until = float((fh.read() or "0").strip())
+    except (OSError, ValueError):
+        until = 0.0
+    left = until - now
+    if left > 0:
+        return int(left)
+    if not os.path.exists(PAIR_MARKER):
+        boot = time.time() - _AGENT_STARTED
+        if boot < FIRST_PAIR_GRACE:
+            return int(FIRST_PAIR_GRACE - boot)
+    return 0
+
+
+def _mark_paired():
+    try:
+        os.makedirs(os.path.dirname(PAIR_MARKER), mode=0o700, exist_ok=True)
+        with open(PAIR_MARKER, "w", encoding="utf-8") as fh:
+            fh.write("%.0f\n" % time.time())
+        os.chmod(PAIR_MARKER, 0o600)
+    except OSError:
+        pass
+
+
+PAIRED_IPS_FILE = os.path.join(
+    os.path.expanduser("~"), ".local", "state", "fnos-tv", "remote-paired-ips.json")
+
+
+def _paired_ips():
+    """已经配对过的手机 IP 白名单。
+
+    真机反馈（2026-12-09）：手机上「局域网连过一次，下次还得重新扫描点一下」。
+    根因是发现协议只在配对窗口开着时才带 token，窗口一关，老手机再扫就拿到
+    {need_pair: true}，只剩「去电视上点允许配对」一条路。既然这台手机已经
+    用正确的 token 控过电视，就按 IP 记住它：下次扫描照旧给它 token。
+    没配对过的机器仍然要等窗口——审计 F-05「谁问谁拿 token」的口子不重开。
+    """
+    try:
+        with open(PAIRED_IPS_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {str(x) for x in data if isinstance(x, str)}
+    except (OSError, ValueError):
+        return set()
+
+
+def _remember_paired_ip(ip):
+    if not ip:
+        return
+    ips = _paired_ips()
+    if ip in ips:
+        return
+    ips.add(ip)
+    try:
+        d = os.path.dirname(PAIRED_IPS_FILE)
+        if d:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        with open(PAIRED_IPS_FILE, "w", encoding="utf-8") as fh:
+            json.dump(sorted(ips), fh)
+        os.chmod(PAIRED_IPS_FILE, 0o600)
+    except OSError as exc:
+        print("[remote] 记录配对 IP 失败：%r" % (exc,), flush=True)
+
+
 def serve_discovery(port, cmd_port, token):
-    """UDP 广播应答：手机把 DISCOVER_MAGIC 发到 18691，回一条带地址的 JSON。"""
+    """UDP 广播应答：手机把 DISCOVER_MAGIC 发到 18691，回一条带地址的 JSON。
+
+    只有配对窗口开着才把 token 带回去；关着时回 need_pair，手机端（新版）
+    会提示「请在电视上打开配对」。
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -333,21 +422,27 @@ def serve_discovery(port, cmd_port, token):
             probe.close()
         except OSError:
             pass
+        # 窗口开、或者这台手机以前配对成功过（按 IP 认），就继续给 token。
+        open_ = _pair_window_left() > 0 or ip in _paired_ips()
         reply = {
             "magic": DISCOVER_REPLY,
             "name": host,
             "port": cmd_port,
             "ip": ip,
             "ver": app_version(),
-            # 局域网零配置配对：手机扫到就自动填 token，不用用户去 /tmp 里翻。
-            # 代价是同网段能嗅探到 —— 家用可以接受，公共 Wi-Fi 下请关掉发现
-            # （把本机 18691/UDP 挡在防火墙外即可）。
-            "token": token,
+            "pair": open_,
+            "need_pair": not open_,
+            # 审计 2026-12-09（F-05）：窗口没开就不给 token。窗口开时这一次
+            # 配对成功后立刻落标记，下次起只认面板手动开的窗口。
+            "token": token if open_ else "",
             "features": ["key", "pointer", "click", "scroll",
                          "home", "volume", "voice", "open",
                          "voice_begin", "voice_end", "voice_text", "pointer_mode"],
         }
         sock.sendto(json.dumps(reply, ensure_ascii=False).encode(), addr)
+        if open_:
+            _mark_paired()
+            _remember_paired_ip(ip)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -447,19 +542,36 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=18690)
     ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--token-file", default="/tmp/tv-remote-token")
+    # 默认落在用户自己的 state 目录：/tmp 是全局可写，别人能抢先建同名文件
+    # 或链接（审计 2026-12-09 F-05）。面板按同一路径读。
+    ap.add_argument("--token-file", default=os.path.join(
+        os.path.expanduser("~"), ".local", "state", "fnos-tv", "remote-token"))
     ap.add_argument("--discover-port", type=int, default=DISCOVER_PORT)
     args = ap.parse_args()
 
     token = ""
+    # token 文件是给面板转发的，权限必须是 0600、且不能被人预先做成链接。
     try:
+        if os.path.islink(args.token_file):
+            raise OSError("token 文件是符号链接")
         with open(args.token_file, "r", encoding="utf-8") as f:
             token = f.read().strip()
+        if not token:
+            raise OSError("token 文件是空的")
+        os.chmod(args.token_file, 0o600)
     except OSError:
         token = secrets.token_urlsafe(16)
-        with open(args.token_file, "w", encoding="utf-8") as f:
-            f.write(token)
-        os.chmod(args.token_file, 0o600)
+        d = os.path.dirname(args.token_file) or "."
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".tv-remote-token.", dir=d)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(token)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, args.token_file)
+        except OSError as exc:
+            # 写不下就只在内存里用（面板转发会读不到，但局域网遥控不受影响）
+            print("[remote] token 落盘失败：%r" % (exc,), flush=True)
 
     th = threading.Thread(target=serve_discovery,
                      args=(args.discover_port, args.port, token), daemon=True)
@@ -467,7 +579,10 @@ def main():
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.token = token
-    print("[remote] listening %s:%d token=%s" % (args.host, args.port, token), flush=True)
+    # 审计 2026-12-09（F-05）：token 不再打进会话日志。它以前会落进
+    # ~/.xsession-errors / journal，任何能读日志的人都能直接遥控电视。
+    print("[remote] listening %s:%d token-file=%s pair-window=%ds"
+          % (args.host, args.port, args.token_file, _pair_window_left()), flush=True)
     srv.serve_forever()
 
 
