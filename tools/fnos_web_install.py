@@ -42,11 +42,13 @@ import time
 import urllib.parse
 import urllib.request
 
-CDP = "http://127.0.0.1:9222"
+CDP = os.environ.get("FNOS_WEB_CDP") or "http://127.0.0.1:9222"
 
 
-def http_json(url):
-    with urllib.request.urlopen(url, timeout=10) as r:
+def http_json(url, method="GET"):
+    """Chrome 111+ 起 /json/new 只收 PUT，GET 回 405（实测 Chrome/152）。"""
+    req = urllib.request.Request(url, method=method)
+    with urllib.request.urlopen(req, timeout=10) as r:
         return json.load(r)
 
 
@@ -85,18 +87,34 @@ def pick_target(host):
         if host in (t.get("url") or ""):
             return t
     u = "https://%s/" % host
-    t = http_json(CDP + "/json/new?" + urllib.parse.quote(u, safe=":/?=&"))
+    t = http_json(CDP + "/json/new?" + urllib.parse.quote(u, safe=":/?=&"),
+                  method="PUT")
     time.sleep(2)
     return t
 
 
-def is_logged_in(c):
+def is_logged_in(c, host=None):
+    """两条路任一成立就算已登录。
+
+    只看 entry-token cookie 不够：新面板把会话放 localStorage / 前端内存里
+    （实测 Chrome/152 进桌面后 document.cookie 只有 language），cookie 判据
+    会把「明明已经登录」当成未登录，然后去 /login 填表——可 /login 看见有效
+    会话会直接跳桌面，页面上根本没有输入框，登录流程必然失败。所以再加一条
+    「打一发已鉴权的只读接口」：未登录时网关回 {"msg":"invalid token"}，
+    登录后回 {"code":0,...}。
+    """
     v = c.eval("""(function(){
         var m=(document.cookie||'').split('; ');
         for(var i=0;i<m.length;i++){ if(m[i].indexOf('entry-token=')===0) return m[i].length>20; }
         return false;
     })()""")
-    return bool(v)
+    if v:
+        return True
+    if not host:
+        return False
+    probe = api(c, "https://%s/app-center/v1/update/status" % host,
+                {"taskId": "auth-probe"})
+    return probe.get("code") == 0
 
 
 def do_login(c, host, user, pwd):
@@ -123,9 +141,9 @@ def do_login(c, host, user, pwd):
     print("login ->", c.eval(js))
     for _ in range(20):
         time.sleep(0.6)
-        if is_logged_in(c):
+        if is_logged_in(c, host):
             return True
-    return is_logged_in(c)
+    return is_logged_in(c, host)
 
 
 POST_HELPER = """function __post(url, body){
@@ -140,6 +158,17 @@ POST_HELPER = """function __post(url, body){
 def api(c, url, body):
     expr = "(function(){ %s return __post(%s, %s); })()" % (
         POST_HELPER, json.dumps(url), json.dumps(body))
+    out = c.eval(expr)
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"raw": out}
+
+
+def get_json(c, url):
+    """同步 GET（XHR 同步是为了让 CDP 一次 eval 里拿到结果）。"""
+    expr = ("(function(){var x=new XMLHttpRequest();x.open('GET',%s,false);"
+            "x.send(null);return x.responseText;})()" % json.dumps(url))
     out = c.eval(expr)
     try:
         return json.loads(out)
@@ -179,7 +208,7 @@ def main():
     c.send("Page.enable")
     c.send("Runtime.enable")
 
-    if is_logged_in(c):
+    if is_logged_in(c, a.host):
         print("已登录（复用浏览器会话）")
     else:
         print("没有登录态，自动登录…")
@@ -195,6 +224,43 @@ def main():
     print("download/task ->", r1)
     if r1.get("code") != 0:
         return 3
+    dt = (r1.get("data") or {}).get("downloadTaskId") or ""
+    # 等包解析完，否则后端会按「包里还没解析出东西」直接失败（实测 status 3）
+    for _ in range(30):
+        time.sleep(2)
+        st = get_json(c, base + "/app-center/v1/download/status?downloadTaskId=%s"
+                      % urllib.parse.quote(dt))
+        d = (st or {}).get("data") or {}
+        if d.get("status") == 2:
+            break
+        if d.get("status") not in (0, 1, None):
+            print("解析安装包失败：", st, file=sys.stderr)
+            return 3
+
+    # update/info 里有 install/update 真正要的两样东西：
+    #   packageVerification.fingerprint —— 未签名包必须在 systemParameters 里
+    #     带 signatureConfirmation=<指纹>，否则后端在预检阶段就判失败
+    #     （info.log 里只留一行 "upgrade app"，用户视角就是「点了没反应」）；
+    #   wizardInfo.installedVolumeID —— 升级要装回原来那个卷。
+    info = get_json(c, base + "/app-center/v1/update/info?appName=%s&updateVersion=%s"
+                    "&packageType=path" % (urllib.parse.quote(a.app),
+                                           urllib.parse.quote(a.version)))
+    idata = (info or {}).get("data") or {}
+    if (info or {}).get("code") != 0 or not idata:
+        print("update/info 失败：", info, file=sys.stderr)
+        return 4
+    ver = idata.get("packageVerification") or {}
+    wiz = idata.get("wizardInfo") or {}
+    sysp = {
+        "agreedToProtocol": True,
+        "installVolumeID": int(wiz.get("installedVolumeID") or 0),
+        "dataVolumeId": int(wiz.get("installedVolumeID") or 1),
+        "immediateStart": True,
+        "apiScope": {},
+    }
+    if ver.get("fingerprint"):
+        print("签名状态=%s 指纹=%s" % (ver.get("status"), ver.get("fingerprint")))
+        sysp["signatureConfirmation"] = ver["fingerprint"]
 
     wizard = [
         {"key": "wizard_de", "value": a.wizard_de},
@@ -211,8 +277,8 @@ def main():
               "packageType": "path",
               "updateVersion": a.version,
               "path": a.fpk,
-              "systemParameters": {"immediateStart": True},
-              "customParameters": wizard})
+              "systemParameters": sysp,
+              "customParameters": wizard if wiz.get("hasWizard") else []})
     print("update/task ->", r2)
     if r2.get("code") != 0:
         return 4

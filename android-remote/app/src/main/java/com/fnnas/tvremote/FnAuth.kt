@@ -53,7 +53,7 @@ object FnAuth {
     }
 
     /**
-     * @param host 域名（laomi999.fnos.net）或局域网地址
+     * @param host 域名（<fnid>.fnos.net）或局域网地址
      * @param port 443（域名）或 5667（局域网直连）
      */
     suspend fun login(host: String, port: Int, user: String, password: String): FnSession =

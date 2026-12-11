@@ -71,25 +71,25 @@ def test_parse_cards_reads_backend_index_and_profiles(tvmod):
 
 def test_profile_target_switches_to_hdmi_when_display_connected(tvmod):
     card = tvmod._parse_cards(CARDS_C_TEXT)["alsa_card.pci-0000_00_0e.0"]
-    assert tvmod._profile_target(card, {"2"}) == tvmod.HDMI_PROFILE
+    assert tvmod._profile_target(card, {"2"}, jack=False) == tvmod.HDMI_PROFILE
 
 
 def test_profile_target_already_hdmi_is_noop(tvmod):
     card = tvmod._parse_cards(CARDS_C_TEXT)["alsa_card.pci-0000_00_0e.0"]
     card["active"] = tvmod.HDMI_PROFILE
-    assert tvmod._profile_target(card, {"2"}) == ""
+    assert tvmod._profile_target(card, {"2"}, jack=False) == ""
 
 
 def test_profile_target_falls_back_to_analog_when_unplugged(tvmod):
     card = tvmod._parse_cards(CARDS_C_TEXT)["alsa_card.pci-0000_00_0e.0"]
     card["active"] = tvmod.HDMI_PROFILE
-    assert tvmod._profile_target(card, set()) == tvmod.ANALOG_PROFILE
+    assert tvmod._profile_target(card, set(), jack=False) == tvmod.ANALOG_PROFILE
 
 
 def test_profile_target_keeps_hdmi_card_without_monitor_alone(tvmod):
     """HDMI 卡没接显示器（active=off）时不要硬切，避免造一条空 sink。"""
     card = tvmod._parse_cards(CARDS_C_TEXT)["alsa_card.pci-0000_02_00.1"]
-    assert tvmod._profile_target(card, set()) == ""
+    assert tvmod._profile_target(card, set(), jack=False) == ""
 
 
 class _R:
@@ -177,7 +177,7 @@ def test_profile_target_keeps_analog_when_jack_plugged(tvmod, monkeypatch):
     monkeypatch.setattr(tvmod, "_analog_jack_plugged", lambda idx: True)
     cards = tvmod._parse_cards(CARDS_C_TEXT)
     card = cards["alsa_card.pci-0000_00_0e.0"]
-    assert tvmod._profile_target(card, {"2"}) == ""
+    assert tvmod._profile_target(card, {"2"}, jack=True) == ""
 
 
 def test_profile_target_keeps_analog_while_it_is_playing(tvmod):
@@ -191,7 +191,7 @@ def test_profile_target_keeps_analog_while_it_is_playing(tvmod):
 def test_profile_target_switches_when_nothing_plugged_or_playing(tvmod):
     cards = tvmod._parse_cards(CARDS_C_TEXT)
     card = cards["alsa_card.pci-0000_00_0e.0"]
-    assert tvmod._profile_target(card, {"2"}) == "output:hdmi-stereo"
+    assert tvmod._profile_target(card, {"2"}, jack=False) == "output:hdmi-stereo"
 
 
 def test_analog_jack_reads_codec_switch_not_port_availability(tvmod, monkeypatch):
@@ -252,7 +252,7 @@ def test_profile_target_moves_to_analog_when_jack_plugged_under_hdmi(tvmod, monk
     cards = tvmod._parse_cards(CARDS_C_TEXT.replace(
         "Active Profile: output:analog-stereo", "Active Profile: output:hdmi-stereo"))
     card = cards["alsa_card.pci-0000_00_0e.0"]
-    assert tvmod._profile_target(card, {"2"}) == "output:analog-stereo"
+    assert tvmod._profile_target(card, {"2"}, jack=True) == "output:analog-stereo"
 
 
 def test_profile_target_keeps_hdmi_while_it_is_playing_even_if_plugged(tvmod, monkeypatch):
@@ -276,7 +276,7 @@ def test_profile_target_does_nothing_when_jack_state_unsettled(tvmod, monkeypatc
                         lambda idx, settle=True: None)
     cards = tvmod._parse_cards(CARDS_C_TEXT)
     card = cards["alsa_card.pci-0000_00_0e.0"]
-    assert tvmod._profile_target(card, {"2"}) == ""
+    assert tvmod._profile_target(card, {"2"}, jack=None) == ""
 
 
 def test_analog_jack_returns_none_when_reading_is_flapping(tvmod, monkeypatch):

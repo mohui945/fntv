@@ -56,14 +56,26 @@ from enum import Enum
 # 调试端口**默认不开**：CDP 没有任何鉴权，本机任何账号连上就能读全部会话
 # cookie、导航任意页面、在页面里执行 JS（审计 v2 F-14）。要抓页面状态时
 # `FNOS_TV_DEBUG_CDP=1 fnos-tv-launcher` 手工开，排查完别常驻。
+#
+# 审计 FNTV-08（2026-12-10）：默认安全这件事以前只写在注释里，开着的时候
+# 一个字都不打日志 —— 排障完忘了删环境变量，电视就一直挂着一条能接管会话
+# 的调试口。现在三条：① 显式绑回环；② 只接受回环 Origin（挡浏览器里的
+# 跨站方问 CDP）；③ 启动时把这件事嚷嚷出来。
 _DEBUG_CDP = (os.environ.get("FNOS_TV_DEBUG_CDP") or "").strip().lower() in (
     "1", "true", "yes", "on")
+_CDP_FLAGS = (
+    " --remote-debugging-port=9333 --remote-debugging-address=127.0.0.1"
+    " --remote-allow-origins=http://127.0.0.1:9333,http://localhost:9333"
+    if _DEBUG_CDP else "")
 os.environ.setdefault(
     "QTWEBENGINE_CHROMIUM_FLAGS",
     # 视频硬解：Vega 核显走 VAAPI；渲染异常时 tv_apps.json 里 "hwaccel": false
     # 会追加 --disable-gpu 兜底。
-    "--enable-features=VaapiVideoDecoder --ignore-gpu-blocklist"
-    + (" --remote-debugging-port=9333" if _DEBUG_CDP else ""))
+    "--enable-features=VaapiVideoDecoder --ignore-gpu-blocklist" + _CDP_FLAGS)
+if _DEBUG_CDP:
+    print("[tv] !!! FNOS_TV_DEBUG_CDP=1：9333 上开了 CDP 调试口（无鉴权），"
+          "本机任何账号都能接管电视会话；排查完请删掉这个环境变量并重启桌面",
+          flush=True)
 
 import threading
 import time
@@ -101,6 +113,22 @@ except Exception as _vr_exc:
     voice_registry = None
     print("[tv] 语音能力声明模块未加载：%r（退回内置路由）" % (_vr_exc,), flush=True)
 
+# 插件：清单 schema / 进程宿主 / 磁贴渲染，三个模块一起部署到启动器同目录。
+# 缺任何一个都只是「插件功能没有」，桌面照常起（这是 2.3.0 立下的规矩：
+# 扩展能力不许成为启动依赖）。
+try:
+    import fnos_tv_plugin as plugin_registry
+    import fnos_tv_plugin_host as plugin_host_mod
+    import fnos_tv_tile as plugin_tile_mod
+    import fnos_tv_pet as plugin_pet_mod
+except Exception as _pl_exc:          # noqa: BLE001
+    plugin_registry = None
+    plugin_host_mod = None
+    plugin_tile_mod = None
+    plugin_pet_mod = None
+    print("[tv] 插件模块未加载：%r（插件磁贴不显示，其余正常）" % (_pl_exc,),
+          flush=True)
+
 # 复合指令拆分 / 「打开收藏」升「打开并播收藏」这类文本判断，纯函数放独立
 # 模块。不能在这里 import：启动器实际跑在 /usr/local/bin，那个目录里没有
 # voice_route.py（2.5.27 真机就是 ModuleNotFoundError，拆分形同没装）。
@@ -110,6 +138,26 @@ _VOICE_ROUTE_TRIED = False
 VOICE_SCRIPT = "/usr/local/bin/fnos-tv-voice-input.py"
 # 常驻唤醒词监听：自己开麦克风、自己判断有没有「你好飞牛」，命中后通过
 # VOICE_TRIGGER_SOCKET 发 "start wake"，走的就是按语音键那条链路。
+def _rotate_quiet(path, limit=2 * 1024 * 1024, keep=1):
+    """按大小轮转启动器自己的日志（FNTV-12）：以前 setStandardOutputFile
+    用 Append 打开，没有任何上限。失败一律吞掉，日志滚不了不能影响开机。"""
+    try:
+        if os.path.getsize(path) < limit:
+            return
+    except OSError:
+        return
+    try:
+        for i in range(keep, 0, -1):
+            src = path if i == 1 else "%s.%d" % (path, i - 1)
+            dst = "%s.%d" % (path, i)
+            if os.path.exists(src):
+                if os.path.exists(dst):
+                    os.unlink(dst)
+                os.replace(src, dst)
+    except OSError:
+        pass
+
+
 WAKE_SCRIPT = "/usr/local/bin/fnos-tv-wake-word.py"
 WAKE_LOG = "/tmp/fnos-tv-wake.out"
 # 常驻识别服务：语音键每次都要新起识别进程，Vosk 模型（66MB）每次加载约
@@ -118,6 +166,13 @@ WAKE_LOG = "/tmp/fnos-tv-wake.out"
 ASR_SERVER = "/usr/local/bin/fnos-tv-asr-server.py"
 ASR_SOCKET = "/tmp/fnos-tv-asr-%d.sock" % os.getuid()
 ASR_PROTOCOL = 4            # 和 voice_asr_server.py 的 PROTOCOL 对齐（4 = Vosk + SenseVoice）
+# 常驻子服务（唤醒词 / 识别服务）的重启熔断参数（FNTV-10）。
+# 一次「快速退出」＝跑不到 10 秒就没了，按崩溃算；连续 5 次就停手，
+# 中间用 5s/10s/20s/40s 退避，别把 CPU 和日志刷爆。
+SERVICE_QUICK_EXIT = 10.0   # 秒
+SERVICE_MAX_FAILS = 5
+SERVICE_BACKOFF_MIN = 5 * 1000      # 毫秒
+SERVICE_BACKOFF_MAX = 5 * 60 * 1000 # 毫秒
 # 唤醒后那次录音：无人声 3 秒收尾（面板里「停顿结束」对唤醒同样生效，
 # 这里是唤醒默认，语音键仍按面板值 1.2 秒）
 WAKE_SILENCE_MS = 3000
@@ -385,11 +440,22 @@ def filter_available(apps):
     for a in apps or []:
         if not isinstance(a, dict):
             continue
-        if a.get("type") != "native" and not app_available(a.get("url")):
+        t = str(a.get("type") or "").strip().lower()
+        if t == "plugin":
+            # 插件磁贴没有 URL，可用性由插件进程自己体现（未响应画黄点）。
+            # 去重键必须带上插件 id：早期一律按 URL 去重时，空串会把除第一个
+            # 之外的原生应用全吃掉，插件也会一模一样地只剩一个。
+            key = "plugin:" + str(a.get("plugin") or a.get("name") or "").strip()
+            if key in seen:
+                continue
+            seen[key] = a
+            out.append(a)
+            continue
+        if t != "native" and not app_available(a.get("url")):
             continue
         # 原生条目没有 URL：早期一律按 URL 去重，key 都是空串 →
         # 只保留第一个原生应用，其余的屏幕上根本不出现（真机反馈）。
-        if str(a.get("type") or "").strip().lower() == "native":
+        if t == "native":
             key = "native:" + str(a.get("name") or "").strip()
         else:
             key = str(a.get("url") or "").strip().rstrip("/").lower()
@@ -411,7 +477,18 @@ TILE_COLORS = ["#2b7de9", "#e67e22", "#27ae60", "#8e44ad",
                "#c0392b", "#16a085", "#f39c12", "#7f8c8d"]
 
 UINT_MAX = 16777215
-MAX_HOME_TILES = 5   # 首页固定 5 格，永不超过；其余应用进「全部应用」列表页
+# 首页 = 4 排 × 5 列 = 20 格（用户规格 2026-12-10：屏幕等分 20 格）。
+# 普通应用占 1 格，插件按自己声明的 size 占 w×h 格；装不下的进「全部应用」。
+# 网格几何与落位算法跟面板共用一份（tv_home_grid.py）：面板拖动的预览和这里
+# 画的必须一模一样，否则用户拖完到电视上一看位置变了。模块缺失时退回内置值。
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import tv_home_grid as _home_grid
+except Exception:                     # noqa: BLE001
+    _home_grid = None
+HOME_COLS = getattr(_home_grid, "HOME_COLS", 5)
+HOME_ROWS = getattr(_home_grid, "HOME_ROWS", 4)
+MAX_HOME_TILES = HOME_COLS * HOME_ROWS
 
 
 # ---------------------------------------------------------------- 按键路由
@@ -423,6 +500,8 @@ class Action(Enum):
     CONSUME = "consume"    # 吞掉，但什么也不做
     FOCUS_PREV = "focus_prev"
     FOCUS_NEXT = "focus_next"
+    HOME_UP = "home_up"          # 首页往上挪一格；第一排时=搜索/播放器入口
+    HOME_DOWN = "home_down"      # 首页往下挪一格；最后一排时=全部应用
     OPEN_LIST = "open_list"
     OPEN_FOCUSED = "open_focused"
     LIST_PREV = "list_prev"
@@ -655,13 +734,17 @@ def route_key(page, kbd_visible, key, mods=Qt.KeyboardModifier.NoModifier):
     # ESC/返回键都先关键盘。
     if kbd_visible and key in ESC_KEYS:
         return Action.KBD_CLOSE
-    if key in ESC_KEYS or key == Qt.Key.Key_Up:
+    if key in ESC_KEYS:
         return Action.CONSUME
+    if key == Qt.Key.Key_Up:
+        return Action.HOME_UP
     if key == Qt.Key.Key_Left:
         return Action.FOCUS_PREV
     if key == Qt.Key.Key_Right:
         return Action.FOCUS_NEXT
-    if key in (Qt.Key.Key_Down, Qt.Key.Key_PageDown):
+    if key == Qt.Key.Key_Down:
+        return Action.HOME_DOWN
+    if key == Qt.Key.Key_PageDown:
         return Action.OPEN_LIST
     if key in OK_KEYS or key == Qt.Key.Key_Space:
         return Action.OPEN_FOCUSED
@@ -1758,6 +1841,21 @@ def _drop_retired_media(conf):
     conf["home"] = fixed
 
 
+def _carry_pos(entry, item):
+    """把面板里拖好的格子搬进规范化后的条目。
+
+    load_conf 每个字段都是白名单式重建的，漏一个键就等于用户拖完刷新桌面
+    位置又跳回去（2.7.0 真机踩到：面板显示已存，电视上原地不动）。
+    """
+    pos = (item or {}).get("pos")
+    if isinstance(pos, (list, tuple)) and len(pos) == 2:
+        try:
+            entry["pos"] = [int(pos[0]), int(pos[1])]
+        except (TypeError, ValueError):
+            pass
+    return entry
+
+
 def load_conf(path=None):
     """读 tv_apps.json；缺失/损坏时返回内置默认。绝不因配置写坏而起不来。"""
     conf = {"nas_url": "", "hwaccel": True, "apps": list(DEFAULT_APPS)}
@@ -1773,6 +1871,9 @@ def load_conf(path=None):
             continue
     try:
         if not isinstance(data, dict):
+            # 清单缺失/写坏：仍然要把插件并进来，否则「装完插件重启电视就没了」
+            _drop_retired_media(conf)
+            _append_plugin_apps(conf)
             return conf
         if isinstance(data, dict):
             if isinstance(data.get("nas_url"), str):
@@ -1805,7 +1906,7 @@ def load_conf(path=None):
                                 item.get("voice"), name)
                             if decl:
                                 entry["voice"] = decl
-                        apps.append(entry)
+                        apps.append(_carry_pos(entry, item))
                         continue
                     url = item.get("url")
                     if not isinstance(url, str):
@@ -1822,7 +1923,7 @@ def load_conf(path=None):
                                  "cmd": LIVE_NATIVE_CMD}
                         if isinstance(item.get("icon"), str) and item["icon"].strip():
                             entry["icon"] = item["icon"].strip()
-                        apps.append(entry)
+                        apps.append(_carry_pos(entry, item))
                         continue
                     entry = {"name": name, "url": url}
                     if isinstance(item.get("icon"), str) and item["icon"].strip():
@@ -1832,7 +1933,7 @@ def load_conf(path=None):
                         decl = voice_registry.normalize_voice(item.get("voice"), name)
                         if decl:
                             entry["voice"] = decl
-                    apps.append(entry)
+                    apps.append(_carry_pos(entry, item))
                 if apps:
                     conf["apps"] = apps
                 elif isinstance(data.get("apps"), list) and not data["apps"]:
@@ -1847,7 +1948,80 @@ def load_conf(path=None):
     except (OSError, ValueError):
         pass
     _drop_retired_media(conf)
+    _append_plugin_apps(conf)
     return conf
+
+
+def _append_plugin_apps(conf):
+    """把已启用的插件并进清单（就地改 conf）。
+
+    插件不写进 tv_apps.json：那份文件是用户/面板记的「我加过哪些应用」，插件
+    有自己的注册表（root 持有），这里只做「并集」。好处是——面板保存清单时
+    不会把插件抹掉，卸载插件也不用去动那份文件。
+
+    装完即出现在「全部应用」页；首页仍然要用户在面板里勾（2.3.0 的口径：
+    扫描/安装不许改用户的首页）。
+    """
+    if plugin_registry is None:
+        return
+    try:
+        recs = plugin_registry.app_records()
+    except Exception as exc:            # noqa: BLE001 — 注册表坏了不影响桌面
+        print("[tv] 读插件注册表失败：%r" % (exc,), flush=True)
+        return
+    apps = conf.get("apps")
+    if not isinstance(apps, list):
+        return
+    have = set()
+    for a in apps:
+        if isinstance(a, dict):
+            if a.get("plugin"):
+                have.add("p:" + str(a["plugin"]))
+            if a.get("name"):
+                have.add("n:" + str(a["name"]))
+    for rec in recs:
+        if "p:" + rec["plugin"] in have or "n:" + rec["name"] in have:
+            # 用户自己在清单里写过同名条目时以用户那条为准，但把插件句柄补上，
+            # 否则磁贴会被当成普通网页入口（点开空白）。
+            for a in apps:
+                if isinstance(a, dict) and str(a.get("name")) == rec["name"]:
+                    a.setdefault("type", "plugin")
+                    a.setdefault("plugin", rec["plugin"])
+                    a.setdefault("span", rec.get("span", 1))
+                    a.setdefault("layout", rec.get("layout", "hero"))
+                    a.setdefault("dir", rec.get("dir", ""))
+                    # 面板里拖好的位置在注册表那边，条目上没有就搬过来
+                    if rec.get("pos") and not a.get("pos"):
+                        a["pos"] = list(rec["pos"])
+            continue
+        apps.append(rec)
+        have.add("p:" + rec["plugin"])
+
+    # 装完即上首页：插件是「挂件」，用户装它就是为了在首页看到；空位按
+    # span 计算，放不下就只进「全部应用」。用户自己排过的名字不动。
+    home = conf.get("home")
+    if not isinstance(home, list):
+        home = []
+        conf["home"] = home
+    names = {a.get("name") for a in apps if isinstance(a, dict)}
+    cells = 0
+    for name in home:
+        if not isinstance(name, str) or name not in names:
+            continue
+        for a in apps:
+            if isinstance(a, dict) and a.get("name") == name:
+                w, h = tile_size_cells(a)
+                cells += w * h
+                break
+    for rec in recs:
+        if rec.get("name") in home:
+            continue
+        w, h = tile_size_cells(rec)
+        if cells + w * h > MAX_HOME_TILES:
+            continue
+        home.append(rec["name"])
+        cells += w * h
+        have.add("n:" + rec["name"])
 
 
 def _probe_tcp(host, port=5667, timeout=0.35):
@@ -4073,24 +4247,40 @@ HOME_GAP = 0.35              # 间距   = unit × 0.35
 BG_ASPECT = 9.0 / 16.0       # 背景图 16:9
 
 
+HOME_GRID_MX = 0.018         # 左右留白占屏宽
+HOME_GRID_MY = 0.030         # 上下留白占屏高
+HOME_CELL_GAP = 0.018        # 卡片间距占可用宽
+
+
 def home_metrics(width, height):
-    """首页 5 格的度量，全部相对窗口宽高（返回浮点，绘制时再取整）。"""
+    """首页 4 排 × 5 列 = 20 格的度量（全部相对窗口宽高，返回浮点）。
+
+    屏幕等分：左右各留 1.8% 屏宽、上下各留 3% 屏高，剩下的按 5 列 4 行切开，
+    每张卡再各让一个间距。所以「20 格」在任何分辨率上都是同一套比例，卡片
+    不随分辨率变形，也不随应用数量变大变小。
+
+    图标边长取 min(格子宽, 格子高)×0.78：格子是横的（4K 上 5 列比 4 排更扁），
+    按高度算才不会把「图标 + 文字」挤出卡片。
+    """
     w = float(max(320, int(width or 0)))
     h = float(max(240, int(height or 0)))
-    unit = w / HOME_UNIT_DIV
-    tile_w = unit * HOME_TILE_W
-    tile_h = unit * HOME_TILE_H
-    gap = unit * HOME_GAP
-    # 背景按宽铺满、9:16 居中；卡片行顶部对齐背景中线（16:9 时就是屏幕中线）
-    bg_h = w * BG_ASPECT
-    bg_top = (h - bg_h) / 2.0
-    row_top = bg_top + bg_h / 2.0
+    mx = w * HOME_GRID_MX
+    my = h * HOME_GRID_MY
+    usable_w = max(1.0, w - 2 * mx)
+    usable_h = max(1.0, h - 2 * my)
+    gap = usable_w * HOME_CELL_GAP
+    cell_w = max(1.0, (usable_w - (HOME_COLS - 1) * gap) / HOME_COLS)
+    cell_h = max(1.0, (usable_h - (HOME_ROWS - 1) * gap) / HOME_ROWS)
+    side = min(cell_w, cell_h)
     return {
-        "w": w, "h": h, "unit": unit,
-        "tile_w": tile_w, "tile_h": tile_h, "gap": gap,
-        "row_top": row_top, "row_w": 5 * tile_w + 4 * gap,
-        "font": unit * 0.13, "radius": unit / 9.0,
-        "pad_top": unit / 13.0, "border": max(1.0, unit / 85.0),
+        "w": w, "h": h,
+        "unit": side * 0.78,          # 图标边长
+        "cell_w": cell_w, "cell_h": cell_h,
+        "tile_w": cell_w, "tile_h": cell_h,
+        "gap": gap, "mx": mx, "my": my, "side": side,
+        "row_top": my, "row_w": HOME_COLS * cell_w + (HOME_COLS - 1) * gap,
+        "font": side * 0.135, "radius": cell_w / 9.0,
+        "pad_top": side / 13.0, "border": max(1.0, cell_w / 85.0),
     }
 
 
@@ -4128,28 +4318,67 @@ def list_metrics(width, height, count=None):
 PLACEHOLDER_TEXT = "未添加"
 
 
-def plan_home_slots(home_names, catalog, max_slots=MAX_HOME_TILES):
-    """首页固定 5 格的规划结果：长度恒为 max_slots，空格用 None 表示。
+def tile_size_cells(app):
+    """一条记录占几格（实现见 tv_home_grid，面板侧也用它）。"""
+    if _home_grid is not None:
+        return _home_grid.tile_size_cells(app, HOME_COLS, HOME_ROWS)
+    if str((app or {}).get("type")) != "plugin":
+        return 1, 1
+    size = (app or {}).get("size")
+    if isinstance(size, (list, tuple)) and len(size) == 2:
+        try:
+            w, h = int(size[0]), int(size[1])
+        except (TypeError, ValueError):
+            w = h = 1
+    else:
+        w, h = int((app or {}).get("span") or 1), 1
+    return max(1, min(HOME_COLS, w)), max(1, min(HOME_ROWS, h))
 
-    空格不是「不画」：只添加 1 个应用时，首页仍要有 5 个位置，其余 4 个是
-    虚线占位卡片，用户按 OK 会被告知去面板添加（用户规格）。以前空格直接
-    不画，首页看着像「只能放一个」，也没法把焦点移过去。
-    """
-    slots = []
-    used = set()
-    for name in (home_names or []):
-        if len(slots) >= max_slots:
-            break
-        if not isinstance(name, str) or name in used or not name:
-            continue
-        for idx, app in enumerate(catalog):
-            if app.get("name") == name:
-                slots.append((idx, app))
-                used.add(name)
-                break
-    while len(slots) < max_slots:
-        slots.append(None)
-    return slots
+
+def _free_rect(occ, w, h, cols=HOME_COLS, rows=HOME_ROWS):
+    if _home_grid is not None:
+        return _home_grid.free_rect(occ, w, h, cols, rows)
+    if w > cols or h > rows:
+        return None
+    for y in range(rows - h + 1):
+        for x in range(cols - w + 1):
+            ok = True
+            for yy in range(y, y + h):
+                for xx in range(x, x + w):
+                    if occ[yy][xx]:
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if ok:
+                return x, y
+    return None
+
+
+def plan_home_grid(home_names, catalog, cols=HOME_COLS, rows=HOME_ROWS):
+    """首页 5×4 落位（含用户钉的 pos）。实现见 tv_home_grid.plan_home_grid。"""
+    if _home_grid is not None:
+        return _home_grid.plan_home_grid(home_names, catalog, cols, rows)
+    return [], [(x, y) for y in range(rows) for x in range(cols)]
+
+
+def _app_entry_url(app, nas_url):
+    """清单条目 → 打开用的地址。插件取它自己声明的网页入口（没有就是空）。"""
+    if not isinstance(app, dict):
+        return ""
+    t = str(app.get("type") or "").strip().lower()
+    if t == "native":
+        return ""
+    if t == "plugin":
+        man = (app.get("manifest") if isinstance(app.get("manifest"), dict) else None)
+        page = None
+        if man:
+            page = next((p for p in (man.get("pages") or [])
+                         if p.get("kind") == "web"), None)
+        if page and plugin_registry is not None:
+            return plugin_registry.base_url(page)
+        return ""
+    return _expand_app_url(app.get("url") or "", nas_url)
 
 
 def _tv_session_home():
@@ -4292,10 +4521,16 @@ class MainWindow(QMainWindow):
     # 结果就是「开机拿不到会话时登录页也弹不出来」。用信号排队回主线程执行。
     _boot_login_failed = pyqtSignal()
 
+    # 插件事件从宿主线程来（每个插件一个线程），那些线程同样没有事件循环：
+    # 用 QTimer.singleShot(0, ...) 排队，回调永远不会被派发。症状是
+    # 「宠物拿不到帧」「toast/speak/open 静默失效」，日志里却一切正常。
+    _plugin_evt = pyqtSignal(str, str, object)
+
     def __init__(self, conf, nas_url):
         super().__init__()
         self.nas_url = nas_url
         self._boot_login_failed.connect(self._boot_login_page_fallback)
+        self._plugin_evt.connect(self._plugin_event_ui)
         # 相册凭据/cookie 缓存跟随当前会话用户，而不是写死 tvuser
         _tv_home = _tv_session_home()
         self.ALBUM_CRED_FILE = os.path.join(
@@ -4305,6 +4540,11 @@ class MainWindow(QMainWindow):
         self.nas_host = _nas_host(nas_url)
         self.kbd_visible = False
         self.counters = {}
+        # 桌面宠物：一只（同一时刻只放一只），挂在首页上当子控件
+        self._pet = None
+        self._pet_id = ""
+        self._pet_pos = (0.82, 0.86)
+        self._pet_def = None
         self.last_action = ""
         # kiosk 去边框由窗口管理器规则完成（panel 生成的 fnos-tv-openbox-rc.xml
         # 对 class=fnos-tv-launcher 设 <decor>no</decor>）。
@@ -4567,7 +4807,14 @@ class MainWindow(QMainWindow):
             print("[tv] 语音触发 socket 初始化失败：%r" % (exc,), flush=True)
         # 唤醒词：常驻子进程，独立麦克风与独立识别器。挂了自动重来，
         # 面板关掉唤醒词时它自己会空转等待，不需要重启桌面。
+        # 审计 FNTV-10（2026-12-10）：重来要有节流。以前无条件 5 秒一次，
+        # 依赖缺失/模型坏掉时会变成「崩溃→5 秒→再崩」的死循环，每次都要
+        # 起解释器、出日志。现在连续快速退出会指数退避，5 次后熔断停掉，
+        # 等面板改语音配置或按语音键再试。
         self._wake_proc = None
+        self._wake_fails = 0
+        self._wake_giveup = False
+        self._wake_started_at = 0.0
         self._wake_restart = QTimer(self)
         self._wake_restart.setSingleShot(True)
         self._wake_restart.timeout.connect(self._wake_launch)
@@ -4576,6 +4823,9 @@ class MainWindow(QMainWindow):
         # 常驻识别服务：桌面起来就预热模型。语音键按下时它已经在监听，
         # 识别只付解码的钱，不再每次重载 66MB 模型。
         self._asr_proc = None
+        self._asr_fails = 0
+        self._asr_giveup = False
+        self._asr_started_at = 0.0
         self._asr_restart = QTimer(self)
         self._asr_restart.setSingleShot(True)
         self._asr_restart.timeout.connect(self._asr_launch)
@@ -4656,6 +4906,16 @@ class MainWindow(QMainWindow):
         self._conf_timer = QTimer(self)
         self._conf_timer.timeout.connect(self._watch_conf)
         self._conf_timer.start(3000)
+        # 插件：宿主要随「桌面在前台 / 在后台」起停，磁贴要按 payload 版本重绘。
+        # 1 秒一拍，空转成本是一次判空 + 一次可见性比较。
+        # 注意不能无条件写 None：_build_home 在上面已经把宿主建好了，磁贴也
+        # 拿着同一个宿主。2.6.0 真机就是被这行清空，_plugin_tick 直接 return，
+        # 磁贴永远停在「加载中…」。
+        if not hasattr(self, "_plugin_host"):
+            self._plugin_host = None
+        self._plugin_timer = QTimer(self)
+        self._plugin_timer.timeout.connect(self._plugin_tick)
+        self._plugin_timer.start(1000)
         try:
             self._volume_restore()
         except Exception:
@@ -4740,46 +5000,33 @@ class MainWindow(QMainWindow):
         return scr.geometry()
 
     # ---- 首页卡片：真实应用 / 虚线占位，两种画法在同一批按钮上切换
-    def _paint_home_slot(self, btn, i, slot):
-        """把第 i 格画成真实应用或「未添加」占位。
-
-        尺寸比例只有 home_metrics 一个来源（分辨率热切换后重建时也走这里），
-        不要再在别处算第二套，否则不同屏之间卡片大小会走样。
-        """
+    def _home_metrics_or(self):
         m = getattr(self, "_home_metrics", None)
         if not m:
             scr = self._kiosk_geometry()
             m = home_metrics(scr.width(), scr.height())
+            self._home_metrics = m
+        return m
+
+    def _paint_home_slot(self, btn, app, idx):
+        """把一张卡片画成某个应用。
+
+        尺寸比例只有 home_metrics 一个来源（分辨率热切换后重建也走这里），
+        不要在别处算第二套，否则不同屏之间卡片大小会走样。
+        """
+        m = self._home_metrics_or()
         unit = int(round(m["unit"]))
         radius = max(2, int(round(m["radius"])))
         font_px = max(8, int(round(m["font"])))
         pad_top = max(1, int(round(m["pad_top"])))
         border_w = max(1, int(round(m["border"])))
-        btn.setIconSize(QSize(unit, unit))
-        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-        if slot is None:
-            btn.setProperty("placeholder", True)
-            btn.setProperty("app_index", -1)
-            btn.setText(PLACEHOLDER_TEXT)
-            btn.setIcon(QIcon())
-            btn.setStyleSheet(
-                "QToolButton{background:transparent;"
-                "border:2px dashed rgba(255,255,255,0.22);"
-                "border-radius:%dpx;color:#8a8f96;font-size:%dpx;"
-                "padding-top:%dpx;}"
-                "QToolButton:hover{background:rgba(255,255,255,0.06);"
-                "border-color:rgba(255,255,255,0.34);}"
-                "QToolButton:focus{background:rgba(255,255,255,0.10);"
-                "border:2px solid #4aa3ff;color:#c9d3de;}" % (
-                    radius, font_px, pad_top))
-            btn.setToolTip("在面板添加应用后，这一格才会出现")
-            return
-        idx, app = slot
         btn.setProperty("placeholder", False)
         btn.setProperty("app_index", idx)
         btn.setText(app["name"])
+        btn.setIconSize(QSize(unit, unit))
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         btn.setIcon(icon_for_size(
-            make_tile_icon(app["name"], TILE_COLORS[i % len(TILE_COLORS)],
+            make_tile_icon(app["name"], TILE_COLORS[idx % len(TILE_COLORS)],
                            app.get("icon")), unit))
         btn.setStyleSheet(
             "QToolButton{background:rgba(255,255,255,0.10);border:none;"
@@ -4789,6 +5036,35 @@ class MainWindow(QMainWindow):
             "border:%dpx solid #4aa3ff;}" % (
                 radius, font_px, pad_top, border_w))
         btn.setToolTip("")
+
+    def _paint_placeholder(self, btn):
+        """空格：什么都不画（用户规格 2026-12-10）。
+
+        原来给空格留了一圈 10% 白的虚线，本意是让人看出「这台电视能放 5×4」，
+        实际效果是整屏浮着一层网格虚影，跟深色背景叠在一起像没擦干净的底纹。
+        现在空格完全透明：不占视觉、只占键盘焦点 —— 焦点走到空格时才亮一圈
+        淡蓝环（这就是「能放几格」的提示），按 OK 依旧提示去面板添加。
+        """
+        m = self._home_metrics_or()
+        radius = max(2, int(round(m["radius"])))
+        btn.setProperty("placeholder", True)
+        btn.setProperty("app_index", -1)
+        btn.setText("")
+        btn.setIcon(QIcon())
+        btn.setStyleSheet(
+            "QToolButton{background:transparent;border:none;"
+            "border-radius:%dpx;}"
+            "QToolButton:hover{background:rgba(255,255,255,0.03);}"
+            "QToolButton:focus{background:rgba(255,255,255,0.05);"
+            "border:2px solid rgba(120,180,255,0.45);}" % radius)
+        btn.setToolTip(PLACEHOLDER_TEXT)
+
+    def _tag_home_cell(self, btn, place):
+        """把格子坐标记在控件上：2D 焦点导航直接读属性，不用回头算几何。"""
+        btn.setProperty("gx", int(place["x"]))
+        btn.setProperty("gy", int(place["y"]))
+        btn.setProperty("gw", int(place["w"]))
+        btn.setProperty("gh", int(place["h"]))
 
     def _activate_home_slot(self, btn):
         """OK/点击落在某一格：有应用就打开，占位就告诉用户去哪加。"""
@@ -4806,6 +5082,288 @@ class MainWindow(QMainWindow):
         # 放在卡片行下方：压在磁贴上会挡住旁边的应用，看着像故障
         hint.flash("请在面板添加应用", ms=2200, y_ratio=0.88)
 
+    # ---- 插件（tile 形态）：宿主只给数据，磁贴自己画
+    def _ensure_plugin_host(self):
+        """懒创建插件宿主。任何一个插件都没装时它只是个空壳，不起线程。"""
+        host = getattr(self, "_plugin_host", None)
+        if host is not None:
+            return host
+        if plugin_host_mod is None:
+            return None
+        cache = os.path.expanduser("~/.cache/fnos-tv/plugins")
+        try:
+            os.makedirs(cache, exist_ok=True)
+        except OSError:
+            pass
+        self._plugin_host = plugin_host_mod.PluginHost(
+            cache_dir=cache, log_dir=os.path.join(cache, "logs"),
+            on_event=self._plugin_event)
+        return self._plugin_host
+
+    def _sync_plugin_host(self, catalog):
+        """按本次清单里出现的插件对齐宿主：装卸都在这里收口。"""
+        host = self._ensure_plugin_host()
+        if host is None:
+            return
+        try:
+            ents = {e.get("id"): e for e in plugin_registry.enabled_plugins()}
+        except Exception as exc:        # noqa: BLE001
+            print("[tv] 读插件注册表失败：%r" % (exc,), flush=True)
+            return
+        need = []
+        for a in catalog or []:
+            if str(a.get("type")) != "plugin":
+                continue
+            ent = ents.get(a.get("plugin"))
+            if ent is None:
+                continue
+            # 清单里的 span/layout 可能来自注册表，宿主用注册表那份为准
+            need.append(ent)
+        # 宠物插件不占格子、不进 apps 清单，但它同样要起一个进程：
+        # 漏掉这一句的表现是「宠物永远不出现」，而日志里一切正常。
+        try:
+            for ent in plugin_registry.pet_entries():
+                need.append(ent)
+        except Exception:       # noqa: BLE001
+            pass
+        try:
+            host.sync(need)
+        except Exception as exc:        # noqa: BLE001
+            print("[tv] 插件宿主同步失败：%r" % (exc,), flush=True)
+
+    def _make_plugin_tile(self, app, idx, unit, m, w, h):
+        """插件磁贴：几何尺度跟卡片走，字号单独给——2×2 的卡文字不能还是 1×1 的。"""
+        host = self._ensure_plugin_host()
+        side = min(w, h)
+        # 注意 PluginTile 的 unit 是「一格 = 多少像素」的尺度，字号 = unit×0.108
+        # 这类系数（见 fnos_tv_tile._FONT），不是像素字号。直接传像素会把字
+        # 缩到 1/8，2.6.2 真机第一版就是这样，天气卡的「12°C」只剩一个小点。
+        tile = plugin_tile_mod.PluginTile(
+            app, host, int(round(side * 0.78)), m["radius"],
+            int(round(side * 0.135)))
+        tile.setFixedSize(w, h)
+        tile.setProperty("placeholder", False)
+        tile.setProperty("app_index", idx)
+        tile.clicked.connect(
+            lambda b=tile: self._activate_home_slot(b))
+        return tile
+
+    def _plugin_tiles(self):
+        out = []
+        for b in list(getattr(self, "tile_btns", [])) + list(
+                getattr(self, "list_btns", [])):
+            if plugin_tile_mod is not None and isinstance(
+                    b, plugin_tile_mod.PluginTile):
+                out.append(b)
+        return out
+
+    def _plugin_tick(self):
+        """1 秒一拍：只做两件事——判可见性、把变了的 payload 画上去。"""
+        host = getattr(self, "_plugin_host", None)
+        if host is None:                # 兜底：磁贴拿着宿主就先用它
+            for tile in self._plugin_tiles():
+                host = getattr(tile, "host", None)
+                if host is not None:
+                    self._plugin_host = host
+                    break
+        if host is None:
+            return
+        stack = getattr(self, "stack", None)
+        if stack is None:
+            return
+        try:
+            visible = (stack.currentWidget() in (getattr(self, "home", None),
+                                                getattr(self, "listpage", None))
+                       and self.isVisible())
+            pet = getattr(self, "_pet", None)
+            if pet is not None:
+                # 关屏时停掉宠物的重绘节拍：没有输出却还在每 66ms 合成一次
+                pet.set_awake(bool(visible) and not screen_blanked_now())
+            host.set_visible(bool(visible))
+            if not visible:
+                return
+            for tile in self._plugin_tiles():
+                tile.tick()
+        except (RuntimeError, AttributeError):
+            pass
+
+    def _plugin_event(self, pid, kind, params):
+        """插件主动推来的东西。**这个函数在插件线程里**，除了发信号什么都不做。
+
+        以前这里是 QTimer.singleShot(0, ...)：Qt 的定时器只有在自己线程有事件
+        循环时才会派发，插件线程没有，于是 toast/speak/open 从来没生效过，宠物
+        也永远拿不到帧。信号跨线程是安全的（排队到主线程）。
+        """
+        try:
+            self._plugin_evt.emit(str(pid), str(kind), dict(params or {}))
+        except (RuntimeError, TypeError):
+            pass
+
+    def _plugin_event_ui(self, pid, kind, params):
+        """主线程这一侧：真正去改界面。"""
+        if kind == "pet.def":
+            self._pet_apply_def(pid, params)
+        elif kind == "pet.state":
+            self._pet_apply_state(pid, params)
+        elif kind == "toast":
+            text = str((params or {}).get("text") or "")[:60]
+            if text:
+                self._plugin_toast(text)
+        elif kind == "speak":
+            text = str((params or {}).get("text") or "")[:200]
+            if text:
+                self._plugin_speak(text)
+        elif kind == "open":
+            page = str((params or {}).get("page") or "")
+            if page:
+                self._plugin_open_page(pid, page)
+
+    def _plugin_toast(self, text):
+        hint = getattr(self, "_home_hint", None)
+        if hint is None:
+            hint = ElevatedOsd(self, font_px=30, pad="18px 46px")
+            self._home_hint = hint
+        hint.flash(text, ms=1800, y_ratio=0.88)
+
+    def _plugin_speak(self, text):
+        """走和助手朗读同一条通道：没有声音资源时静默跳过，不弹错误。"""
+        try:
+            self._speak_text(text)
+        except (AttributeError, RuntimeError):
+            self._plugin_toast(text)
+
+    def _speak_text(self, text):
+        self._answer_speak(self._split_speech(text), "")
+
+    def _plugin_open_page(self, pid, page_id):
+        """插件让自己跳页：找到对应磁贴，按它的入口打开（M1 只有 web 页）。"""
+        for i, a in enumerate(getattr(self, "catalog", [])):
+            if str(a.get("type")) == "plugin" and str(a.get("plugin")) == pid:
+                self.open_app(i)
+                return
+
+    # ---- 桌面宠物 ------------------------------------------------------
+    # 一只宠物 = 首页上的一个子控件（不是磁贴、不是置顶窗口）。位置插值、翻面、
+    # 播帧都在 PetLayer 里；这里只负责「哪只、什么时候把帧给它」。
+    def _pet_entry(self):
+        """当前放哪只：注册表里第一只启用的宠物插件（同一时刻只放一只）。"""
+        if plugin_registry is None:
+            return None
+        try:
+            ents = plugin_registry.pet_entries()
+        except Exception:           # noqa: BLE001
+            return None
+        return ents[0] if ents else None
+
+    def _pet_release(self):
+        pet = self._pet
+        self._pet = None
+        self._pet_id = ""
+        if pet is None:
+            return
+        try:
+            pet.hide()
+            pet.setParent(None)
+            pet.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _ensure_pet(self):
+        """按注册表对齐宠物对象：没装就一个都不建，换了别的宠物就换对象。"""
+        if plugin_pet_mod is None:
+            return None
+        ent = self._pet_entry()
+        if ent is None:
+            if self._pet is not None:
+                self._pet_release()
+            return None
+        pid = str(ent.get("id") or "")
+        if self._pet is not None and self._pet_id != pid:
+            self._pet_release()
+        if self._pet is None:
+            man = ent.get("manifest") or {}
+            cfg = man.get("pet") or {}
+            try:
+                h = self._kiosk_geometry().height()
+            except Exception:       # noqa: BLE001
+                h = 2160
+            pet = plugin_pet_mod.PetLayer()
+            pet.configure(size=cfg.get("size", 200), fps=cfg.get("fps", 8),
+                          speed=cfg.get("speed", 240), height_ref=h)
+            self._pet = pet
+            self._pet_id = pid
+            # 帧可能比首页先到（插件进程起得早），补上
+            pending = self._pet_def
+            if pending and pending[0] == pid:
+                pet.set_frames(pending[1].get("frames") or {})
+                self._pet_def = None
+        return self._pet
+
+    def _pet_attach(self, home):
+        """首页建好/重建后把宠物挂上去，并按记录的位置重新落一回。"""
+        pet = self._ensure_pet()
+        if pet is None or home is None:
+            return
+        # 首次创建宠物时首页往往还没布局（_kiosk_geometry 还是 640x480），照着
+        # 那个高度算出来的 size 会小一大截，而 configure 只在建对象时跑过一次
+        # —— 真机 4K 上猫只剩百来像素，比壁纸里那只还小（2026-12-10 截图）。
+        # 每次挂到首页都按首页真实高度重算：值没变时 setFixedSize 是空操作。
+        ent = self._pet_entry() or {}
+        cfg = (ent.get("manifest") or {}).get("pet") or {}
+        # 480 是首页还没布局时的默认高度，按它算出来的尺寸会把猫缩小一大截；
+        # 真正的重算在 PetLayer._rescale 里做（父尺寸一变就跟着涨）。
+        if home.height() > 480:
+            pet.configure(size=cfg.get("size", 200), fps=cfg.get("fps", 8),
+                          speed=cfg.get("speed", 240), height_ref=home.height())
+        pet.attach(home)
+        if pet.has_frames():
+            pet.place(*self._pet_pos)
+        # 留一行现场值：「猫看着太小/太大」这类问题只能靠这行对，
+        # 首页究竟是 4K、还是缩放过后的逻辑尺寸，一读就知道。
+        print("[tv] 宠物挂上首页：首页 %dx%d，猫 %dpx（配置 size=%s）"
+              % (home.width(), home.height(), pet.size_px, cfg.get("size")),
+              flush=True)
+
+    def _pet_apply_def(self, pid, params):
+        ent = self._pet_entry()
+        if ent is None:
+            # 注册表还没读进来（插件可能比首页起得早）。帧只发一次，丢掉就再也
+            # 不会有：先攒着，_ensure_pet 建宠物时补上。
+            self._pet_def = (str(pid), dict(params or {}))
+            return
+        if str(ent.get("id") or "") != str(pid):
+            return                  # 多装几只时只放第一只，别互相抢位置
+        frames = dict(params or {}).get("frames") or {}
+        pet = self._ensure_pet()
+        if pet is None:
+            self._pet_def = (str(pid), dict(params or {}))
+            return
+        errs = pet.set_frames(frames)
+        for e in errs[:3]:
+            print("[tv] 宠物帧被拒：%s" % (e,), flush=True)
+        if not pet.has_frames():
+            print("[tv] 宠物 %s 没有可用帧（pet.def 全是坏图？）" % (pid,), flush=True)
+            return
+        home = getattr(self, "home", None)
+        if pet.parentWidget() is None and home is not None:
+            pet.attach(home)
+        pet.place(*self._pet_pos)
+
+    def _pet_apply_state(self, pid, params):
+        msg = dict(params or {})
+        to = msg.get("to")
+        if isinstance(to, (list, tuple)) and len(to) == 2:
+            try:
+                self._pet_pos = (float(to[0]), float(to[1]))
+            except (TypeError, ValueError):
+                pass
+        pet = self._pet
+        if pet is None or not pet.has_frames():
+            return                  # 位置先记下：帧到齐后 _pet_apply_def 会落位
+        if self._pet_id and str(pid) != self._pet_id:
+            return
+        pet.apply_state(msg)
+
     def _build_home(self, conf, nas_url):
         self._home_conf = conf
         self._home_nas = nas_url
@@ -4814,69 +5372,78 @@ class MainWindow(QMainWindow):
         v.setContentsMargins(0, 0, 0, 0)
         apply_tv_background(home)
 
-        # 图标与背景严格等比：unit = (屏宽 - 80) / 9。
-        # 背景是按窗口宽度铺满 16:9 画的，所以任何分辨率下，5 张卡片占背景的
-        # 比例完全一样（卡片宽 = 1.5 * unit = 屏宽的 1/6 左右）。
-        # 不要再加数量相关的最小值/上限：那会让不同屏之间比例走样（曾经把
-        # 1080p 下的卡片从 288px 缩到 216px，用户一眼就看出来了）。
-        # 尺寸唯一来源：home_metrics（纯比例）。用整屏几何而不是
-        # availableGeometry，避免任务栏/面板把可用宽度算小导致比例漂移。
+        # 首页 = 屏幕等分 20 格（4 排 × 5 列）。普通应用 1 格；插件按自己
+        # 声明的 size 占 w×h 格，落位由 plan_home_grid 找第一块完整空矩形。
+        # 尺寸唯一来源：home_metrics（纯比例），任何分辨率同一套版式。
         scr = self._kiosk_geometry()
         m = home_metrics(scr.width(), scr.height())
         self._home_metrics = m
         unit = int(round(m["unit"]))
-        spacing = int(round(m["gap"]))
-        btn_w = int(round(m["tile_w"]))
-        btn_h = int(round(m["tile_h"]))
+        gap = int(round(m["gap"]))
+        cell_w, cell_h = m["cell_w"], m["cell_h"]
 
-        # 水平居中：行两端放 stretch，按钮组自然居中（图标放大后总宽可能超屏，
-        # 用滚动策略外的弹性布局而不是硬算边距）
         catalog = filter_available(conf["apps"]) + [dict(VOICE_APP)]
         self.catalog = catalog
-        self.urls = ["" if a.get("type") == "native"
-                     else _expand_app_url(a.get("url") or "", nas_url)
-                     for a in catalog]
-        # 首页固定 5 格：用户选了几个就是几个，剩下的是虚线占位（见 plan_home_slots）
-        slots = plan_home_slots(conf.get("home") or [], catalog, MAX_HOME_TILES)
-        self._home_slots = slots
+        self._sync_plugin_host(catalog)
+        self.urls = [_app_entry_url(a, nas_url) for a in catalog]
+        placed, holes = plan_home_grid(conf.get("home") or [], catalog)
+        self._home_places = placed
 
-        row = QHBoxLayout()
-        # 行内不能有固定边距：5 卡 + 4 间距 = 宽 × 0.957，居中交给 stretch，
-        # 任何分辨率都不会超出屏宽（旧版固定 60px 在 2560 以下直接溢出被裁）。
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(spacing)
+        grid = QGridLayout()
+        grid.setContentsMargins(int(round(m["mx"])), int(round(m["my"])),
+                                int(round(m["mx"])), int(round(m["my"])))
+        grid.setHorizontalSpacing(gap)
+        grid.setVerticalSpacing(gap)
+        for c in range(HOME_COLS):
+            grid.setColumnMinimumWidth(c, int(round(cell_w)))
+        for r in range(HOME_ROWS):
+            grid.setRowMinimumHeight(r, int(round(cell_h)))
+
         self.tile_btns = []
-        for i, slot in enumerate(slots):
-            btn = QToolButton()
-            btn.setFixedSize(btn_w, btn_h)
-            btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            self._paint_home_slot(btn, i, slot)
-            # 点卡片时现读 app_index：应用清单热更新只改属性，不用重连信号
-            btn.clicked.connect(
-                lambda checked=False, b=btn: self._activate_home_slot(b))
+        for p in placed:
+            app = p["app"]
+            w = int(round(p["w"] * cell_w + (p["w"] - 1) * gap))
+            h = int(round(p["h"] * cell_h + (p["h"] - 1) * gap))
+            if str(app.get("type")) == "plugin" and plugin_tile_mod is not None:
+                btn = self._make_plugin_tile(app, p["idx"], unit, m, w, h)
+            else:
+                btn = QToolButton()
+                btn.setFixedSize(w, h)
+                btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                self._paint_home_slot(btn, app, p["idx"])
+                # 点卡片时现读 app_index：应用清单热更新只改属性，不用重连信号
+                btn.clicked.connect(
+                    lambda checked=False, b=btn: self._activate_home_slot(b))
+            self._tag_home_cell(btn, p)
+            grid.addWidget(btn, p["y"], p["x"], p["h"], p["w"],
+                           Qt.AlignmentFlag.AlignCenter)
             self.tile_btns.append(btn)
-        row.addStretch(1)
-        for b in self.tile_btns:
-            row.addWidget(b)
-        row.addStretch(1)
-        # 垂直定位（用户规格，修正方向）：图标行放在屏幕垂直 4 等分里
-        # 从下往上的第 2 格，即整体位于屏幕中线（50%）下方——
-        # 行顶部对齐中线，图标+文字向下展开，落在中线到底部 1/4 线之间。
-        # 垂直位置也按比例：卡片行顶部对齐背景图中线（16:9 时即屏幕中线），
-        # 非 16:9 屏不会和背景错位。
-        v.addSpacing(int(round(m["row_top"])))
-        v.addLayout(row)
-        # 不再需要「应用清单为空」的提示条：空位本身就是虚线占位卡片
-        v.addStretch(1)
+
+        for (x, y) in holes:
+            ph = QToolButton()
+            ph.setFixedSize(int(round(cell_w)), int(round(cell_h)))
+            ph.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self._paint_placeholder(ph)
+            self._tag_home_cell(ph, {"x": x, "y": y, "w": 1, "h": 1})
+            grid.addWidget(ph, y, x, 1, 1, Qt.AlignmentFlag.AlignCenter)
+            self.tile_btns.append(ph)
+
+        v.addLayout(grid, 1)
         self.home = home
         self.stack.addWidget(home)
+        # 首页重建（换分辨率/改了清单）会把子控件全丢给新 home：宠物要重新
+        # 挂一次，否则位置还指着已经 deleteLater 的旧首页，整只消失。
+        self._pet_attach(home)
 
     # ---- 应用列表页（6 列 + 分页：尺寸与条目数无关）
     def _build_listpage(self, conf):
         listpage = QWidget()
         apply_tv_background(listpage)      # 与首页同一张背景图、同一画法
         lv = QVBoxLayout(listpage)
-        _catalog = filter_available(conf["apps"]) + [dict(VOICE_APP)]
+        # 插件只住首页：全部应用页是「应用入口清单」，挂件混进去既不是应用、
+        # 也破坏每个图标一样大的规矩（用户规格 2026-12-10）。
+        _catalog = [a for a in filter_available(conf["apps"])
+                    if str(a.get("type")) != "plugin"] + [dict(VOICE_APP)]
         _scr = self._kiosk_geometry()
         lm = list_metrics(_scr.width(), _scr.height(), len(_catalog))
         self._list_metrics = lm
@@ -4934,6 +5501,8 @@ class MainWindow(QMainWindow):
         start = self.list_page_idx * self.list_per_page
         for slot, gi in enumerate(range(start, min(start + self.list_per_page, len(cat)))):
             app = cat[gi]
+            # 列表过滤掉过插件，gi 是「过滤后」的下标，打开应用要的是全局下标
+            real = self._catalog_index(app)
             lb = QToolButton()
             lb.setText(app["name"])
             lb.setIcon(icon_for_size(
@@ -4948,8 +5517,8 @@ class MainWindow(QMainWindow):
                 "border-radius:%dpx;color:#fff;font-size:%dpx;padding-top:%dpx;}"
                 "QToolButton:focus{background:rgba(255,255,255,0.24);"
                 "border:%dpx solid #4aa3ff;}" % (radius, font_px, pad, border))
-            lb.setProperty("app_index", gi)
-            lb.clicked.connect(lambda checked=False, idx=gi: self.open_app(idx))
+            lb.setProperty("app_index", real)
+            lb.clicked.connect(lambda checked=False, idx=real: self.open_app(idx))
             self.list_btns.append(lb)
             self._list_grid.addWidget(lb, slot // self.list_cols, slot % self.list_cols,
                                       Qt.AlignmentFlag.AlignCenter)
@@ -4970,6 +5539,16 @@ class MainWindow(QMainWindow):
         if cur is self.listpage:
             return "list"
         return "home"
+
+    def _catalog_index(self, app):
+        """全局 catalog 里的下标：列表页过滤过插件，不能拿过滤后的下标去开应用。"""
+        cat = getattr(self, "catalog", []) or []
+        name = (app or {}).get("name")
+        kind = str((app or {}).get("type") or "")
+        for i, a in enumerate(cat):
+            if a.get("name") == name and str(a.get("type") or "") == kind:
+                return i
+        return 0
 
     def _focus_widget(self):
         """当前焦点控件。
@@ -5544,6 +6123,10 @@ class MainWindow(QMainWindow):
             self._move_focus(-1)
         elif action is Action.FOCUS_NEXT:
             self._move_focus(1)
+        elif action is Action.HOME_UP:
+            self._move_home(0, -1)
+        elif action is Action.HOME_DOWN:
+            self._move_home(0, 1)
         elif action is Action.OPEN_LIST:
             self.show_list()
         elif action is Action.OPEN_FOCUSED:
@@ -5718,12 +6301,64 @@ class MainWindow(QMainWindow):
         self._home_focus_set(getattr(self, "_home_focus_idx", 0))
 
     def _move_focus(self, dx):
-        btns = self.tile_btns
+        """左右：按格子坐标找同一排里最近的一个，不再线性扫整页。"""
+        self._move_home(dx, 0)
+
+    def _cell_of(self, btn):
+        try:
+            return (int(btn.property("gx") or 0), int(btn.property("gy") or 0),
+                    max(1, int(btn.property("gw") or 1)),
+                    max(1, int(btn.property("gh") or 1)))
+        except (TypeError, ValueError):
+            return (0, 0, 1, 1)
+
+    def _move_home(self, dx, dy):
+        """首页 5×4 的方向键：按矩形边找最近邻，跳到最后一排再按下才进列表。
+
+        线性下标在 20 格里根本不够用：从第 2 排第 1 列按右，线性会跳到第 1 排
+        第 2 列（往左上跑）。这里按 x/y 距离挑最近的邻居，跨行跨列都顺。
+        """
+        btns = [b for b in getattr(self, "tile_btns", []) if b is not None]
         if not btns:
             return
         fw = self._focus_widget()
-        idx = btns.index(fw) if fw in btns else getattr(self, "_home_focus_idx", 0)
-        self._home_focus_set(max(0, min(len(btns) - 1, idx + dx)))
+        if fw not in btns:
+            self._home_focus_set(0)
+            return
+        gx, gy, gw, gh = self._cell_of(fw)
+        best, best_score = None, None
+        for b in btns:
+            if b is fw:
+                continue
+            bx, by, bw, bh = self._cell_of(b)
+            if dx > 0:
+                if bx < gx + gw:
+                    continue
+                score = (bx - (gx + gw)) * 1000 + abs(by - gy)
+            elif dx < 0:
+                if bx + bw > gx:
+                    continue
+                score = (gx - (bx + bw)) * 1000 + abs(by - gy)
+            elif dy > 0:
+                if by < gy + gh:
+                    continue
+                score = (by - (gy + gh)) * 1000 + abs(bx - gx)
+            elif dy < 0:
+                if by + bh > gy:
+                    continue
+                score = (gy - (by + bh)) * 1000 + abs(bx - gx)
+            else:
+                return
+            if best_score is None or score < best_score:
+                best, best_score = b, score
+        if best is not None:
+            self._home_focus_idx = btns.index(best)
+            best.setFocus()
+            return
+        if dy > 0:
+            self.show_list()            # 已经是最后一排：再按下 = 全部应用
+        elif dy < 0:
+            self._kbd_open_or_player()  # 已在第一排：上=打开搜索/播放器入口
 
     def _list_index(self):
         fw = self._focus_widget()
@@ -5841,6 +6476,46 @@ class MainWindow(QMainWindow):
         self._nas_ck_thread = threading.Thread(target=_work, name="nas-ck", daemon=True)
         self._nas_ck_thread.start()
 
+    def _open_plugin(self, app, idx):
+        """打开一个插件磁贴。返回 True 表示「当作网页页继续走 open_app 后半段」。
+
+        三种落地：
+          * 有 web 页 → 拼回环地址，走现有网页流程（Cookie/焦点/返回都白拿）
+          * 有 native 页 → 走现有原生应用流程（幕布、收尸、分辨率都白拿）
+          * 都没有 → 只给插件发一次 action（纯数据挂件，OK 就是「按一下」）
+        """
+        pid = str(app.get("plugin") or "")
+        host = self._ensure_plugin_host()
+        man = {}
+        try:
+            ent = (host.workers.get(pid).entry if host else None) or {}
+            man = ent.get("manifest") or {}
+        except (AttributeError, KeyError):
+            man = {}
+        pages = man.get("pages") or []
+        web = next((p for p in pages if p.get("kind") == "web"), None)
+        native = next((p for p in pages if p.get("kind") == "native"), None)
+        if web and plugin_registry is not None:
+            url = plugin_registry.base_url(web)
+            if url:
+                self.urls[idx] = url
+                return True
+        if native:
+            base = str(man.get("_dir") or app.get("dir") or "")
+            cmd = os.path.join(base, native["cmd"]) if base else ""
+            if cmd and os.path.isfile(cmd):
+                self._launch_native({"name": app.get("name") or pid, "cmd": cmd})
+                return False
+        # 纯数据挂件：OK 就是「按一下」。有 on_ok 的插件自己会弹提示，
+        # 这里再弹一句「没有页面」就成了报错（用户会以为装坏了）。
+        on_ok = (man.get("on_ok") or {}) if isinstance(man, dict) else {}
+        if host is not None:
+            host.action(pid, str(on_ok.get("name") or "ok"))
+        if not on_ok:
+            self._plugin_toast("%s 是纯数据挂件" % (app.get("name") or pid)
+                               if not pages else "插件页面还没就绪")
+        return False
+
     def open_app(self, idx):
         if not (0 <= idx < len(self.urls)):
             return
@@ -5850,6 +6525,11 @@ class MainWindow(QMainWindow):
             self._voice_active_name = self._active_window_name()
             self._voice_start(force_command=True)
             return
+        if isinstance(app, dict) and app.get("type") == "plugin":
+            if not self._open_plugin(app, idx):
+                return
+            app = dict(app)
+            app["type"] = "web"
         if isinstance(app, dict) and app.get("type") == "native":
             self._launch_native(app)
             return
@@ -5968,6 +6648,12 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._shutdown_native()
+        host = getattr(self, "_plugin_host", None)
+        if host is not None:
+            try:
+                host.stop()      # 插件是子进程，桌面退出不能留孤儿
+            except Exception as exc:      # noqa: BLE001
+                print("[tv] 停插件宿主失败：%r" % (exc,), flush=True)
         super().closeEvent(ev)
 
     def _fit_desktop_size(self):
@@ -7595,10 +8281,16 @@ class MainWindow(QMainWindow):
                                        "按 OK 结束 · 按返回取消", tone, level)
 
     def _wake_launch(self):
-        """拉起唤醒监听进程；不存在/退出后 5 秒重试。"""
+        """拉起唤醒监听进程；退出后按退避重试，连续崩 5 次就停手。"""
         if not os.path.isfile(WAKE_SCRIPT):
             print("[tv] 唤醒词模块未安装：%s" % WAKE_SCRIPT, flush=True)
             return
+        # 审计 FNTV-10：缺了这道重复实例检查，异常路径（面板改配置、定时器
+        # 与手动重启撞在一起）会叠出两个唤醒进程，两个一起抢麦克风。
+        if (self._wake_proc is not None
+                and self._wake_proc.state() != QProcess.ProcessState.NotRunning):
+            return
+        _rotate_quiet(WAKE_LOG)
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         proc.finished.connect(self._wake_finished)
@@ -7609,13 +8301,76 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._wake_proc = proc
+        self._wake_started_at = time.time()
         proc.start(sys.executable or "/usr/bin/python3", [WAKE_SCRIPT])
         print("[tv] 唤醒词监听已启动", flush=True)
 
     def _wake_finished(self, *_):
         self._wake_proc = None
-        if not self._wake_restart.isActive():
-            self._wake_restart.start(5000)
+        self._svc_finished("wake")
+
+    def _svc_finished(self, which):
+        """常驻子服务退出后的统一处理：计失败、退避、熔断（FNTV-10）。"""
+        if which == "wake":
+            lived = time.time() - (self._wake_started_at or 0)
+            started = self._wake_started_at
+            fails_attr, giveup_attr = "_wake_fails", "_wake_giveup"
+            timer, name = self._wake_restart, "唤醒词监听"
+        else:
+            lived = time.time() - (self._asr_started_at or 0)
+            started = self._asr_started_at
+            fails_attr, giveup_attr = "_asr_fails", "_asr_giveup"
+            timer, name = self._asr_restart, "识别服务"
+        if not started:
+            return                              # 从没起来过（脚本缺失）就别转了
+        if lived < SERVICE_QUICK_EXIT:
+            fails = getattr(self, fails_attr) + 1
+            setattr(self, fails_attr, fails)
+        else:
+            fails = 0
+            setattr(self, fails_attr, 0)
+            print("[tv] %s 正常退出（跑了 %.1fs），5 秒后重来" % (name, lived),
+                  flush=True)
+        if fails >= SERVICE_MAX_FAILS:
+            if not getattr(self, giveup_attr):
+                setattr(self, giveup_attr, True)
+                print("[tv] !!! %s 连续快速退出 %d 次，已熔断不再重启："
+                      "多半是依赖缺失或模型坏了。改一次面板「语音」配置"
+                      "（或按语音键）会重新尝试。" % (name, fails), flush=True)
+            return
+        delay = min(SERVICE_BACKOFF_MIN * (2 ** max(0, fails - 1)),
+                    SERVICE_BACKOFF_MAX) if fails else SERVICE_BACKOFF_MIN
+        if not timer.isActive():
+            timer.start(delay)
+        print("[tv] %s 退出（跑了 %.1fs，连续失败 %d 次），%d 秒后重试"
+              % (name, lived, fails, int(delay / 1000)), flush=True)
+
+    def _svc_state(self, which):
+        """给控制口看的子服务状态：跑没跑、失败几次、是不是已经熔断。"""
+        if which == "wake":
+            proc = self._wake_proc
+            return {"running": bool(proc) and proc.state() != QProcess.ProcessState.NotRunning,
+                    "fails": getattr(self, "_wake_fails", 0),
+                    "giveup": getattr(self, "_wake_giveup", False)}
+        proc = self._asr_proc
+        return {"running": bool(proc) and proc.state() != QProcess.ProcessState.NotRunning,
+                "fails": getattr(self, "_asr_fails", 0),
+                "giveup": getattr(self, "_asr_giveup", False)}
+
+    def _svc_restart(self, which="all"):
+        """从面板/语音键恢复：清掉熔断计数再起一次（FNTV-10 的逃生口）。"""
+        if which in ("all", "wake"):
+            self._wake_fails = 0
+            self._wake_giveup = False
+            self._wake_restart.stop()
+            self._wake_stop()
+            self._wake_launch()
+        if which in ("all", "asr"):
+            self._asr_fails = 0
+            self._asr_giveup = False
+            self._asr_restart.stop()
+            self._asr_stop()
+            self._asr_launch()
 
     def _wake_stop(self):
         proc, self._wake_proc = self._wake_proc, None
@@ -7688,17 +8443,23 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._asr_proc = proc
+        self._asr_started_at = time.time()
         proc.start(sys.executable or "/usr/bin/python3",
                    [ASR_SERVER, "--socket", ASR_SOCKET, "--parent", str(os.getpid())])
         print("[tv] 常驻识别服务已启动", flush=True)
 
     def _asr_finished(self, *_):
         self._asr_proc = None
-        if not self._asr_restart.isActive():
-            self._asr_restart.start(5000)
+        self._svc_finished("asr")
 
     def _asr_ensure(self):
-        """按语音键时兜底：服务不在就异步拉起，和录音并行，不让 UI 等它。"""
+        """按语音键时兜底：服务不在就异步拉起，和录音并行，不让 UI 等它。
+
+        审计 FNTV-10：这里顺带是熔断后的逃生口 —— 用户主动按了语音键，
+        说明他要用这个功能，就把失败计数清掉重试一次。
+        """
+        self._asr_giveup = False
+        self._asr_fails = 0
         if self._asr_proc is None and not self._asr_live(0.2):
             self._asr_restart.stop()
             self._asr_launch()
@@ -7851,7 +8612,18 @@ class MainWindow(QMainWindow):
             # 一直在播也报 false，排查语音问题时被这个假信号带偏过。
             return {"ok": True, "page": self.page_name(),
                     "native": self._voice_native() is not None,
-                    "busy_voice": bool(getattr(self, "_voice_proc", None))}
+                    "busy_voice": bool(getattr(self, "_voice_proc", None)),
+                    # FNTV-10：把两个常驻子服务的健康度也报出来，面板/遥控
+                    # 能看出「唤醒词服务是不是已经熔断了」，而不是只看到没反应。
+                    "wake": self._svc_state("wake"),
+                    "asr": self._svc_state("asr")}
+        if t == "voice_service":
+            # 面板保存语音配置后调一次：清熔断、按新配置重启两个子服务。
+            which = str(req.get("which") or "all")
+            if which not in ("all", "wake", "asr"):
+                return {"ok": False, "error": "which 只能是 all/wake/asr"}
+            QTimer.singleShot(0, lambda w=which: self._svc_restart(w))
+            return {"ok": True, "t": "voice_service", "which": which}
         if t == "home":
             # 必须延后执行：_exit_app_to_home() 会重建窗口/收 Chromium 管线，
             # 期间事件循环被嵌套处理，这条 QLocalSocket 会被判成断连，回包写
@@ -7884,6 +8656,23 @@ class MainWindow(QMainWindow):
             print("[tts] 面板试听：%s" % text[:40], flush=True)
             threading.Thread(target=_preview, daemon=True).start()
             return {"ok": True, "t": "speak", "text": text}
+        if t == "plugin_state":
+            # 自检用：插件磁贴到底拿到 payload 没有（控制口仅本机可连）。
+            tiles = []
+            for tile in self._plugin_tiles():
+                pid = str(getattr(tile, "pid", "") or "")
+                th = getattr(tile, "host", None)
+                snap = th.snapshot(pid) if th is not None else {}
+                pay = snap.get("payload") or {}
+                tiles.append({"pid": pid, "name": tile.text(),
+                              "version": snap.get("version"),
+                              "status": snap.get("status"),
+                              "blocks": len(pay.get("blocks") or [])})
+            hosts = [getattr(x, "host", None) for x in self._plugin_tiles()]
+            th0 = hosts[0] if hosts else None
+            return {"ok": True, "t": "plugin_state",
+                    "workers": sorted(getattr(th0, "workers", {}) or {}),
+                    "tiles": tiles}
         if t == "voice_text":
             # 自检/验收用：把一段文本当成识别结果灌进来，后面走的是同一条
             # 分发链路（声明匹配 → 意图 → 落地），不碰麦克风。
@@ -8347,6 +9136,22 @@ class MainWindow(QMainWindow):
                    # 缺了这几条会被应用声明当成「在音乐里搜『下天气』」。
                    "看下", "看一下", "看看", "查下", "说下", "讲下", "问个")
 
+    def _voice_decl_of(self, name):
+        """按应用名取它在清单里的 voice 声明（没有就返回空 dict）。"""
+        for app in getattr(self, "catalog", []) or []:
+            if isinstance(app, dict) and str(app.get("name") or "") == str(name or ""):
+                decl = app.get("voice")
+                return decl if isinstance(decl, dict) else {}
+        return {}
+
+    @staticmethod
+    def _decl_can_search(decl):
+        """这个应用的声明里到底有没有「怎么搜」的落地方式。"""
+        spec = (decl or {}).get("search") if isinstance(decl, dict) else None
+        if not isinstance(spec, dict):
+            return False
+        return any(spec.get(k) for k in ("run", "socket", "http", "args"))
+
     def _voice_ai_prompt(self, text):
         """命中 AI 前缀就返回要去掉前缀的问题，否则返回空串。"""
         t = (text or "").strip()
@@ -8377,6 +9182,18 @@ class MainWindow(QMainWindow):
                 print("[voice] 声明匹配异常：%r" % (exc,), flush=True)
                 intent = None
         if intent is not None:
+            # 声明只认对了品类、却没有「怎么搜」的落地方式：这句话不是在让它
+            # 搜东西，而是在问它 —— 天气插件就是这么被误吞的。用户说「明天
+            # 成都天气」，声明命中「天气」得到 op=search，插件没有 search 落地，
+            # 于是退化成「刷新了一下磁贴」，屏幕上什么都没回答（2026-12-10
+            # 真机：日志里 `{'app': '天气', 'op': 'search', 'query': '成都明日'}`）。
+            # 这类交回 AI 去答，别当成命令执行一半。
+            if (str(intent.get("op") or "") == "search"
+                    and not self._decl_can_search(
+                        self._voice_decl_of(str(intent.get("app") or "")))):
+                print("[voice] 声明只认了品类、没有搜索落地，交 AI 回答：%s"
+                      % (intent,), flush=True)
+                return None
             print("[voice] 命中声明：%s" % (intent,), flush=True)
         elif voice_intent is not None:
             intent = voice_intent.parse_command(text, context=self._voice_context())
@@ -9810,31 +10627,31 @@ class MainWindow(QMainWindow):
         self._home_conf = conf
         self._home_nas = nas
         live_catalog = filter_available(conf["apps"])
+        old_catalog = getattr(self, "catalog", [])
         self.catalog = live_catalog
-        self.urls = ["" if a.get("type") == "native"
-                     else _expand_app_url(a.get("url") or "", nas)
-                     for a in live_catalog]
-        slots = plan_home_slots(conf.get("home") or [], live_catalog,
-                                MAX_HOME_TILES)
-        self._home_slots = slots
-        for i, btn in enumerate(self.tile_btns):
-            self._paint_home_slot(btn, i, slots[i] if i < len(slots) else None)
-            btn.show()
-        # 「全部应用」页整页重建（它不在屏幕上，重绘无风险）
+        self._sync_plugin_host(live_catalog)
+        self.urls = [_app_entry_url(a, nas) for a in live_catalog]
+        # 20 格版式里加一个应用就可能挪动整排、插件还会改自己的格子数——没有
+        # 「就地改属性」这回事，一律重建（首页在屏幕上时走 _swap_home，不闪）。
         was_list = self.stack.currentWidget() is self.listpage
-        self.stack.removeWidget(self.listpage)
-        self.listpage.deleteLater()
+        if was_list:
+            old_home = getattr(self, "home", None)
+            self._build_home(conf, nas)
+            if old_home is not None and old_home is not self.home:
+                self.stack.removeWidget(old_home)
+                old_home.deleteLater()
+        else:
+            self._swap_home(conf, nas)
+        old_list = getattr(self, "listpage", None)
         self._build_listpage(conf)
+        if old_list is not None and old_list is not self.listpage:
+            self.stack.removeWidget(old_list)
+            old_list.deleteLater()
         if was_list:
             self.stack.setCurrentWidget(self.listpage)
             if self.list_btns:
                 self.list_btns[0].setFocus()
-        if self.stack.currentWidget() is self.home:
-            # 就地改控件后窗口不会重绘（旧帧留在屏上）。原来靠「切到列表页再
-            # 切回来」触发重排——那会让「全部应用」闪一下。改成换一个新的主页
-            # 控件：新控件首次显示必然整页重绘，且全程不显示列表页。
-            self._swap_home(conf, nas)
-            self._repaint_flip()
+        del old_catalog
 
     # ---- 相册免登录（隐藏页面 + CDP 读 cookie）
     # ALBUM_CRED_FILE 在 __init__ 里按会话用户家目录赋值
@@ -10274,7 +11091,14 @@ class MainWindow(QMainWindow):
         mirror 文件 /usr/local/share/fnos-tv/tv_apps.json）。
         """
         out = []
-        for p in [TV_CONF] + list(TV_CONF_CANDIDATES):
+        paths = [TV_CONF] + list(TV_CONF_CANDIDATES)
+        # 插件注册表也要看：面板装/升级/停用插件只改 plugins.json，不看这个
+        # 文件的话，装完新版本桌面还在跑旧进程（2.6.3 真机踩到）。
+        if plugin_registry is not None:
+            paths.append(getattr(plugin_registry, "REGISTRY", ""))
+        for p in paths:
+            if not p:
+                continue
             try:
                 st = os.stat(p)
             except OSError:
@@ -10660,11 +11484,21 @@ def restart_audio_server():
     真机踩坑（2026-11-07）：pulseaudio 进程活着，但 /run/user/<uid>/pulse/native
     被系统重建 runtime 目录时删掉了，于是所有 pactl 调用都是 Connection refused，
     遥控器音量键怎么按都没反应（读回来永远是 0）。
+
+    真机第二课（2026-12-10）：这段以前 `pkill -9 -x pulseaudio` 不带用户范围，
+    以 root 跑一次（调试探针用 root 起过启动器）就把普通用户那条声音服务器
+    一起打死了，而且顺手在 root 名下又起了一条 —— 两条抢声卡，用户那条的
+    HDMI sink 没建出来，整台电视静音，默认输出还落到平台蜂鸣器上。
+    所以：只杀自己这个用户的，root 一律不碰（root 下没有该服务的会话）。
     """
     try:
         uid = os.getuid()
+        if uid == 0:
+            print("[tv] 以 root 运行，不重启 PulseAudio（声音服务器属于会话用户）",
+                  flush=True)
+            return False
         rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % uid
-        subprocess.run(["pkill", "-9", "-x", "pulseaudio"],
+        subprocess.run(["pkill", "-9", "-u", str(uid), "-x", "pulseaudio"],
                        capture_output=True, timeout=5)
         time.sleep(0.5)
         for name in ("pulse/native", "pulse/pid"):
@@ -10795,6 +11629,32 @@ PROFILE_LOCK_SEC = 4.0
 _JACK_CACHE = {}          # alsa_idx -> 上一次采信过的插孔状态
 _PROFILE_LOCK_UNTIL = 0.0
 
+# 插孔读数怎么算「插着」：按 codec 当下的开关读，不再攒历史。
+#
+# 上一版为了躲开「Line Out 常年报 on」的误判，要求「本会话里先见过稳定没插、
+# 之后才插上」才算人插的。真机 2026-12-10（laomi，迷你主机，只有一路耳机孔，
+# 音响常年插着）证明这条路是死的：开机就是插着的状态，那个「先没插」永远等
+# 不到，规则一次都不触发 —— 息屏 HDMI sink 消失才落到 3.5（有声音），一亮屏
+# HDMI 回来按优先级把默认输出抢走（没声音），回声消除的参考信号跟着来回重建，
+# 语音唤醒一起时灵时不灵。
+#
+# 现在只认「准的那个插孔开关」：ALC222 上 `Front Headphone Jack` 真反映插拔
+# （插着 on、拔掉 off），`Line Out Jack` / `Speaker Phantom Jack` 不可信，
+# 这条甄别在 _analog_jack_switches() 里做；settle 防抖仍保留，用来吃掉开机
+# 那一两拍 codec 初始化时的抖动。
+_JACK_CACHE = {}          # alsa_idx -> 上一次采信过的插孔状态
+_PROFILE_LOCK_UNTIL = 0.0
+
+# 「profile 说这条输出在，但 sink 根本没建出来」的重建记账。
+# 真机踩到（2026-12-10，laomi）：开机那一下两张 pulseaudio 抢设备，用户会话
+# 这条把声卡挂上了 output:hdmi-stereo 却没能把 sink 建出来 —— 于是默认输出
+# 落到平台蜂鸣器上，整台电视没声音，而 profile 读起来完全正常，30 秒巡检也
+# 觉得「已经是 HDMI 了，不用动」。所以这里必须按「sink 在不在」判，不能按
+# profile 判；重建有次数上限，避免拔线时每 30 秒拆装一次声卡。
+SINK_REBUILD_MIN_SEC = 60.0   # 两次重建之间至少隔这么久
+SINK_REBUILD_MAX = 3          # 连续失败这么多次就只写一行日志，不再试
+_SINK_REBUILD = {}            # card 名 -> (上次重建时间, 连续失败次数)
+
 # 「刚还在播」的容忍时长（秒）：起播/切集那一下 sink-inputs 会短暂为空。
 PLAY_GUARD_SEC = 5.0
 _LAST_PLAY_AT = 0.0
@@ -10861,6 +11721,19 @@ def _analog_jack_plugged(alsa_idx, settle=True):
     return now
 
 
+def _jack_user_wants_analog():
+    """3.5mm 上现在有没有东西（以最近一次采信的读数为准）。
+
+    v2.7.13 改：以前这里要求「本会话里先见过没插、之后才插上」才算人插的。
+    laomi 是迷你主机——只有一路耳机孔、一路麦克风孔，音响常年插在耳机孔上。
+    开机时就已经插着，永远凑不出「先 off 后 on」，于是插孔规则一次也没生效：
+    结果息屏时 HDMI sink 消失才落到 3.5（有声音），一亮屏 HDMI 一出现就把默认
+    抢回去（声音跑到显示器），回声消除的参考信号跟着来回重建，语音唤醒跟着
+    失灵。现在按读数算：咬着就有声音的那个孔优先，别让 HDMI 抢。
+    """
+    return any(_JACK_CACHE.values())
+
+
 def _profile_target(card, connected, playing="", jack=None):
     """这张声卡该用哪个 profile（空串 = 不用动）。
 
@@ -10906,6 +11779,75 @@ def _profile_target(card, connected, playing="", jack=None):
     return ""
 
 
+def _expected_sink(card_name, active_profile):
+    """这张卡按当前 profile 应该有的那条 sink 名（推不出来返回空串）。
+
+    PulseAudio 的命名是死的：声卡 `alsa_card.pci-0000_04_00.1` + profile
+    `output:hdmi-stereo` → 信宿 `alsa_output.pci-0000_04_00.1.hdmi-stereo`。
+    """
+    if not card_name or not active_profile or active_profile == "off":
+        return ""
+    if card_name.startswith("alsa_card."):
+        base = "alsa_output." + card_name[len("alsa_card."):]
+    else:
+        base = card_name
+    part = active_profile.split(":", 1)[-1]
+    if not part:
+        return ""
+    return "%s.%s" % (base, part)
+
+
+def _sink_missing(card_name, active_profile, sink_names):
+    want = _expected_sink(card_name, active_profile)
+    if not want:
+        return False
+    # echo-cancel 造出来的那条不算数：它挂在 master 上，master 没了它也会没。
+    if want in sink_names:
+        return False
+    return True
+
+
+def _rebuild_sink(card_name, active_profile, why):
+    """profile 对、sink 不在 → 拆一次再装回来，逼 PulseAudio 重建信宿。"""
+    last, fails = _SINK_REBUILD.get(card_name, (0.0, 0))
+    now = time.time()
+    if fails >= SINK_REBUILD_MAX:
+        return False
+    if now - last < SINK_REBUILD_MIN_SEC:
+        return False
+    _SINK_REBUILD[card_name] = (now, fails + 1)
+    env = dict(os.environ, LANG="C", LC_ALL="C")
+    try:
+        subprocess.run(["pactl", "set-card-profile", card_name, "off"],
+                       capture_output=True, text=True, timeout=5, env=env)
+        time.sleep(0.3)
+        r = subprocess.run(["pactl", "set-card-profile", card_name, active_profile],
+                           capture_output=True, text=True, timeout=5, env=env)
+        # set-card-profile 成功 ≠ sink 建出来了：模块加载是异步的，失败也只
+        # 写日志不回错误。所以必须回读一次「那条 sink 到底在不在」。
+        time.sleep(0.3)
+        out = subprocess.run(["pactl", "list", "short", "sinks"],
+                             capture_output=True, text=True, timeout=5,
+                             env=env).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    names = set()
+    for line in (out or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[1].strip():
+            names.add(parts[1].strip())
+    want = _expected_sink(card_name, active_profile)
+    if r.returncode == 0 and want and want in names:
+        _SINK_REBUILD.pop(card_name, None)
+        print("[tv] 声卡 %s 的 sink 没建出来（%s），已按 profile %s 重建"
+              % (card_name, why, active_profile), flush=True)
+        return True
+    print("[tv] 声卡 %s 的 sink 重建失败（%s）：profile=%s，sink 仍不在（%s）"
+          % (card_name, why, active_profile,
+             (r.stderr or r.stdout or "").strip()[:120]), flush=True)
+    return False
+
+
 def ensure_audio_profiles(verbose=False):
     """让每张声卡的 profile 跟 HDMI 实际插拔对上。
 
@@ -10914,21 +11856,33 @@ def ensure_audio_profiles(verbose=False):
     38668 高，PulseAudio 加载声卡时选的是模拟输出 → HDMI 那条 sink 没被创建
     → ensure_audio() 再怎么挑都只能看到模拟输出。后面板没插音箱，于是
     「电视桌面整个没声音」，而放测试音时 sink 还是 RUNNING，看着一切正常。
+
+    第二件事（2026-12-10 真机）：profile 已经是对的，但 sink 压根没建出来
+    —— 开机时两条 pulseaudio 抢声卡就是这个后果。所以除了「该不该切」，
+    还要查「切完之后那条 sink 到底在不在」，不在就拆装一次重建。
     """
     global _PROFILE_LOCK_UNTIL
     # 刚切完的静默期：插拔瞬间 jack 会抖，一次误读加一次立刻反向切换，
     # 用户听到的就是「声音自己来回跳」。静默期内一律不动。
     if time.time() < _PROFILE_LOCK_UNTIL:
         return 0
+    env = dict(os.environ, LANG="C", LC_ALL="C")
     try:
         text = subprocess.run(["pactl", "list", "cards"], capture_output=True,
-                              text=True, timeout=5,
-                              env=dict(os.environ, LANG="C", LC_ALL="C")).stdout
+                              text=True, timeout=5, env=env).stdout
+        sinks_out = subprocess.run(["pactl", "list", "short", "sinks"],
+                                   capture_output=True, text=True, timeout=5,
+                                   env=env).stdout
     except (OSError, subprocess.SubprocessError):
         return 0
     cards = _parse_cards(text)
     if not cards:
         return 0
+    sink_names = set()
+    for line in (sinks_out or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[1].strip():
+            sink_names.add(parts[1].strip())
     connected = _eld_connected_cards()
     playing = _audio_playing_sink() or _recently_playing()
     changed = 0
@@ -10937,21 +11891,35 @@ def ensure_audio_profiles(verbose=False):
         # 「日志写插着、实际按没插切的」这种自相矛盾的现场。
         jack = _analog_jack_plugged(card.get("alsa_card"))
         target = _profile_target(card, connected, playing, jack=jack)
-        if not target:
+        if target:
+            r = subprocess.run(["pactl", "set-card-profile", name, target],
+                               capture_output=True, text=True, timeout=5, env=env)
+            if r.returncode == 0:
+                changed += 1
+                _PROFILE_LOCK_UNTIL = time.time() + PROFILE_LOCK_SEC
+                # 音频被"抢走"是用户唯一能直接听出来的故障，切换必须留日志，
+                # 不能只在启动时 verbose 打印 —— 否则事后查起来一片空白。
+                if target == ANALOG_PROFILE:
+                    why = "3.5mm 插着音箱/耳机" if jack else "HDMI 已拔掉"
+                else:
+                    why = "HDMI 已接显示器"
+                print("[tv] 声卡 %s profile：%s -> %s（%s）"
+                      % (name, card.get("active") or "?", target, why), flush=True)
             continue
-        r = subprocess.run(["pactl", "set-card-profile", name, target],
-                           capture_output=True, text=True, timeout=5)
-        if r.returncode == 0:
-            changed += 1
-            _PROFILE_LOCK_UNTIL = time.time() + PROFILE_LOCK_SEC
-            # 音频被"抢走"是用户唯一能直接听出来的故障，切换必须留日志，
-            # 不能只在启动时 verbose 打印 —— 否则事后查起来一片空白。
-            if target == ANALOG_PROFILE:
-                why = "3.5mm 插着音箱/耳机" if jack else "HDMI 已拔掉"
-            else:
-                why = "HDMI 已接显示器"
-            print("[tv] 声卡 %s profile：%s -> %s（%s）"
-                  % (name, card.get("active") or "?", target, why), flush=True)
+        # 没要切，但这个 profile 对应的 sink 可能根本不存在（见函数注释）。
+        active = card.get("active") or ""
+        if _sink_missing(name, active, sink_names):
+            idx = card.get("alsa_card")
+            # 只在「这条输出真的有东西接」时重建：HDMI 拔了却还挂着 hdmi
+            # profile 是另一种情况，交给上面的切换逻辑，别在这里反复拆装。
+            if idx in connected and "hdmi" in active:
+                if _rebuild_sink(name, active, "HDMI 接着但没有 hdmi sink"):
+                    changed += 1
+                    _PROFILE_LOCK_UNTIL = time.time() + PROFILE_LOCK_SEC
+            elif jack and "analog" in active:
+                if _rebuild_sink(name, active, "3.5mm 插着但没有模拟 sink"):
+                    changed += 1
+                    _PROFILE_LOCK_UNTIL = time.time() + PROFILE_LOCK_SEC
     return changed
 
 
@@ -11070,14 +12038,20 @@ def _recently_playing():
 
 
 def _is_junk_sink(name):
-    """机箱蜂鸣器之类的伪输出。
+    """机箱蜂鸣器之类的伪输出，以及回声消除自己造出来的那条。
 
     PulseAudio 会把 chipset 的 pcspkr 也注册成一条 sink（platform-pcspkr），
     它"永远可用、永远不会静音"，一旦被当成默认输出，声音就进了主板小喇叭，
     HDMI / 模拟口全都听不到——而这恰恰是"看着一切正常但没声音"的经典现场。
+
+    `…echo-cancel` 那条是 module-echo-cancel 的副产物（给录音当参考信号的），
+    不是给人听的输出。把它选成默认，声音会绕一圈 AEC 再出来，而且下一次
+    巡检又会在「真 sink」和「它」之间来回切 —— 真机（2026-12-10）日志里
+    那串 pcspkr ↔ pcspkr.echo-cancel 的来回切换就是它。
     """
     n = name.lower()
-    return "pcspkr" in n or "snd_pcsp" in n or n.endswith(".beep")
+    return ("pcspkr" in n or "snd_pcsp" in n or n.endswith(".beep")
+            or n.endswith(".echo-cancel"))
 
 
 def _port_available(sink):
@@ -11207,6 +12181,14 @@ def ensure_audio(verbose=False):
         real = {n: i for n, i in sinks.items() if not _is_junk_sink(n)}
         if real:
             sinks = real
+        elif sinks:
+            # 只剩蜂鸣器这一类假输出，说明真声卡压根没建出 sink（见
+            # ensure_audio_profiles）。这时候把默认输出设成蜂鸣器，等于把
+            # 「没有声音」钉死在这台机器上，下次开机也照抄这份默认值 ——
+            # 真机（2026-12-10）就是这么把电视弄哑的，宁可不动。
+            print("[tv] 只有蜂鸣器一类的假输出，暂不改默认输出（等声卡 sink 建出来）",
+                  flush=True)
+            return
         if not sinks:
             return
         try:
@@ -11221,14 +12203,29 @@ def ensure_audio(verbose=False):
         # 就是插上音响后声音还在电视上，插孔那条规则永远轮不到执行。
         analog_sink = next((n for n in sinks if "analog" in n.lower()), "")
         jack = _analog_jack_state() if analog_sink else None
-        jack_wins = bool(jack) and bool(analog_sink) and _port_available(sinks[analog_sink])
+        # 3.5mm 插着东西就赢过 HDMI，而且**不看历史**：这台迷你主机只有一路
+        # 耳机孔，音响常年插着，开机读数就是 on。以前要求「先见过没插、后来
+        # 才插上」，等于这条规则永远不触发 —— 息屏时 HDMI sink 消失才落到
+        # 3.5，一亮屏又被 HDMI 抢走（2026-12-10 真机原话：息屏有声、亮屏被抢）。
+        # 读数「正在翻转」（None）时也算赢：宁可这一轮留在 3.5，等下一轮巡检
+        # 确认，也不要开机那一拍就把声音交给显示器（真机日志里那条
+        # `(无) -> hdmi-stereo（jack=None）` 就是它）。
+        jack_wins = (jack is not False and bool(analog_sink)
+                     and _port_available(sinks[analog_sink]))
         if jack_wins:
             target = analog_sink
         elif playing and playing in sinks:
             target = playing
         elif cur in sinks and _port_available(sinks[cur]):
-            target = cur
+            hdmi_sink = next((n for n in sinks if "hdmi" in n.lower()), "")
+            if "analog" in cur and hdmi_sink and not jack_wins:
+                # 默认输出停在空着的模拟口上（上一次误判留下的）：HDMI 那头
+                # 有 sink 就说明接着显示器，让回去。否则电视会一直哑着。
+                target = hdmi_sink
+            else:
+                target = cur
         else:
+            # 兜底也按「HDMI 有 ELD 就优先」，别让优先级数字把电视让给空孔。
             target = _best_sink_by_priority(sinks)
 
         if not target:
@@ -11236,12 +12233,16 @@ def ensure_audio(verbose=False):
         if target != cur:
             subprocess.run(["pactl", "set-default-sink", target],
                            capture_output=True, timeout=5)
-            moved = _move_sink_inputs(target, sinks) if jack_wins else 0
+            # 切到 3.5 时把正在响的流一起搬过去：只改默认输出的话，已经从
+            # HDMI 起播的那条流还挂在 HDMI 上 —— 用户看到默认换了、声音却没回来。
+            moved = _move_sink_inputs(target, sinks) if "analog" in target.lower() else 0
             # 音频被"抢走/挪走"是用户唯一能直接听出来的故障，一律留日志
-            print("[tv] 音频输出切换：%s -> %s（%s%s）"
+            print("[tv] 音频输出切换：%s -> %s（%s%s；jack=%s）"
                   % (cur or "(无)", target,
                      "3.5mm 插着音箱/耳机" if jack_wins else "按优先级选可用输出",
-                     ("，搬走 %d 条流" % moved) if moved else ""), flush=True)
+                     ("，搬走 %d 条流" % moved) if moved else "",
+                     jack),
+                  flush=True)
         # 只在静音/音量为 0 时补一个可听值，之后交给用户自己调
         info = sinks.get(target) or {}
         if info.get("mute"):

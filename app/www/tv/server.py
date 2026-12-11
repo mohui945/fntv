@@ -147,6 +147,10 @@ def parse_m3u(text):
 
 
 class TVHandler(http.server.SimpleHTTPRequestHandler):
+    # 入向 socket 超时（FNTV-09 2026-12-10）。静态文件都是整块 send，
+    # 30 秒只约束"建了连接不吭声"的那种。
+    timeout = 30
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=TV_STATIC_DIR, **kwargs)
 
@@ -246,8 +250,15 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
             super().log_message(format, *args)
 
 
+class TVServer(socketserver.ThreadingTCPServer):
+    """线程版 TCP 服务：线程设为 daemon，窗口关掉就跟着退出（FNTV-09）。"""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
 if __name__ == "__main__":
     os.chdir(TV_STATIC_DIR)
-    with socketserver.ThreadingTCPServer((HOST, PORT), TVHandler) as httpd:
+    with TVServer((HOST, PORT), TVHandler) as httpd:
         print(f"fnos TV 服务器运行在 http://{HOST}:{PORT}")
         httpd.serve_forever()

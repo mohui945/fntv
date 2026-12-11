@@ -343,7 +343,11 @@ def match(text, catalog):
     if op in ("roam",) or op.startswith("page:"):
         q = ""                             # 固定动作不吃查询词
     elif not q:
-        op = "open"
+        # 只说了品类、没给具体名字（「播放音乐」「听点歌」）：这个应用声明了
+        # roam 就直接进漫游。以前这里一律退化成 open，用户说「播放音乐」看到
+        # 的只是应用被打开、然后停在那儿 —— 真机 2026-12-10 报的就是这个。
+        roam = app.get("voice", {}).get("roam") if isinstance(app, dict) else None
+        op = "roam" if isinstance(roam, dict) else "open"
     return {"action": "app", "app": str(app.get("name") or ""),
             "op": op, "query": q}
 

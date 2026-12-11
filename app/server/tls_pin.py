@@ -77,6 +77,20 @@ def insecure():
     return (os.environ.get("FNOS_TLS_INSECURE") or "") == "1"
 
 
+_INSECURE_WARNED = False
+
+
+def insecure():
+    global _INSECURE_WARNED
+    val = (os.environ.get("FNOS_TLS_INSECURE") or "") == "1"
+    if val and not _INSECURE_WARNED:
+        _INSECURE_WARNED = True
+        # 排障开关必须留痕：否则「证书被换了也不报错」这件事永远没人发现。
+        print("[tls] !!! FNOS_TLS_INSECURE=1：已跳过证书指纹校验，"
+              "仅限排障使用，用完请删除该环境变量", flush=True)
+    return val
+
+
 def make_context():
     """返回不做 CA 校验、由 verify() 负责指纹固定的 TLS 上下文。"""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -85,9 +99,21 @@ def make_context():
     return ctx
 
 
-def verify(host, der_cert):
-    """核对对端证书指纹：首次记录，之后必须一致。不一致抛 ssl.SSLError。"""
-    if insecure() or not der_cert:
+def verify(host, der_cert, strict=True):
+    """核对对端证书指纹：首次记录，之后必须一致。不一致抛 ssl.SSLError。
+
+    审计 FNTV-04（2026-12-10）：以前 `not der_cert` 直接 return —— 拿不到
+    对端证书就等于「校验通过」。HTTPS 走的是这条路径，所以按失败处理；
+    websocket 那条（取 ssl_object 受实现影响）用 strict=False 只告警。
+    """
+    if insecure():
+        return
+    if not der_cert:
+        if strict:
+            raise ssl.SSLError("拿不到对端证书，拒绝在未校验的连接上继续（%s）"
+                               % (host or "?"))
+        print("[tls] 取不到对端证书，无法校验指纹：%s" % (host or "?",),
+              flush=True)
         return
     fingerprint = hashlib.sha256(der_cert).hexdigest()
     key = (host or "").lower()
@@ -106,14 +132,14 @@ def verify(host, der_cert):
 
 
 def verify_websocket(ws, host):
-    """websockets 连接建立后校验对端证书；取不到证书时放行（保持兼容）。"""
+    """websockets 连接建立后校验对端证书；取不到证书只告警（保持兼容）。"""
     try:
         transport = getattr(ws, "transport", None)
         sslobj = transport.get_extra_info("ssl_object") if transport else None
         der = sslobj.getpeercert(binary_form=True) if sslobj else None
     except Exception:
         der = None
-    verify(host, der)
+    verify(host, der, strict=False)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):

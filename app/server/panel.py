@@ -14,6 +14,7 @@ import glob
 import grp
 import hashlib
 import hmac
+import html as _htmllib
 import ipaddress
 import json
 import os
@@ -58,6 +59,27 @@ except Exception as _vr_exc:                      # noqa: BLE001
     VOICE_REG_IMPORT_ERROR = repr(_vr_exc)
 else:
     VOICE_REG_IMPORT_ERROR = ""
+
+# 插件清单/注册表（同目录 fnos_tv_plugin.py）：面板「插件」页直接读写
+# plugins.json，安装/卸载走 /usr/local/bin/fnos-tv-plugin。模块缺失时面板
+# 照常启动，插件页显示不可用——绝不因为一个可选能力挡住整块面板。
+try:
+    import fnos_tv_plugin as tv_plugin
+except Exception as _tp_exc:                      # noqa: BLE001
+    tv_plugin = None
+    PLUGIN_IMPORT_ERROR = repr(_tp_exc)
+else:
+    PLUGIN_IMPORT_ERROR = ""
+
+# 首页 5×4 网格的落位算法（同目录 tv_home_grid.py）：和启动器共用一份，
+# 面板拖动的预览位置才和电视上画的一致。它不依赖 PyQt。
+try:
+    import tv_home_grid as home_grid
+except Exception as _hg_exc:                      # noqa: BLE001
+    home_grid = None
+    HOME_GRID_IMPORT_ERROR = repr(_hg_exc)
+else:
+    HOME_GRID_IMPORT_ERROR = ""
 
 # AI 助手（同目录 ai_bridge.py）：走用户自己填的 OpenAI 兼容接口，不再依赖
 # 本机的豆包 CLI。模块缺失时面板照常启动，只是「AI 助手」卡片显示不可用。
@@ -134,10 +156,23 @@ def _path_prefix():
     return os.environ.get("FNOS_TV_PATH_PREFIX", "").rstrip("/")
 
 
+# 前缀劫持脚本。以前只补 fetch/XHR/EventSource，漏了两条路，而这正是
+# 「设了面板密码就进不去」的真凶（2026-12-10 真机复现）：
+#   1) <form action="/login"> 是浏览器自己发的整页 POST，不走 fetch。
+#      页面虽然挂在 /app/fnos-desktop/ 下，POST 却打到站根 /login ——
+#      统一网关（nginx）对站根的 POST 直接回 405 Not Allowed，于是密码
+#      一设就只剩一张 405 白页。设密码之前根本没有这次 POST（空密码直接
+#      放行），所以这个坑一直没暴露。
+#   2) 401 分支里的 location.href=(window._ftvP||function(u){return u})('/login') 同理，是站根 URL，跳出前缀。
+#      这类赋值拦不住（location.href 不能改写），所以改成调本脚本暴露的
+#      _ftvP() 补前缀，见下面 JS。
+# 现在：form 的 action、a 的 href 在 DOMContentLoaded 时统一补前缀，
+# _ftvP() 给内联脚本用。P 为空（局域网直连 18620）时全是空操作。
 _PFX_JS = (
     "<script>(function(){var P=\"%s\";"
     "function fix(u){if(typeof u!=='string')return u;"
     "if(u.charAt(0)!=='/'||u===P||u.indexOf(P+'/')===0)return u;return P+u;}"
+    "window._ftvP=fix;"
     "var f=window.fetch;if(f){window.fetch=function(a,b){try{"
     "if(typeof a==='string')a=fix(a);}catch(e){}return f.call(this,a,b);};}"
     "var o=XMLHttpRequest.prototype.open;"
@@ -145,6 +180,11 @@ _PFX_JS = (
     "return o.call(this,m,u);};"
     "var es=window.EventSource;if(es){window.EventSource=function(u,c){return new es(fix(u),c);};"
     "window.EventSource.prototype=es.prototype;}"
+    "if(P){document.addEventListener('DOMContentLoaded',function(){"
+    "var i,fs=document.querySelectorAll('form[action]'),as=document.querySelectorAll('a[href]');"
+    "for(i=0;i<fs.length;i++){try{fs[i].setAttribute('action',fix(fs[i].getAttribute('action')));}catch(e){}}"
+    "for(i=0;i<as.length;i++){try{as[i].setAttribute('href',fix(as[i].getAttribute('href')));}catch(e){}}"
+    "});}"
     "})();</script>"
 )
 
@@ -301,6 +341,15 @@ TOKEN_TTL = 7 * 86400          # 7 天；与 Cookie Max-Age 保持一致
 _LOGIN_FAILS = {}
 _LOGIN_WINDOW = 60             # 秒
 _LOGIN_MAX_FAILS = 5
+# 默认面板凭据（2026-12-11 用户拍板，替代原「留空 = 局域网免密」语义）：
+#   安装完就有密码，账号 admin / 口令 123456789；首次登录强制改密，
+#   密码仍是默认值之前，除了改密接口以外一律不开门（不可绕过）。
+#   一旦设了非默认密码，访问不再限来源（内网 / 公网 / 反代都能登）。
+DEFAULT_PANEL_USER = "admin"
+DEFAULT_PANEL_PWD = "123456789"
+PWD_MIN_LEN = 8
+
+_LOGIN_MAX_KEYS = 4096         # 字典键上限（见 _login_prune）
 _LOGIN_LOCK = threading.Lock()
 
 
@@ -323,13 +372,42 @@ def _login_key(ip):
     return str(ip)
 
 
+def _login_prune(now, reserve=0):
+    """回收登录失败表（审计 FNTV-11 2026-12-10）。
+
+    以前窗口过期只是把 fails 剪成空列表，键一直留着：每个失败过一次的源
+    IP 都永久占一个键，字典无界增长。现在窗口外的空键直接摘掉；键数超过
+    上限时按「最近一次失败时间」从旧到新淘汰，保证内存有硬顶。
+
+    reserve=1 用于"马上还要插入一个新键"的调用方（_login_note），
+    否则淘汰到 MAX 再 append 就成了 MAX+1。
+    调用方必须已持有 _LOGIN_LOCK。
+    """
+    for key in list(_LOGIN_FAILS):
+        fails = [t for t in _LOGIN_FAILS[key] if now - t < _LOGIN_WINDOW]
+        if fails:
+            _LOGIN_FAILS[key] = fails
+        else:
+            _LOGIN_FAILS.pop(key, None)
+    extra = len(_LOGIN_FAILS) - (_LOGIN_MAX_KEYS - reserve)
+    if extra > 0:
+        oldest = sorted(_LOGIN_FAILS.items(),
+                        key=lambda kv: max(kv[1] or [0.0]))[:extra]
+        for key, _ in oldest:
+            _LOGIN_FAILS.pop(key, None)
+
+
 def _login_locked(ip):
     """返回 True 表示该 IP（IPv6 按 /64）已被临时锁定。"""
     ip = _login_key(ip)
     now = time.time()
     with _LOGIN_LOCK:
-        fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_WINDOW]
-        _LOGIN_FAILS[ip] = fails
+        _login_prune(now)
+        fails = _LOGIN_FAILS.get(ip, [])
+        if not fails:
+            # 空列表不写回：否则每查一次就重建一个永不删除的键。
+            _LOGIN_FAILS.pop(ip, None)
+            return False
         return len(fails) >= _LOGIN_MAX_FAILS
 
 
@@ -340,7 +418,8 @@ def _login_note(ip, ok):
         if ok:
             _LOGIN_FAILS.pop(ip, None)
             return
-        fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_WINDOW]
+        _login_prune(now, reserve=0 if ip in _LOGIN_FAILS else 1)
+        fails = _LOGIN_FAILS.get(ip, [])
         fails.append(now)
         _LOGIN_FAILS[ip] = fails
 
@@ -378,6 +457,23 @@ def _host_port(value, scheme="http"):
     return (hostname, port)
 
 
+def _host_port_explicit(value):
+    """把 `host:port` / Origin 解成 (hostname, 显式端口)；端口没写就是 None。
+
+    和 _host_port 的区别：这里不替 http/https 补 80/443。浏览器发的 Origin
+    一定带端口（https://nas:5667），而反向代理常把 Host 改写成 `$host`——
+    nginx 的 $host 只有主机名、端口被摘掉。补默认端口会让两边永远不等。
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ("", None)
+    parsed = urlparse(raw if "://" in raw else "//" + raw)
+    try:
+        return ((parsed.hostname or "").lower(), parsed.port)
+    except ValueError:
+        return ("", None)
+
+
 def _same_site(origin, host, scheme="http"):
     if not origin or not host:
         return False
@@ -388,18 +484,30 @@ def _same_site(origin, host, scheme="http"):
             # 畸形 Origin（如 "http://[::1" 括号不配对）解析不了：当成不同源，
             # 不能让它抛到请求处理里变成 500——那条路径只该给出「拒」。
             return False
-    oh, op = _host_port(origin, scheme)
-    hh, hp = _host_port(host, scheme)
-    return bool(oh) and oh == hh and op == hp
+    oh, op = _host_port_explicit(origin)
+    hh, hp = _host_port_explicit(host)
+    if not oh or oh != hh:
+        return False
+    # 主机名一致就够：有一边没写端口（典型是反代摘掉了端口）时，
+    # 没法比端口，硬比会把同源登录判成跨站。跨站页面拿不到同一个主机名。
+    if op is None or hp is None:
+        return True
+    return op == hp
 
 
-def _cross_site(origin, host, forwarded_host="", remote_addr="", sec_fetch_site=""):
+def _cross_site(origin, host, forwarded_host="", remote_addr="", sec_fetch_site="",
+               allow_opaque_origin=False):
     """带 Origin 的请求是否不可信（跨站 POST 的第一道闸）。
 
     判定规则：**只要带了 Origin，就必须验得过；验不过就拒。**
       - Origin 缺失 → 不是浏览器发起的跨站请求（curl / 脚本），这里不拦，
         由 Content-Type 那道闸兜（跨站浏览器请求必带 Origin，跑不掉）；
-      - Origin 为 "null"（沙箱 iframe、data: 页面）→ 没有可比对的 host，拒；
+      - Origin 为 "null"（沙箱 iframe、data: 页面）→ 没有可比对的 host，默认拒；
+        唯一例外是登录表单（allow_opaque_origin=True）：飞牛桌面客户端的
+        app 窗口把面板页面装在不透明源的壳里，表单 POST 一律带 Origin: null，
+        真机日志实测 Origin='null' Host='100.66.1.4'。而登录 CSRF 本身没有
+        可利用价值（要拿到 cookie 得先知道密码），后续每个 /api/* 仍然要过
+        Origin 与 Content-Type 两道闸；
       - Origin 的 host:port 与 Host 不一致 → 默认拒；
       - 反向代理场景：上游代理常把 Host 改写成 127.0.0.1:18620，但浏览器
         Origin 仍是外部域名。只有「连接到本机回环地址」且代理明确给出
@@ -408,6 +516,9 @@ def _cross_site(origin, host, forwarded_host="", remote_addr="", sec_fetch_site=
     """
     origin = (origin or "").strip()
     if not origin:
+        return False
+    if origin.lower() == "null" and allow_opaque_origin:
+        # 只给登录表单开口子，别的路径照旧按跨站拒（见上面第 3 条）。
         return False
     if not host:
         return True
@@ -557,6 +668,11 @@ export PATH="/usr/local/bin:/usr/bin:/bin"
 export PYTHONUNBUFFERED=1
 
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+# FNTV-12：这个日志以前只 append 不轮转，崩溃重启时会一路涨。
+# 超过 4MB 就滚一份（保留上一份），启动时不至于把根分区吃掉。
+if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 4194304 ]; then
+    mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+fi
 {
     echo "=== $(date '+%F %T') 启动 entry=$ENTRY"
     echo "    uid=$(id -u) user=$(id -un) cwd=$(pwd) args=$*"
@@ -1806,6 +1922,7 @@ def install_bundle_debs():
                        "dpkg", "-i"] + debs, timeout=7200)
     else:
         rc, out = run(["dpkg", "-i"] + debs, timeout=3600)
+    _rotate_if_big(LOG_PATH)
     with open(LOG_PATH, "a", encoding="utf-8") as fh:
         fh.write(out)
     if rc != 0:
@@ -1817,6 +1934,7 @@ def install_bundle_debs():
         out2 = ""
     else:
         rc2, out2 = run(["dpkg", "--configure", "-a"], timeout=1800)
+    _rotate_if_big(LOG_PATH)
     with open(LOG_PATH, "a", encoding="utf-8") as fh:
         fh.write(out2)
     if rc2 != 0:
@@ -1843,7 +1961,14 @@ DEFAULTS = {
     # 电视盒子不该让用户再去面板点一次「启动」。
     "autostart": "1",
     "stop_deps": "1",
-    "panel_pwd": "",
+    # 面板凭据：默认装上就有密码（见 DEFAULT_PANEL_PWD），首登必须改。
+    # panel_must_change=1 表示「还是默认口令 / 从没主动设过」——此状态下
+    # 面板只放行登录与改密两条路，主界面和所有 API 都不响应。
+    # 默认写 0：validate() 从 DEFAULTS 起步，若这里写 1，用户自己设了密码
+    # 也会被当成「没改过」永远锁在改密页。
+    "panel_user": DEFAULT_PANEL_USER,
+    "panel_pwd": DEFAULT_PANEL_PWD,
+    "panel_must_change": "0",
     "disabled_units": "",
     # 电视桌面所有应用共用的 NAS 账号（启动器用它登录并注入会话 cookie，
     # 相册代理也复用同一份凭据；不用在电视上敲键盘）
@@ -1859,10 +1984,37 @@ USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 # ---------------------------------------------------------------- 基础工具
 
+def _rotate_if_big(path, limit=2 * 1024 * 1024, keep=2):
+    """按大小轮转一个日志文件（审计 FNTV-12 2026-12-10）。
+
+    以前 install.log / install.stdout / 唤醒日志全是裸 open(...,"a") 追写，
+    全仓没有 RotatingFileHandler 也没有 logrotate，只能靠人记得清。NAS 的
+    根分区吃满了会出很讨厌的连锁故障，所以这几处统一加个"超限就滚一份"。
+    """
+    try:
+        if os.path.getsize(path) < limit:
+            return False
+    except OSError:
+        return False
+    try:
+        for i in range(keep, 0, -1):
+            src = path if i == 1 else "%s.%d" % (path, i - 1)
+            dst = "%s.%d" % (path, i)
+            if not os.path.exists(src):
+                continue
+            if os.path.exists(dst):
+                os.unlink(dst)
+            os.replace(src, dst)
+    except OSError:
+        return False
+    return True
+
+
 def log(msg):
     line = "[%s] %s" % (time.strftime("%F %T"), msg)
     try:
         os.makedirs(PKGVAR, exist_ok=True)
+        _rotate_if_big(LOG_PATH)
         with open(LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
     except OSError:
@@ -2230,6 +2382,50 @@ def write_conf(values):
         TOKENS.clear()
 
 
+def ensure_default_panel_cred():
+    """把「装上就有密码」这条语义落到磁盘（老配置补齐 / 首装写默认口令）。
+
+    只在缺字段时动：已经自己设过密码的人，升级不会被重置成默认口令。
+    2026-12-11 起面板不再支持「留空 = 免密」——空值就是默认口令 + 强制改密。
+
+    判「缺不缺」看的是配置文件里有没有这一行，而不是 read_conf 出来的值：
+    read_conf 从 DEFAULTS 起步，panel_user 默认就是 admin，只看值永远判成
+    「已经有了」，那一行就永远写不进文件（真机踩过：补完还是没落盘）。
+    """
+    try:
+        conf = read_conf()
+        keys = set()
+        try:
+            with open(CONF_PATH, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    keys.add(line.split("=", 1)[0].strip())
+        except OSError:
+            pass
+        cur_pwd = str(conf.get("panel_pwd") or "")
+        changed = False
+        if "panel_user" not in keys or not str(conf.get("panel_user") or "").strip():
+            conf["panel_user"] = DEFAULT_PANEL_USER
+            changed = True
+        if not cur_pwd:
+            conf["panel_pwd"] = DEFAULT_PANEL_PWD
+            conf["panel_must_change"] = "1"
+            changed = True
+        elif cur_pwd == DEFAULT_PANEL_PWD and \
+                norm_bool(conf.get("panel_must_change"), "0") != "1":
+            conf["panel_must_change"] = "1"
+            changed = True
+        if changed:
+            write_conf(conf)
+            log("面板凭据已补齐：账号 %s%s" % (
+                conf["panel_user"],
+                "，首次登录必须修改密码" if conf["panel_pwd"] == DEFAULT_PANEL_PWD else ""))
+    except Exception as exc:                      # noqa: BLE001
+        log("补齐面板默认凭据失败：%r" % (exc,))
+
+
 # ---------------------------------------------------------------- 回答语音
 # 面板只负责「选哪个音色」，合成与播放都在电视那头（启动器进程里有音频会话）。
 # 音色是微软 edge-tts 的 ShortName，真机用 list_voices 核对过都在线。
@@ -2273,21 +2469,20 @@ def tts_status_payload():
     return st
 
 
-def ctl_speak(text):
-    """让电视念一句试听：控制口归桌面用户所有，面板是 root 才连得上。"""
+def ctl_cmd(payload, timeout=3):
+    """给电视控制口发一条命令（面板是 root，能连桌面用户那条 socket）。"""
     user = str(read_conf().get("user") or "").strip() or detect_user()
     try:
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
         uid = os.getuid()
     path = "/tmp/fnos-tv-ctl-%d" % uid
-    payload = json.dumps({"t": "speak", "text": text}, ensure_ascii=False)
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(3)
+        sock.settimeout(timeout)
         sock.connect(path)
-        sock.sendall(payload.encode("utf-8"))
-        reply = sock.recv(4096).decode("utf-8", "ignore")
+        sock.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        reply = sock.recv(8192).decode("utf-8", "ignore")
         sock.close()
     except OSError as exc:
         return None, "连不上电视那头（%s）：桌面没在跑？" % (exc,)
@@ -2298,6 +2493,11 @@ def ctl_speak(text):
     if not data.get("ok"):
         return None, str(data.get("error") or "电视没有回应")
     return data, ""
+
+
+def ctl_speak(text):
+    """让电视念一句试听：控制口归桌面用户所有，面板是 root 才连得上。"""
+    return ctl_cmd({"t": "speak", "text": text})
 
 
 def validate(values):
@@ -2342,12 +2542,30 @@ def validate(values):
     for key in ("root_login", "audio", "autostart", "stop_deps"):
         conf[key] = norm_bool(conf[key], DEFAULTS[key])
 
+    # 面板账号：默认 admin。只当登录标识，不做权限分级，所以允许字母数字和
+    # 少量符号，长度受限，且不能含控制字符（会破坏逐行配置格式）。
+    user_val = str(conf.get("panel_user") or "").strip() or DEFAULT_PANEL_USER
+    if not re.match(r"^[A-Za-z0-9_.@-]{1,32}$", user_val):
+        return None, "面板账号不合法：只允许字母、数字和 _ . @ -，1～32 位"
+    conf["panel_user"] = user_val
+
     pwd_val = str(conf.get("panel_pwd") or "")
     if len(pwd_val) > 64:
         return None, "面板访问密码过长（最多 64 字符）"
     if re.search(r"[\r\n]", pwd_val):
         return None, "面板访问密码不能包含换行"
+    # 2026-12-11：不再允许「留空 = 免密」。空值（含老配置、CLI 传空串）
+    # 一律回落成默认口令，并把 must_change 打开——面板默认就是有密码的，
+    # 想空着进门只能先拿默认口令登录再改。
+    if not pwd_val:
+        pwd_val = DEFAULT_PANEL_PWD
+        conf["panel_must_change"] = "1"
     conf["panel_pwd"] = pwd_val
+    conf["panel_must_change"] = norm_bool(
+        conf.get("panel_must_change"), "0")
+    # 兜底：口令只要还是默认值，就必须改密，不允许把默认口令当成品长期用。
+    if pwd_val == DEFAULT_PANEL_PWD:
+        conf["panel_must_change"] = "1"
     return conf, None
 
 
@@ -2549,6 +2767,7 @@ def apt_install(packages):
         log("以下包已解包但未配置完成，先 dpkg --configure：%s" % " ".join(half))
         rc, out = run(["dpkg", "--configure", "--force-confdef",
                        "--force-confold"] + half, timeout=900)
+        _rotate_if_big(LOG_PATH)
         with open(LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(out)
         for p in packages:
@@ -2581,6 +2800,7 @@ def apt_install(packages):
     # 安装可能刚把文件补回来，缓存必须失效，否则后续校验会拿旧结果。
     for p in packages:
         _PKG_INTACT_CACHE.pop(p, None)
+    _rotate_if_big(LOG_PATH)
     with open(LOG_PATH, "a", encoding="utf-8") as fh:
         fh.write(out)
     if rc != 0 and "trying to overwrite" in out:
@@ -2598,6 +2818,7 @@ def apt_install(packages):
             rc, out = run(args + missing, timeout=3600)
             for p in packages:
                 _PKG_INTACT_CACHE.pop(p, None)
+            _rotate_if_big(LOG_PATH)
             with open(LOG_PATH, "a", encoding="utf-8") as fh:
                 fh.write(out)
     if rc != 0:
@@ -3362,10 +3583,59 @@ def ensure_user_files(user):
     log("已写入用户桌面环境变量：%s" % user)
 
 
+def ensure_root_audio_quiet():
+    """root 名下绝不该有 PulseAudio，有就收掉。
+
+    它只可能来自「以 root 跑了一个 pulse 客户端」——手工 `pactl`、调试用的
+    探针脚本。一旦起来就会去抢声卡：会话用户那条 daemon 于是建不出 HDMI
+    sink，默认输出落到平台蜂鸣器上，整台电视静音（真机 2026-12-10，就是拿
+    root 起了一次启动器，`restart_audio_server()` 顺手把用户那条打死了）。
+
+    两件事一起做：① 关掉 root 的 autospawn，以后不会再被「随手一个 pactl」
+    带出来；② 已经在跑的直接收掉，把声卡还给会话用户。用户自己的会话入口
+    是显式 `setsid pulseaudio` 起的，不依赖 autospawn，不受影响。
+    """
+    try:
+        path = "/root/.config/pulse"
+        if not os.path.isdir(path):
+            os.makedirs(path, exist_ok=True)
+        conf = os.path.join(path, "client.conf")
+        want = "# 由 fnos-desktop 生成：root 下不自动拉起 PulseAudio（会抢声卡）\nautospawn = no\n"
+        old = ""
+        try:
+            with open(conf, "r", encoding="utf-8") as f:
+                old = f.read()
+        except OSError:
+            pass
+        if old != want:
+            with open(conf, "w", encoding="utf-8") as f:
+                f.write(want)
+            log("已写 %s（root 不再自动拉起声音服务器）" % conf)
+    except OSError as e:
+        log("写 root 的 pulse 客户端配置失败：%s" % e)
+    killed = []
+    try:
+        out = subprocess.run(["pgrep", "-u", "0", "-x", "pulseaudio"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.split():
+            try:
+                os.kill(int(line), signal.SIGTERM)
+                killed.append(line)
+            except OSError:
+                pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if killed:
+        log("收掉 root 名下的 PulseAudio（pid %s）：它会抢走声卡，导致电视没声音"
+            % ", ".join(killed))
+    return True
+
+
 def ensure_audio(user):
     log("配置桌面声音 ...")
     if not apt_install(AUDIO_PKGS):
         return False
+    ensure_root_audio_quiet()
     ensure_audio_group(user)
     helper = (
         "#!/bin/sh\n"
@@ -3719,7 +3989,7 @@ Icon=video-display
 # 多屏/分辨率变化没人兜底；也不能 Exec=openbox-session——openbox 只会跑
 # XDG autostart，启动器不在其中（真机实测：登录后只有 openbox 没有 UI）。
 # 所以由本脚本把两者串起来：后台起启动器，exec openbox 管窗口。
-TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC=/usr/local/apps/@appcenter/fnos-desktop/www/album\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in server.py album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 清掉上次残留的后端进程：手动/异常退出时它们会继续占着端口，\n# 新会话启动再拉就会 bind: Address already in use。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\nsleep 1\n# 遥控代理：手机的按键/触控板/音量/语音/打开应用全走它（18690）。\n# 以前会话里根本没有这一步 —— 装完桌面看着正常，手机遥控却是死的，\n# 得手工 setsid 起，一重启又没了。跟桌面同生共死才对。\n# token 落在桌面用户 ~/.local/state/fnos-tv/remote-token，面板每次转发前现读。\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n(\n    while :; do\n        /usr/bin/python3 /usr/local/apps/@appcenter/fnos-desktop/server/tv_remote_agent.py --port 18690\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        cat > /tmp/fnos-tv-picom.conf <<\'PICOM\'\nbackend = "xrender";\nvsync = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config /tmp/fnos-tv-picom.conf >/dev/null 2>&1 &\n        sleep 0.4\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\nif [ -f "$RC" ]; then\n    exec openbox --config-file "$RC"\nfi\nexec openbox-session\n'
+TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC=/usr/local/apps/@appcenter/fnos-desktop/www/album\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in server.py album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 清掉上次残留的后端进程：手动/异常退出时它们会继续占着端口，\n# 新会话启动再拉就会 bind: Address already in use。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\nsleep 1\n# 遥控代理：手机的按键/触控板/音量/语音/打开应用全走它（18690）。\n# 以前会话里根本没有这一步 —— 装完桌面看着正常，手机遥控却是死的，\n# 得手工 setsid 起，一重启又没了。跟桌面同生共死才对。\n# token 落在桌面用户 ~/.local/state/fnos-tv/remote-token，面板每次转发前现读。\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n(\n    while :; do\n        /usr/bin/python3 /usr/local/apps/@appcenter/fnos-desktop/server/tv_remote_agent.py --port 18690\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        cat > /tmp/fnos-tv-picom.conf <<\'PICOM\'\n# xrender 是 CPU 合成：4K 一帧要搬整屏，桌面每秒重绘 15 次（宠物走动）时\n# 实测 GPU 有 21~27% 的采样卡在 100%、启动器吃 9~12% 单核；glx 同一场景\n# 只有 6.8% / 4.6%。老机器起不来 glx 会自动退 xrender（见下）。\nvsync = true;\n# 全屏 kiosk 窗口本来就没什么可合成的：不加这一句，宠物每走一帧 picom 都要\n# 重做一遍整屏 4K，实测 24fps 走动时 GPU 均值 35%；加上之后同一场景 11.6%。\n# 有 ARGB 浮层（语音/音量）时它会自动回到合成状态，浮层的真透明不受影响。\nunredir-if-possible = true;\nuse-damage = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config /tmp/fnos-tv-picom.conf --backend glx >>/tmp/fnos-tv-picom.log 2>&1 &\n        sleep 0.8\n        # glx 起不来（没 EGL 的老机器）退一档 xrender，再不行交给下面的 xcompmgr。\n        if ! pgrep -x picom >/dev/null 2>&1; then\n            setsid picom --config /tmp/fnos-tv-picom.conf --backend xrender >>/tmp/fnos-tv-picom.log 2>&1 &\n            sleep 0.6\n        fi\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\nif [ -f "$RC" ]; then\n    exec openbox --config-file "$RC"\nfi\nexec openbox-session\n'
 
 def ensure_tv_assets():
     """把随包发布的 TV 素材（背景图 / 入口图标）部署到 /usr/local/share。
@@ -4209,6 +4479,13 @@ SHIP_PATHS = [
     "/usr/local/bin/fnos-tv-voice-trigger",
     "/usr/local/bin/fnos-tv-voice-music.py",
     "/usr/local/bin/fnos_tv_voice_intent.py",
+    # 插件体系（清单/宿主/磁贴/SDK/安装 CLI）
+    "/usr/local/bin/fnos_tv_plugin.py",
+    "/usr/local/bin/fnos_tv_plugin_host.py",
+    "/usr/local/bin/fnos_tv_tile.py",
+    "/usr/local/bin/tv_home_grid.py",
+    "/usr/local/bin/fntv_plugin.py",
+    "/usr/local/bin/fnos-tv-plugin",
     # 三个本地后端（直播 / 相册 / 光鸭反代）
     "/usr/local/bin/fnos-tv-live",
     "/usr/local/bin/fnos-tv-album",
@@ -4223,6 +4500,8 @@ SHIP_PATHS = [
 
 # 系统级修复项：保留模式必须留（README 承诺「系统配置全部保留」），仅彻底卸载才删。
 SYS_PATHS = [
+    # 插件是用户数据：升级/保留式卸载都不能动，只有彻底卸载才清
+    "/var/lib/fnos-tv",
     LIGHTDM_DROPIN,
     LIGHTDM_OVERRIDE,
     XDG_PROFILE,
@@ -4526,6 +4805,15 @@ def ensure_tv_session():
         ("tv_voice_register.py", "fnos-tv-voice-register", 0o755),
         # 显示模式：解析 xrandr / 挑档位 / 读写 display.json，启动器与面板共用
         ("tv_display.py", "tv_display.py", 0o644),
+        # 插件体系：清单/注册表、进程宿主、磁贴渲染、作者 SDK、安装 CLI。
+        # 启动器按 import 名字加载前四个，所以文件名不能改。
+        ("fnos_tv_plugin.py", "fnos_tv_plugin.py", 0o644),
+        ("fnos_tv_plugin_host.py", "fnos_tv_plugin_host.py", 0o644),
+        ("fnos_tv_tile.py", "fnos_tv_tile.py", 0o644),
+        # 首页 5×4 网格的落位算法：启动器和面板共用（面板拖动预览要跟电视一致）
+        ("tv_home_grid.py", "tv_home_grid.py", 0o644),
+        ("fntv_plugin.py", "fntv_plugin.py", 0o644),
+        ("tv_plugin_register.py", "fnos-tv-plugin", 0o755),
     )
     for src_name, dst_name, mode in voice_files:
         src_path = os.path.join(APPDEST, "server", src_name)
@@ -4744,7 +5032,11 @@ DEFAULT_VOICE_DECLS = {
             "timeout": 30,
         },
         "roam": {
-            "words": ["随便放", "随便听", "随便来点", "放首歌", "来首歌", "来点音乐"],
+            # 「随机漫游」是应用首页那张绿卡的名字，用户照着念是常态；
+            # 早前只有「随便放/来首歌」六个词，说「随机漫游」根本进不去。
+            "words": ["随机漫游", "随机播放", "随机听", "漫游", "随便放",
+                      "随便听", "随便来点", "随便播", "放首歌", "来首歌",
+                      "来点音乐", "放点歌"],
             "run": "/usr/local/bin/fnos-tv-voice-music.py",
             "args": ["--roam"],
             "socket": "/tmp/fnos-tv-music-{uid}.sock",
@@ -4785,6 +5077,29 @@ def default_voice_decl(name):
         return json.loads(json.dumps(raw, ensure_ascii=False))
     return voice_registry.normalize_voice(
         json.loads(json.dumps(raw, ensure_ascii=False)), name)
+
+
+def _fill_voice_roam_words(voice, default_roam):
+    """把默认声明里 roam 的词表并进老声明（只增不减）。
+
+    「随机漫游」是音乐应用首页那张卡的名字，用户照着念是常态；2.7.13 才把它
+    和「随机播放/漫游」加进词表。清单里存的是安装当时的六个词，不合并的话
+    升级完用户说「随机漫游」还是只把应用打开。用户自己加的词保留在后面。
+    """
+    if not isinstance(voice, dict) or not isinstance(default_roam, dict):
+        return False
+    want = default_roam.get("words")
+    roam = voice.get("roam")
+    if not want or not isinstance(roam, dict):
+        return False                    # 用户明确没声明 roam，不凭空塞
+    have = roam.get("words")
+    if not isinstance(have, list):
+        have = []
+    added = [w for w in want if isinstance(w, str) and w and w not in have]
+    if not added:
+        return False
+    roam["words"] = have + added
+    return True
 
 
 def _fill_voice_play(voice, default_pages):
@@ -4838,6 +5153,9 @@ def ensure_voice_decls():
         # 缺 "play" 就永远开不了播（「播放我收藏的歌」只开页那半个毛病）。
         if _fill_voice_play(app.get("voice"), decl.get("pages") or {}):
             changed.append(name)
+        if _fill_voice_roam_words(app.get("voice"), decl.get("roam") or {}):
+            if name not in changed:
+                changed.append(name)
     if not changed:
         return False
     try:
@@ -6982,6 +7300,7 @@ def desktop_action_async(action):
     atomic_write(OPS_PATH, json.dumps(
         {"action": action, "running": True, "ok": False, "error": "",
          "ts": int(time.time())}, ensure_ascii=False))
+    _rotate_if_big(RAW_LOG_PATH, 16 * 1024 * 1024, 1)
     raw = open(RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
     proc = subprocess.Popen(
         [_python_exe(), os.path.abspath(__file__), "desktop-op", action],
@@ -7055,6 +7374,7 @@ def hw_action_async(action):
     atomic_write(HW_STATE_PATH, json.dumps(
         {"action": action, "running": True, "ok": False, "msg": "", "error": "",
          "ts": int(time.time())}, ensure_ascii=False))
+    _rotate_if_big(RAW_LOG_PATH, 16 * 1024 * 1024, 1)
     raw = open(RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
     proc = subprocess.Popen(
         [_python_exe(), os.path.abspath(__file__), "hw-op", action],
@@ -7136,6 +7456,7 @@ def start_install_async():
         return False, "已有安装任务在运行"
     os.makedirs(PKGVAR, exist_ok=True)
     # 子进程自己会把 log() 写进 LOG_PATH，这里只兜住未捕获异常，故单独一个文件
+    _rotate_if_big(RAW_LOG_PATH, 16 * 1024 * 1024, 1)
     rawfh = open(RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
     set_state("running", "已排队", 1)
     proc = subprocess.Popen(
@@ -7407,6 +7728,9 @@ def collect_status():
         "app": APP, "version": _detect_version(),
         "conf": redact_conf(conf),
         "panel_pwd_set": bool(conf.get("panel_pwd")),
+        "panel_must_change": bool(
+            norm_bool(conf.get("panel_must_change"), "0") == "1"
+            or (conf.get("panel_pwd") or "") in ("", DEFAULT_PANEL_PWD)),
         "de_label": DE_MAP[de][0] if de in DE_MAP else de,
         "de_ready": bool(de_ready),
         "de_session": bool(de_session),
@@ -7494,6 +7818,22 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 .tabs .tab.on{background:#2b7de9;color:#fff;border-color:#2b7de9}
 .card[data-tab]{display:none}
 .card[data-tab].on{display:block}
+
+/* 首页 5×4 网格（拖动摆放）：比例跟电视一样，拖完松手即存 */
+.ly-grid{position:relative;width:100%;max-width:720px;aspect-ratio:5/4;margin:10px 0 4px;
+  background:#0d1520;border:1px solid #2a3242;border-radius:14px;padding:8px;
+  box-sizing:border-box;user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
+.ly-cells{position:absolute;inset:8px;display:grid;grid-template-columns:repeat(5,1fr);
+  grid-template-rows:repeat(4,1fr);gap:4px}
+.ly-cell{background:rgba(255,255,255,.035);border:1px dashed rgba(255,255,255,.08);border-radius:9px}
+.ly-tile{position:absolute;box-sizing:border-box;padding:3px;cursor:grab;transition:left .12s,top .12s}
+.ly-tile.drag{cursor:grabbing;transition:none;z-index:5}
+.ly-in{width:100%;height:100%;border-radius:11px;background:#26313f;border:1px solid #3a4658;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+  font-size:12px;color:#dfe6f0;text-align:center;overflow:hidden;padding:4px;box-sizing:border-box}
+.ly-tile.plugin .ly-in{background:#1e2c3a;border-color:#3c6b86}
+.ly-in b{font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ly-in span{color:#8aa0b6;font-size:11px}
 </style></head><body>
 <h1>飞牛TV桌面</h1>
 <div class="sub">安装 / 卸载图形桌面，配置中文输入法与桌面声音，控制桌面启停与开机自启</div>
@@ -7502,6 +7842,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <button class="tab on" data-tab="basic">基础与桌面</button>
   <button class="tab" data-tab="media">影视TV</button>
   <button class="tab" data-tab="apps">应用 / 直播 / 语音</button>
+  <button class="tab" data-tab="plugins">插件</button>
   <button class="tab" data-tab="diag">诊断</button>
 </div>
 
@@ -7627,7 +7968,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row"><label>允许 root 登录</label><input type="checkbox" id="rootlogin"><span class="hint">不建议，仅排障时开启</span></div>
   <div class="row"><label>开机自启</label><input type="checkbox" id="autostart"></div>
   <div class="row"><label>依赖服务</label><input type="checkbox" id="stopdeps"><span class="hint">关闭桌面时一并停用「会把桌面拉起来」的服务（如 x11vnc 远程桌面）</span></div>
-  <div class="row"><label>面板密码</label><input type="password" id="pwd" placeholder="留空=局域网免密"></div>
+  <div class="row"><label>面板密码</label><input type="password" id="pwd" placeholder="留空=保持原密码"><span class="hint">登录账号固定 <code>admin</code>；首次安装默认密码 <code>123456789</code>，不改成别的就只开放改密页</span></div>
   <div class="row"><label>NAS 账号</label><input type="text" id="nasUser" placeholder="飞牛 NAS 登录用户名（所有应用共用）"></div>
   <div class="row"><label>NAS 密码</label><input type="password" id="nasPass" placeholder="留空=保持原密码"></div>
   <div class="row" id="nasStateRow" style="display:none">
@@ -7729,12 +8070,18 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
       <option value="stereo">立体声</option>
       <option value="5.1">5.1 声道</option>
     </select>
-    <label style="min-width:auto;margin-left:12px">音频直通</label>
+  </div>
+  <div class="row">
+    <label>电影音频直通</label>
     <select id="tvSpdif">
-      <option value="0">关（解码后输出）</option>
-      <option value="1">开（源码送功放）</option>
+      <option value="0">关（解码成 PCM 再输出）</option>
+      <option value="1">开（源码透传 / bitstream：AC3 · EAC3 · DTS · DTS-HD · TrueHD 原码送功放）</option>
     </select>
   </div>
+  <p class="hint">源码透传只在 HDMI 接功放或回音壁时才有意义：音频原码交给对方解码，
+  片源的 5.1 / 7.1 / 全景声才不会被压成两声道。走 3.5mm 模拟口或显示器自带喇叭时，
+  影视TV 会自己退回 PCM 输出（不会突然没声音），起播时右下角也会提示一句。
+  开启后从下一次起播开始生效，换片、重开「影视TV」都沿用这个设置。</p>
   <div class="row">
     <label>图像模式</label>
     <select id="tvImage">
@@ -7911,6 +8258,28 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div id="wakeMsg"></div>
 </div>
 
+<div class="card" data-tab="plugins">
+  <h2>桌面插件</h2>
+  <p class="hint">一个插件就是一个 <b>.py</b> 文件：开头一个 <b>PLUGIN = {...}</b> 说明自己叫什么、占几格，下面是干活用的代码（<code>from fntv_plugin import Plugin</code>）。
+  桌面只负责画格子——插件给「块」，桌面按同一套比例画。可以是一块带图标的应用，也可以是一块纯数据挂件（天气、仪表盘），甚至不带入口。
+  装插件：直接在这里上传那个 .py。装好后电视桌面 3 秒内自动出现，不用重启。</p>
+  <div class="row">
+    <label>安装插件</label>
+    <input type="file" id="plFile" accept=".py,.fntvp,.zip" style="width:auto">
+    <button id="plUpload">上传并安装</button>
+    <span class="hint">只用 Python 标准库；单文件上限 512KB（旧的 zip 包也还能装）</span>
+  </div>
+  <div id="plMsg"></div>
+
+  <h3 style="margin:18px 0 2px">首页布局</h3>
+  <p class="hint">屏幕等分成 20 格：横 4 排、竖 5 列。按住卡片拖到想要的位置，松手就存；<b>不能重叠、不能越界</b>，插件占几格由插件自己声明。
+  电视端 3 秒内跟随，不用重启。</p>
+  <div id="lyGrid" class="ly-grid"><div class="hint" style="padding:12px">读取中…</div></div>
+  <div id="lyMsg"></div>
+
+  <div id="plList" style="margin-top:14px"><div class="hint">读取中…</div></div>
+</div>
+
 <div class="card" data-tab="diag">
   <h2>诊断日志</h2>
   <div id="warn"></div>
@@ -7935,7 +8304,7 @@ function post(path,obj,cb){
   var x=new XMLHttpRequest();x.open('POST',path,true);
   x.setRequestHeader('Content-Type','application/json');
   x.onload=function(){var r={};try{r=JSON.parse(x.responseText);}catch(e){r={ok:false,error:'响应异常'};}
-    if(r.auth_required){location.href='/login';return;}
+    if(r.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
     cb&&cb(r);};
   x.send(JSON.stringify(obj||{}));
 }
@@ -7983,7 +8352,7 @@ function panelOnline(){
 function refresh(){
   fetch('/api/status',{credentials:'same-origin'}).then(function(r){
     return r.json();}).then(function(s){
-    if(s.auth_required){location.href='/login';return;}
+    if(s.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
     panelOnline();
     // 这一段整块兜住异常：以前只因为页面里少了一个元素（历史遗留的
     // 环境状态小字 curDe 早被模板删掉，JS 还在给它赋值），每次 /api/status
@@ -8003,7 +8372,7 @@ function refresh(){
     $('sess').textContent=(s.sessions&&s.sessions.length)?
       s.sessions.map(function(x){return x.user+' (uid '+x.uid+')';}).join('、'):'无图形会话';
     var w=[];
-    if(s.panel_pwd_set===false) w.push('未设置面板密码：本面板可开关桌面与改配置，局域网内任何人都能访问，建议在「应用设置 → 面板访问密码」中设置');
+    if(s.panel_must_change===true) w.push('面板仍在用安装时的默认密码（admin / 123456789），打开面板首页会要求先改密码');
     if(s.systemd_ok===false) w.push('系统管理接口(systemd)无响应，无法执行启停操作，请重启 NAS 恢复');
     if(s.stop_issue) w.push(s.stop_issue);
     if(!s.de_ready) w.push('所选桌面环境（'+s.de_label+'）尚未装齐');
@@ -8095,7 +8464,7 @@ function refresh(){
 function loadConf(){
   fetch('/api/config',{credentials:'same-origin'}).then(function(r){return r.json();})
   .then(function(c){
-    if(c.auth_required){location.href='/login';return;}
+    if(c.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
     $('user').value=c.user||'';
     $('audio').checked=c.audio==='1';$('rootlogin').checked=c.root_login==='1';
     $('autostart').checked=c.autostart==='1';
@@ -8554,6 +8923,145 @@ if($('dpSave')){
     });
   };
 }
+// ---------------- 插件 ----------------
+function plState(st){
+  var box=$('plList'); if(!box) return;
+  if(!st || !st.ok){
+    box.innerHTML='<div class="warn">'+(st&&st.error?esc(st.error):'插件不可用')+'</div>';
+    return;
+  }
+  var ps=st.plugins||[];
+  if(!ps.length){
+    box.innerHTML='<div class="hint">还没装插件。上传一个 .py（单文件插件）试试，或者先用官方示例「天气」。</div>';
+    return;
+  }
+  var html='<table style="width:100%;border-collapse:collapse">'+
+    '<tr><th align="left">插件</th><th align="left">版本</th><th align="left">磁贴</th><th align="left">状态</th><th align="left">操作</th></tr>';
+  ps.forEach(function(p){
+    var sz=(p.size&&p.size.length===2)?(p.size[0]+'×'+p.size[1]):'1×1';
+    // 宠物不占首页格子：别再显示「1×1 格」，不然面板看着像装了个坏磁贴
+    var tile=(p.kind==='pet')?'桌面宠物 · 不占格':(sz+' 格 · '+p.layout);
+    html+='<tr style="border-top:1px solid #2a3242">'+
+      '<td><b>'+esc(p.name)+'</b><br><span class="hint">'+esc(p.desc||p.id)+'</span></td>'+
+      '<td>'+esc(p.version||'-')+'</td>'+
+      '<td>'+esc(tile)+(p.has_pages?'<br><span class="hint">带页面</span>':'')+'</td>'+
+      '<td>'+(p.enabled?'已启用':'已停用')+'</td>'+
+      '<td><button class="ghost" data-pl="'+(p.enabled?'disable':'enable')+'" data-id="'+esc(p.id)+'">'+
+        (p.enabled?'停用':'启用')+'</button> '+
+        '<button class="ghost" data-pl="uninstall" data-id="'+esc(p.id)+'">卸载</button></td>'+
+      '</tr>';
+  });
+  html+='</table><p class="hint">停用=桌面不显示（数据保留）；卸载=删掉插件目录，数据默认保留。</p>';
+  box.innerHTML=html;
+  var bs=box.querySelectorAll('button[data-pl]');
+  for(var i=0;i<bs.length;i++){
+    bs[i].onclick=function(){
+      var act=this.getAttribute('data-pl'), id=this.getAttribute('data-id');
+      if(act==='uninstall' && !confirm('确定卸载 '+id+'？')) return;
+      msg('plMsg','正在'+({enable:'启用',disable:'停用',uninstall:'卸载'}[act]||act)+'…',true);
+      post('/api/tv-plugins',{action:act,id:id},function(r){
+        msg('plMsg', r.ok?('已'+({enable:'启用',disable:'停用',uninstall:'卸载'}[act]||act)):r.error, r.ok);
+        if(r.ok && r.state) plState(r.state); else loadPlugins();
+        if(r.ok) loadApps();
+      });
+    };
+  }
+}
+function loadPlugins(){
+  fetch('/api/tv-plugins',{credentials:'same-origin'}).then(function(r){return r.json();})
+    .then(function(d){ plState(d); }).catch(function(){});
+}
+if($('plUpload')){
+  $('plUpload').onclick=function(){
+    var f=$('plFile').files[0];
+    if(!f){ msg('plMsg','先选一个插件包',false); return; }
+    if(f.size>16*1024*1024){ msg('plMsg','包太大（上限 16MB）',false); return; }
+    msg('plMsg','上传中：'+f.name+'（'+Math.round(f.size/1024)+' KB）',true);
+    var ct=/\\.py$/i.test(f.name)?'application/octet-stream':'application/zip';
+    fetch('/api/tv-plugins/upload',{method:'POST',credentials:'same-origin',
+      headers:{'Content-Type':ct},body:f})
+      .then(function(r){return r.json();})
+      .then(function(r){
+        msg('plMsg', r.ok?('安装成功'+(r.output?('：'+r.output):'')):('安装失败：'+(r.error||'')), r.ok);
+        if(r.ok){ $('plFile').value=''; plState(r.state); loadApps(); }
+      })
+      .catch(function(e){ msg('plMsg','上传失败：'+e,false); });
+  };
+}
+
+// ---------------- 首页 5×4 网格：拖动摆位置 ----------------
+var LAYOUT=null;
+function lyRender(st){
+  var box=$('lyGrid'); if(!box) return;
+  LAYOUT=st||null;
+  if(!st||!st.ok){
+    box.innerHTML='<div class="hint" style="padding:12px">'+(st&&st.error?esc(st.error):'布局不可用')+'</div>';
+    return;
+  }
+  var cols=st.cols||5, rows=st.rows||4;
+  var html='<div class="ly-cells">';
+  for(var i=0;i<cols*rows;i++) html+='<div class="ly-cell"></div>';
+  html+='</div>';
+  box.innerHTML=html;
+  (st.items||[]).forEach(function(it){ box.appendChild(lyTile(it,cols,rows)); });
+}
+function lyTile(it,cols,rows){
+  var d=document.createElement('div');
+  d.className='ly-tile'+(it.type==='plugin'?' plugin':'');
+  d.setAttribute('data-key',it.key);
+  d.style.left=(it.pos[0]/cols*100)+'%';
+  d.style.top=(it.pos[1]/rows*100)+'%';
+  d.style.width=(it.size[0]/cols*100)+'%';
+  d.style.height=(it.size[1]/rows*100)+'%';
+  d.innerHTML='<div class="ly-in"><b>'+esc(it.name)+'</b><span>'+it.size[0]+'×'+it.size[1]+
+    (it.type==='plugin'?' 格 · 插件':' 格')+'</span></div>';
+  d.addEventListener('pointerdown',function(ev){ lyDrag(ev,d,it,cols,rows); });
+  return d;
+}
+function lyDrag(ev,tile,it,cols,rows){
+  if(ev.button!==undefined && ev.button!==0) return;
+  ev.preventDefault();
+  var box=$('lyGrid'), rect=box.getBoundingClientRect();
+  var startX=ev.clientX, startY=ev.clientY, moved=false;
+  var baseL=it.pos[0]/cols*100, baseT=it.pos[1]/rows*100;
+  tile.classList.add('drag');
+  try{ tile.setPointerCapture(ev.pointerId); }catch(e){}
+  function onMove(e){
+    if(Math.abs(e.clientX-startX)>3||Math.abs(e.clientY-startY)>3) moved=true;
+    tile.style.left=(baseL+(e.clientX-startX)/rect.width*100)+'%';
+    tile.style.top=(baseT+(e.clientY-startY)/rect.height*100)+'%';
+  }
+  function onUp(){
+    tile.removeEventListener('pointermove',onMove);
+    tile.removeEventListener('pointerup',onUp);
+    tile.removeEventListener('pointercancel',onUp);
+    tile.classList.remove('drag');
+    var px=parseFloat(tile.style.left)/100*cols, py=parseFloat(tile.style.top)/100*rows;
+    var nx=Math.max(0,Math.min(cols-it.size[0],Math.round(px)));
+    var ny=Math.max(0,Math.min(rows-it.size[1],Math.round(py)));
+    tile.style.left=(nx/cols*100)+'%'; tile.style.top=(ny/rows*100)+'%';
+    if(!moved || (nx===it.pos[0]&&ny===it.pos[1])) return;
+    msg('lyMsg','正在保存位置…',true);
+    post('/api/tv-layout',{key:it.key,pos:[nx,ny]},function(r){
+      if(r.ok){
+        msg('lyMsg','已保存：'+it.name+' → 第 '+(ny+1)+' 排 第 '+(nx+1)+' 列（电视 3 秒内跟随）',true);
+        lyRender(r.state);
+      }else{
+        msg('lyMsg',(r.error||'不能放在这里'),false);
+        lyRender(r.state||LAYOUT);      // 回滚成服务端的真实位置
+      }
+    });
+  }
+  tile.addEventListener('pointermove',onMove);
+  tile.addEventListener('pointerup',onUp);
+  tile.addEventListener('pointercancel',onUp);
+}
+function loadLayout(){
+  fetch('/api/tv-layout',{credentials:'same-origin'}).then(function(r){return r.json();})
+    .then(lyRender).catch(function(){});
+}
+loadLayout();
+
 loadLive();
 loadVoice();
 loadDisplay();
@@ -8576,7 +9084,7 @@ $('btnDiag').onclick=function(){
   $('diag').textContent='正在检测...';
   fetch('/api/login-diag',{credentials:'same-origin'}).then(function(r){return r.json();})
     .then(function(r){
-      if(r.auth_required){location.href='/login';return;}
+      if(r.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
       $('diag').textContent=(r.diag&&r.diag.length)?r.diag.join('\\n'):'未发现异常';
     }).catch(function(){$('diag').textContent='检测失败，请查看面板服务日志';});
   setTimeout(refresh,800);};
@@ -8652,7 +9160,7 @@ function hwAction(st){
 function hwLoad(force){
   fetch('/api/hw-drivers'+(force?'?force=1':''),{credentials:'same-origin'})
   .then(function(r){return r.json();}).then(function(d){
-    if(d.auth_required){location.href='/login';return;}
+    if(d.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
     if(d.available===false){msg('hwmsg',d.error||'驱动检测模块未加载',false);return;}
     if(!d.ok){msg('hwmsg',d.error||'检测失败',false);return;}
     hwRender(d.hw||{}); hwAction(d.action||{});
@@ -8693,7 +9201,7 @@ function aiPaint(){
 }
 function aiFill(d){
   if(!d) return;
-  if(d.auth_required){location.href='/login';return;}
+  if(d.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
   var b=$('aiSt'), note=$('aiNote');
   if(b){
     if(d.configured){
@@ -8990,23 +9498,6 @@ loadConf();refresh();setInterval(refresh,2000);
 
 # 空密码 + 非内网来源时的落地页。这里不能给登录表单：面板根本没有密码可对，
 # 表单提交也只会跳回本页，用户会卡在死循环里，所以直接说清原因和两条出路。
-NO_PASSWORD_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-<title>飞牛TV桌面 - 需要设置密码</title><style>
-body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
- background:#f5f6f8;font:14px/1.6 sans-serif}
-.box{background:#fff;border:1px solid #e3e5e8;border-radius:8px;padding:26px;width:380px}
-h1{font-size:17px;margin:0 0 12px}
-p{color:#555;font-size:13px;margin:8px 0}
-code{background:#f0f1f3;padding:1px 5px;border-radius:3px}
-</style></head><body><div class="box">
-<h1>面板未设密码，已拒绝这次外部访问</h1>
-<p>「飞牛TV桌面」面板在<strong>没设密码</strong>时只接受局域网内的访问。
-经飞牛统一网关（App / Web UI / FN Connect）进来的请求要先过 fnOS 管理员登录，
-所以那一跳是放行的；这里挡的是<strong>端口映射、反向代理</strong>这类绕过网关、
-直接打到 18620 的连接。</p>
-<p>要在这类直连场景下访问，请先在局域网内打开面板，在「设置 → 面板访问密码」里设一个密码。</p>
-<p>只想在电视上改设置的话，用电视端的「桌面面板」磁贴即可，那里走本机回环，不受影响。</p>
-</div></body></html>"""
 
 
 LOGIN_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -9015,16 +9506,109 @@ body{margin:0;height:100vh;display:flex;align-items:center;justify-content:cente
  background:#f5f6f8;font:14px/1.6 sans-serif}
 .box{background:#fff;border:1px solid #e3e5e8;border-radius:8px;padding:26px;width:320px}
 h1{font-size:17px;margin:0 0 16px}
-input{width:100%;padding:8px;border:1px solid #ccc;border-radius:4px;margin-bottom:12px}
+label{display:block;color:#666;font-size:12px;margin:0 0 4px}
+input{width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;margin-bottom:12px}
 button{width:100%;padding:9px;border:0;border-radius:4px;background:#2b7de9;color:#fff;cursor:pointer}
 p{color:#888;font-size:12px;margin:10px 0 0}
 </style></head><body><form class="box" method="post" action="/login">
-<h1>请输入面板访问密码</h1>
-<input type="password" name="p" placeholder="面板密码" autofocus>
+<h1>登录「飞牛TV桌面」面板</h1>
+<label>账号</label><input type="text" name="u" value="__USER__" autocomplete="username" autofocus>
+<label>密码</label><input type="password" name="p" placeholder="面板密码" autocomplete="current-password">
 <button type="submit">进入</button>
 <p id="e" style="color:#d9534f">__ERROR__</p>
-<p>密码由「飞牛TV桌面」的设置向导中的「面板访问密码」决定；留空则免密访问。</p>
+<p>首次安装默认账号 <code>admin</code>、密码 <code>123456789</code>，登录后必须改掉默认密码。</p>
 </form></body></html>"""
+
+
+# 首登强制改密页。刻意做成「除改密外没有任何出口」：没有跳过按钮、没有导航、
+# 浏览器后退也只会回到登录页（改密前 / 一律返回这一页）。后端还有一道守卫，
+# 未改密时所有 /api/* 与主界面都 403，改这一页的 DOM 也绕不过去。
+FORCE_PWD_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>飞牛TV桌面 - 必须先修改默认密码</title><style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+ background:#f5f6f8;font:14px/1.6 sans-serif}
+.box{background:#fff;border:1px solid #e3e5e8;border-radius:8px;padding:26px;width:360px}
+h1{font-size:17px;margin:0 0 8px}
+.tip{color:#8a6d3b;background:#fcf8e3;border:1px solid #faebcc;border-radius:4px;
+ padding:8px 10px;font-size:12px;margin:0 0 16px}
+label{display:block;color:#666;font-size:12px;margin:0 0 4px}
+input{width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;margin-bottom:12px}
+button{width:100%;padding:9px;border:0;border-radius:4px;background:#2b7de9;color:#fff;cursor:pointer}
+button[disabled]{background:#9bbef0}
+p.msg{font-size:12px;margin:10px 0 0;color:#d9534f;min-height:18px}
+</style></head><body><form class="box" id="f">
+<h1>请先修改默认密码</h1>
+<div class="tip">面板当前用的是安装时的默认密码（<code>123456789</code>）。
+为了避免把它带到公网上，改密之前面板只开放这一个页面。</div>
+<label>当前密码</label><input type="password" id="old" autocomplete="current-password" value="">
+<label>新密码（至少 8 位，不能是默认密码）</label><input type="password" id="new" autocomplete="new-password">
+<label>确认新密码</label><input type="password" id="new2" autocomplete="new-password">
+<button type="submit" id="b">保存并进入面板</button>
+<p class="msg" id="m"></p>
+</form><script>
+(function(){
+  var PFX="__PFX__";
+  var m=document.getElementById('m'),b=document.getElementById('b');
+  document.getElementById('f').addEventListener('submit',function(ev){
+    ev.preventDefault();
+    var o=document.getElementById('old').value,
+        n=document.getElementById('new').value,
+        n2=document.getElementById('new2').value;
+    if(!o){m.textContent='请输入当前密码';return;}
+    if(n.length<8){m.textContent='新密码至少 8 位';return;}
+    if(n==='123456789'){m.textContent='新密码不能还是默认密码';return;}
+    if(n!==n2){m.textContent='两次输入的新密码不一致';return;}
+    b.disabled=true;m.style.color='#888';m.textContent='正在保存…';
+    fetch(PFX+'/api/panel/change-password',{method:'POST',
+      credentials:'same-origin',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({old:o,new:n})})
+    .then(function(r){return r.json();})
+    .then(function(d){
+      if(d&&d.ok){m.style.color='#3c763d';m.textContent='已保存，正在进入面板…';
+        location.href=PFX+'/';return;}
+      b.disabled=false;m.style.color='#d9534f';
+      m.textContent=(d&&d.error)||'保存失败';
+    })
+    .catch(function(e){b.disabled=false;m.style.color='#d9534f';
+      m.textContent='网络错误：'+e;});
+  });
+})();
+</script></body></html>"""
+
+
+def _render_page(page, pfx=None):
+    """把整页里的 __PFX__ / action="/login" 换成「本次请求」的挂载前缀。
+
+    走统一网关时页面在 /app/fnos-desktop/ 下，写死站根路径的 POST/跳转会
+    打到站根（网关回 405）。局域直接连时前缀为空，行为不变。
+    """
+    pfx = _path_prefix() if pfx is None else pfx
+    if pfx:
+        page = page.replace("__PFX__", pfx)
+        page = page.replace('action="/login"', 'action="%s/login"' % pfx)
+    else:
+        page = page.replace("__PFX__", "")
+    return page
+
+
+def _login_html(error="", pfx=None, user=None):
+    """渲染登录页，表单 action 跟着「本次请求」的挂载前缀走。
+
+    走统一网关时页面在 /app/fnos-desktop/ 下，action 若写死 "/login"，
+    POST 会打到站根 —— 网关对站根的 POST 回 405（这就是「设了密码就变
+    405 白页」的直接原因）。前缀取当前请求的（panel 进程同时还活着
+    18620 直连那条路，不能拿环境变量一刀切），局域网直连时为空、
+    表单仍是 /login。
+    """
+    page = LOGIN_PAGE.replace("__ERROR__", error)
+    page = page.replace("__USER__", _htmllib.escape(user or DEFAULT_PANEL_USER))
+    return _render_page(page, pfx)
+
+
+def _force_pwd_html(pfx=None):
+    """首登强制改密页（带挂载前缀）。"""
+    return _render_page(FORCE_PWD_PAGE, pfx)
 
 
 # 只放行「本机自己人」的接口前缀：/api/ai/* 是电视语音问 AI，/api/app-start 是
@@ -9034,6 +9618,27 @@ p{color:#888;font-size:12px;margin:10px 0 0}
 LOCAL_API_PREFIX = "/api/ai/"
 LOCAL_APP_PREFIX = "/api/app-start"
 LOCAL_VOICE_PREFIX = "/api/tv-voice"
+# 审计 FNTV-01（2026-12-10）：这些接口要么握着密钥（AI 上游/Key、NAS 账号），
+# 要么能以 root 装包/起应用。空密码时**只认本机这一跳**，不跟着「同网段免密」
+# 一起放宽——否则局域网内任何人改一下 base 就能让面板把已存的 Key 送出去。
+SECRET_PATHS = frozenset((
+    "/api/ai/config",          # 改 AI 上游 base/key
+    "/api/tts/config",         # 改 TTS 音色（同一类"改配置就变味"的写）
+    "/api/app-start",          # 以 root 启动任意已装包
+    "/api/install",            # 以 root 装 fpk
+    "/api/mediatv/login",      # 写 NAS 账号口令
+    "/api/mediatv/save",       # 写影视服务器地址/凭据
+))
+# 应用中心自己的包名规则（小写字母数字 + . _ -）。审计 FNTV-07：
+# 以前只禁 "/"，"pkg=.." 能过 isdir("/var/apps/..") 那一关。
+APP_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+# 「默认密码未改」状态下仅这两条路可用：改密页与改密接口。其余一切（主界面、
+# 状态、配置、装包、启应用）都不放行——这是「首装强制改密、不可绕过」的闸。
+MUST_CHANGE_PATHS = frozenset((
+    "/set-password",
+    "/api/panel/change-password",
+))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -9053,7 +9658,24 @@ class Handler(BaseHTTPRequestHandler):
     TOKEN_COOKIE = "fdpwd"
 
     def _password(self):
-        return read_conf().get("panel_pwd", "")
+        # 兜底默认口令：老配置里 panel_pwd 为空（升级前是「局域网免密」）时，
+        # 不能退回空密码分支，而是按默认口令要求登录、再强制改密。
+        return read_conf().get("panel_pwd") or DEFAULT_PANEL_PWD
+
+    def _panel_user(self):
+        return str(read_conf().get("panel_user") or DEFAULT_PANEL_USER).strip() \
+            or DEFAULT_PANEL_USER
+
+    def _must_change_pwd(self):
+        """是否处于「必须改密」状态（默认口令未换，或配置显式标了）。
+
+        空口令也算：老版本「留空 = 局域网免密」的配置升级上来后，实际生效的
+        是默认口令（见 _password），所以同样必须先改。
+        """
+        conf = read_conf()
+        if norm_bool(conf.get("panel_must_change"), "0") == "1":
+            return True
+        return (conf.get("panel_pwd") or "") in ("", DEFAULT_PANEL_PWD)
 
     def _strip_prefix(self, path):
         """剥掉飞牛统一网关留下的 /app/<app> 前缀。
@@ -9078,13 +9700,13 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _auth_hint(self):
-        """401 的提示语：空密码被公网请求挡下来时，要说清为什么。"""
-        if self._password():
-            return "需要面板密码"
-        return "面板未设密码，只接受内网访问；从公网使用请先在面板里设置密码"
+        """401 的提示语：说清是「要登录」还是「要先改默认密码」。"""
+        if self._must_change_pwd():
+            return "请先登录并修改安装时的默认密码（默认账号 admin / 密码 123456789）"
+        return "需要面板密码"
 
     def _peer_local(self):
-        """请求来源是不是「本机/内网」。
+        """请求来源是不是「真·本机这一跳」。
 
         审计 2026-12-09（F-02）：面板默认空密码（局域网免密是用户拍板的
         产品语义），但它又监听 0.0.0.0，还挂在统一网关后面。空密码 + 公网
@@ -9094,38 +9716,70 @@ class Handler(BaseHTTPRequestHandler):
         本机任何用户（包括低权限的普通账号）都能直连，前面并没有"已登录"
         这件事可依赖，而面板进程是 root。所以空密码时 unix/匿名对端不算
         本机，必须先在面板里设密码。
+
+        审计 FNTV-01/FNTV-05（2026-12-10）：这里只回答「会不会是这台机器
+        自己」，所以只认回环和网关那一跳；局域网来源交给 _peer_lan 判断，
+        两者都不再含 link-local（169.254/16 只在没有 DHCP 的直连场景出现，
+        不该被当成管理员，更不能当成云主机的元数据地址）。
         """
+        host = self._peer_host()
+        if host is None:
+            return False
+        if host == "loopback":
+            return True
+        return host == "gateway"
+
+    def _peer_lan(self):
+        """局域网私网来源（空密码时按产品语义仍然可用）。
+
+        只认 RFC1918 / CGNAT 这类私网地址与回环；公网、link-local、以及
+        分不清来源的匿名对端一律不算内网。
+        """
+        host = self._peer_host()
+        if host is None:
+            return False
+        if host in ("loopback", "gateway"):
+            return True
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if ip.version == 6 and (ip.ipv4_mapped is not None):
+            ip = ip.ipv4_mapped
+        # ipaddress 的 is_private 把 169.254.0.0/16 也算进去了，而 link-local
+        # 恰恰是"没配 DHCP 的直连"和云主机元数据服务的地址段（FNTV-05），
+        # 必须单独排除，不能只看 is_private。
+        if ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+            return False
+        return bool(ip.is_private or ip.is_loopback)
+
+    def _peer_host(self):
+        """把 client_address 归一成 loopback / gateway / <ip> / None。"""
         try:
             peer = str((self.client_address or ("",))[0])
         except (IndexError, TypeError):
-            return False
+            return None
         if peer.startswith("unix:"):
             # 统一网关（trim_http_cgi，以 root 跑）经 app.sock 转发进来。socket
             # 已经是 0600 root-only（见 cmd_serve），能连上来的只有网关；而网关
             # 对 /app/fnos-desktop 是 is_admin_only，能走到这一步说明已经过了
-            # fnOS 的管理员登录。所以这一跳可以按「本机」放行，否则手机 App
-            # 在自家局域网里也会被那句「面板未设密码，已拒绝这次外部访问」挡住。
+            # fnOS 的管理员登录。
             try:
                 uid = int(peer.split(":")[1])
             except (IndexError, ValueError):
-                return False
-            return uid == 0
+                return None
+            return "gateway" if uid == 0 else None
         if peer in ("unix", "", "localhost"):
-            return False
-        try:
-            ip = ipaddress.ip_address(peer)
-        except ValueError:
-            return False
-        if ip.version == 6 and ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+            return None
+        if peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            return "loopback"
+        return peer
 
     def _auth_ok(self, query=None):
+        # 2026-12-11：面板恒有密码（默认口令也要先登录），所以不再有
+        # 「空密码 → 内网免密放行」的分支。凡是没带有效 Cookie 的请求，
+        # 不管来自内网、公网还是网关，一律 401。
         want = self._password()
-        if not want:
-            # 未设密码：局域网内开放（见向导说明）。但只对局域网/本机成立——
-            # 端口映射、公网反代进来的请求一律要求先设密码。
-            return self._peer_local()
         # 审计 2026-11-24：只认 Cookie，不再接受 ?p=<token>。
         # 旧入口会让 token 出现在 URL/历史/Referer 里；panel 页面固定 "/"，
         # 没有任何必须走 query 的链路。
@@ -9177,6 +9831,15 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    def _secret_ok(self):
+        """能不能碰「密钥 / root 动作」这一类接口（FNTV-01 2026-12-10）。
+
+        2026-12-11 起面板恒有密码，「留空 = 局域网免密」那条语义没有了，
+        所以这里等价于「已登录」。保留这个函数是为了把判定收在一处：
+        以后若引入只读/低权限视图，改这里就够了。
+        """
+        return self._auth_ok()
+
     def _issue_token(self):
         """为当前密码签发（或复用）会话 token；密码改变则旧 token 失效。"""
         want = self._password()
@@ -9193,8 +9856,10 @@ class Handler(BaseHTTPRequestHandler):
             # 走飞牛统一网关（FN Connect）时面板挂在 /app/<app> 子路径下，
             # 页面里的 fetch('/api/...') 是绝对路径，会被浏览器打到站根。
             # 这里把前缀注入到页面最前面，劫持 fetch/XHR 补前缀。
-            if "text/html" in ctype and getattr(self, "_pfx", ""):
-                body = _inject_prefix(body, self._pfx)
+            if "text/html" in ctype:
+                # 前缀为空（局域网直连）时也要注入：页面里的 location.href 跳转
+                # 统一走 _ftvP()，那个函数由这段脚本提供，不注入就会 ReferenceError。
+                body = _inject_prefix(body, getattr(self, "_pfx", "") or "")
             body = body.encode("utf-8")
         try:
             self.send_response(code)
@@ -9290,23 +9955,53 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/login":
             # 审计 #9：登录页本身只渲染表单；校验移到 do_POST（密码不再进
             # URL/历史/Referer）。GET /login?p=... 的旧入口不再承认密码。
-            if not self._password():
-                self._redirect("/")
+            # 2026-12-11：面板恒有密码，不再有「没设密码就直接放行」的分支；
+            # 已登录的人再打开登录页，按是否需改密分流。
+            if self._auth_ok(query):
+                self._redirect("/set-password" if self._must_change_pwd() else "/")
                 return
-            self._send(200, LOGIN_PAGE.replace("__ERROR__", ""),
+            self._send(200, _login_html(pfx=self._pfx, user=self._panel_user()),
                        "text/html; charset=utf-8")
+            return
+
+        if path == "/set-password":
+            # 强制改密页。没登录就先给登录页（页面本身不含任何业务数据）。
+            if not self._auth_ok(query):
+                self._send(200, _login_html(pfx=self._pfx, user=self._panel_user()),
+                           "text/html; charset=utf-8")
+                return
+            self._send(200, _force_pwd_html(self._pfx), "text/html; charset=utf-8")
             return
 
         if not self._auth_ok(query) and not self._local_api_ok(path):
             if path == "/":
-                if not self._password():
-                    self._send(200, NO_PASSWORD_PAGE, "text/html; charset=utf-8")
-                else:
-                    self._send(200, LOGIN_PAGE.replace("__ERROR__", ""),
-                               "text/html; charset=utf-8")
+                self._send(200, _login_html(pfx=self._pfx, user=self._panel_user()),
+                           "text/html; charset=utf-8")
                 return
             self._json({"ok": False, "auth_required": True,
                         "error": self._auth_hint()}, 401)
+            return
+
+        # 「默认口令还没换」：除改密页/改密接口外一律关门。首页给强制改密页，
+        # 其余接口回 403 + must_change_password，前端据此跳过去。
+        # 本机回环那一小撮接口（电视语音问 AI / 起上游应用 / 登记语音能力）
+        # 不挡：电视上没有键盘，挡了它们等于首装未改密时电视功能全废。
+        if (self._must_change_pwd() and path not in MUST_CHANGE_PATHS
+                and not self._local_api_ok(path)):
+            if path == "/":
+                self._send(200, _force_pwd_html(self._pfx),
+                           "text/html; charset=utf-8")
+            else:
+                self._json({"ok": False, "auth_required": True,
+                            "must_change_password": True,
+                            "error": "首次使用必须先修改默认密码"}, 403)
+            return
+
+        if path in SECRET_PATHS and not self._secret_ok():
+            self._json({"ok": False, "auth_required": True, "secret": True,
+                        "error": "空密码时「改密钥 / 改上游 / 装包起应用」"
+                                 "只允许在 NAS 本机操作，请先设置面板访问密码"},
+                       403)
             return
 
         if path == "/":
@@ -9438,6 +10133,14 @@ class Handler(BaseHTTPRequestHandler):
                         "warning": warn, "conf_path": TV_APPS_CONF})
             return
 
+        if path == "/api/tv-plugins":
+            self._json(_plugins_state())
+            return
+
+        if path == "/api/tv-layout":
+            self._json(_layout_state())
+            return
+
         if path == "/api/login-diag":
             self._json({"ok": True, "diag": login_diagnostics(read_conf().get("user", ""))})
             return
@@ -9477,7 +10180,8 @@ class Handler(BaseHTTPRequestHandler):
         if _cross_site(self.headers.get("Origin"), self.headers.get("Host"),
                        self.headers.get("X-Forwarded-Host"),
                        self.client_address[0] if self.client_address else "",
-                       self.headers.get("Sec-Fetch-Site")):
+                       self.headers.get("Sec-Fetch-Site"),
+                       allow_opaque_origin=(path == "/login")):
             log("拒绝跨站 POST %s：Origin=%r Host=%r XFH=%r Sec-Fetch-Site=%r remote=%r UA=%r" % (
                 self.path, self.headers.get("Origin"), self.headers.get("Host"),
                 self.headers.get("X-Forwarded-Host"),
@@ -9496,6 +10200,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/remote/voice":
                 allow.add("audio/wav")
                 allow.add("application/octet-stream")
+            # 插件包：application/zip 同样属于「浏览器不会让跨站表单发出」的类型，
+            # 放行它不会打开 CSRF 口子（见上面那段审计注释）。
+            if path == "/api/tv-plugins/upload":
+                allow.add("application/zip")
+                allow.add("application/octet-stream")
+                allow.add("application/x-zip-compressed")
             if ctype not in allow:
                 self._json({"ok": False, "error":
                             "POST /api/* 必须使用 Content-Type: application/json"
@@ -9511,29 +10221,93 @@ class Handler(BaseHTTPRequestHandler):
                 return
             form = self._form_body()
             supplied = form.get("p", "")
+            supplied_u = (form.get("u") or "").strip() or DEFAULT_PANEL_USER
             want = self._password()
-            if not want:
-                self._redirect("/")
-                return
-            if supplied and _const_eq(supplied, want):
+            # 账号 + 密码都对才发 token。账号只是登录标识（不做权限分级），
+            # 但仍然要校验——否则登录页上的「账号」就是摆设。
+            if (supplied and _const_eq(supplied, want)
+                    and _const_eq(supplied_u, self._panel_user())):
                 _login_note(ip, True)
                 tok = self._issue_token()
+                # 默认口令没换：直接送到强制改密页，不进主界面。
+                target = "/set-password" if self._must_change_pwd() else "/"
                 self.send_response(302)
                 self.send_header("Set-Cookie",
                                  "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
                                  % (self.TOKEN_COOKIE, tok, TOKEN_TTL))
-                self.send_header("Location", "/")
+                self.send_header("Location", (self._pfx or "") + target)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             _login_note(ip, False)
-            self._send(200, LOGIN_PAGE.replace("__ERROR__", "密码不正确，请重新输入"),
+            self._send(200, _login_html("账号或密码不正确，请重新输入",
+                                        pfx=self._pfx, user=self._panel_user()),
                        "text/html; charset=utf-8")
             return
 
         if not self._auth_ok(query) and not self._local_api_ok(path):
             self._json({"ok": False, "auth_required": True,
                         "error": self._auth_hint()}, 401)
+            return
+
+        # 改密接口：默认口令状态下唯一可写的接口，所以放在 must_change 闸前面。
+        # 要求旧密码正确（防「拿着别人的会话把密码改走」），新密码过基本校验。
+        if path == "/api/panel/change-password":
+            data = self._body()
+            old = str(data.get("old") or "")
+            new = str(data.get("new") or "")
+            if not _const_eq(old, self._password()):
+                _login_note(self.client_address[0], False)
+                self._json({"ok": False, "error": "当前密码不正确"}, 403)
+                return
+            if len(new) < PWD_MIN_LEN:
+                self._json({"ok": False,
+                            "error": "新密码至少 %d 位" % PWD_MIN_LEN}, 400)
+                return
+            if len(new) > 64:
+                self._json({"ok": False, "error": "新密码最多 64 位"}, 400)
+                return
+            if re.search(r"[\r\n]", new):
+                self._json({"ok": False, "error": "新密码不能包含换行"}, 400)
+                return
+            if new == DEFAULT_PANEL_PWD:
+                self._json({"ok": False,
+                            "error": "新密码不能还是默认密码"}, 400)
+                return
+            conf = read_conf()
+            conf["panel_pwd"] = new
+            conf["panel_must_change"] = "0"
+            write_conf(conf)      # 写盘顺手清空全部旧 token
+            tok = self._issue_token()
+            log("面板密码已修改（账号 %s，来源 %s）"
+                % (self._panel_user(), self.client_address[0]))
+            # 换发新 token：write_conf 清空了全部旧 token，不在这里补一张
+            # Cookie，用户改完密码立刻跳首页就会被踢回登录页。
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Set-Cookie",
+                             "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
+                             % (self.TOKEN_COOKIE, tok, TOKEN_TTL))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        # 默认口令未换：除改密外一律关门（不可绕过）。本机回环的电视接口同样
+        # 放行，理由见 GET 那一处。
+        if (self._must_change_pwd() and path not in MUST_CHANGE_PATHS
+                and not self._local_api_ok(path)):
+            self._json({"ok": False, "auth_required": True,
+                        "must_change_password": True,
+                        "error": "首次使用必须先修改默认密码"}, 403)
+            return
+
+        if path in SECRET_PATHS and not self._secret_ok():
+            self._json({"ok": False, "auth_required": True, "secret": True,
+                        "error": "空密码时「改密钥 / 改上游 / 装包起应用」"
+                                 "只允许在 NAS 本机操作，请先设置面板访问密码"},
+                       403)
             return
 
         if path == "/api/remote/voice":
@@ -9546,6 +10320,67 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "not_wav"}, 400)
                 return
             self._json(remote_agent_voice(raw))
+            return
+
+        if path == "/api/tv-plugins/upload":
+            # 同样必须放在 _body() 之前：插件包是 zip，先按 JSON 解会把
+            # 请求体整个吞掉（现象就是「没收到文件」）。
+            if tv_plugin is None:
+                self._json({"ok": False, "error": "插件模块未加载"}, 503)
+                return
+            raw = self._raw_body(PLUGIN_UPLOAD_MAX)
+            if not raw:
+                self._json({"ok": False, "error": "没收到文件或超过 16MB"}, 400)
+                return
+            # 一个插件就是一个 .py 文件（用户 2026-12-10 定的）：正文里
+            # PLUGIN = {...} 当清单，面板静态解析后落成 main.py。老 zip 包
+            # 仍然认（开头是 PK\x03\x04 就走打包安装那条路），别把已经发出去
+            # 的 .fntvp 作废。
+            is_zip = raw[:4] == b"PK\x03\x04"
+            if not is_zip and tv_plugin is not None:
+                got, errs = tv_plugin.install_source(raw)
+                log("插件上传安装（单文件）：%d 字节 %s" % (
+                    len(raw), "ok" if got else ("失败：" + "；".join(errs or []))))
+                if got is None:
+                    self._json({"ok": False,
+                                "error": "；".join(errs or ["安装失败"])}, 400)
+                    return
+                try:
+                    with _TV_APPS_LOCK:
+                        sync_new_apps_into_conf()
+                except Exception as exc:            # noqa: BLE001
+                    log("插件安装后同步清单失败：" + repr(exc))
+                self._json({"ok": True,
+                            "output": "%s %s 已装" % (got["manifest"]["name"],
+                                                      got["manifest"]["version"]),
+                            "state": _plugins_state()})
+                return
+            tmp = ""
+            rc = 1
+            out = ""
+            try:
+                fd, tmp = tempfile.mkstemp(prefix="fntvp-", suffix=".fntvp")
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                rc, out = _plugin_cli("install", tmp, timeout=180)
+            finally:
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+            log("插件上传安装：%d 字节 rc=%s %s" % (len(raw), rc, out[-200:]))
+            if rc != 0:
+                self._json({"ok": False,
+                            "error": (out or "安装失败")[-400:]}, 400)
+                return
+            try:
+                with _TV_APPS_LOCK:
+                    sync_new_apps_into_conf()
+            except Exception as exc:                # noqa: BLE001
+                log("插件安装后同步清单失败：" + repr(exc))
+            self._json({"ok": True, "output": out[-400:],
+                        "state": _plugins_state()})
             return
 
         data = self._body()
@@ -9702,6 +10537,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/config":
             current = read_conf()
             merged = dict(current)
+            # 审计 FNTV-01：这个接口既能改面板密码、也能写 NAS 账号口令，
+            # 局域网免密状态下这就等于「谁都能把主人锁在门外」。所以在
+            # 空密码 + 非本机的请求里，只放行不碰这两样的字段。
+            strict = not self._secret_ok()
             for key in ("user", "audio", "root_login", "autostart",
                         "stop_deps", "nas_user", "nas_pass"):
                 if key in data:
@@ -9713,7 +10552,21 @@ class Handler(BaseHTTPRequestHandler):
                     merged["nas_user"] = current.get("nas_user", "")
             if "panel_pwd" in data:
                 pwd_val = str(data["panel_pwd"])
-                merged["panel_pwd"] = current["panel_pwd"] if pwd_val == "__KEEP__" else pwd_val
+                # 2026-12-11：空串不再等于「免密」，而是「保持原密码」。
+                # 设置页每次保存都会把这个框原样交上来，如果按旧语义当成
+                # 清空，用户改个音量就会把密码打回默认口令、连带被踢去改密页。
+                if pwd_val in ("", "__KEEP__"):
+                    merged["panel_pwd"] = current["panel_pwd"]
+                else:
+                    merged["panel_pwd"] = pwd_val
+            if strict and (
+                    merged["panel_pwd"] != current["panel_pwd"]
+                    or str(merged.get("nas_pass") or "") != str(current.get("nas_pass") or "")):
+                self._json({"ok": False, "auth_required": True, "secret": True,
+                            "error": "空密码时改面板密码 / NAS 账号口令只允许"
+                                     "在 NAS 本机操作，请先设置面板访问密码"},
+                           403)
+                return
             new_conf, err = validate(merged)
             if err:
                 self._json({"ok": False, "error": err}, 400)
@@ -9758,7 +10611,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             cfg = ai_bridge.load_config()
             base = str(data.get("base") or "").strip() or cfg.get("base", "")
-            key = str(data.get("key") or "").strip() or cfg.get("key", "")
+            # 显式填的 key 就用填的；否则只带「属于这台主机」的那份
+            # （FNTV-01：别让一次「测试连接」把 Key 送到用户填的任意地址）。
+            key = (str(data.get("key") or "").strip()
+                   or ai_bridge.key_for(cfg, base))
             try:
                 ok, models, err, ms = ai_bridge.probe(
                     base, key, use_cache=bool(data.get("cache")))
@@ -9889,8 +10745,18 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError) as exc:
                 self._json({"ok": False, "error": str(exc)}, 400)
                 return
+            # FNTV-10：保存语音配置就让电视按新配置重启唤醒/识别两个子服务，
+            # 顺带清掉熔断计数 —— 这是「起了崩、崩了起」停住之后唯一的
+            # 正常恢复入口（用户改一次配置即可）。
+            restarted = False
+            if any(k in data for k in ("wake_word", "wake_reply", "wake_enabled",
+                                       "engine", "vosk_model", "sense_model",
+                                       "device", "aec")):
+                ok, _err = ctl_cmd({"t": "voice_service", "which": "all"})
+                restarted = bool(ok)
             out = voice_public_config(saved)
             out["ok"] = True
+            out["service_restarted"] = restarted
             self._json(out)
             return
 
@@ -9940,7 +10806,14 @@ class Handler(BaseHTTPRequestHandler):
             # 本机反代（光鸭云盘 8767）专用：磁贴点开时上游应用没在跑，由面板
             # （root）代它去应用中心启动。只允许本机回环 + 已安装包名。
             pkg = str(data.get("pkg") or "").strip()
-            if not pkg or "/" in pkg or not os.path.isdir(os.path.join("/var/apps", pkg)):
+            # 审计 FNTV-07：以前只禁 "/"，而 pkg=".." 能过
+            # isdir("/var/apps/..")（真机 /var 是目录）。包名按应用中心的
+            # 规则收紧，再核一次 realpath 是不是真在 /var/apps 下。
+            app_root = "/var/apps"
+            target = os.path.join(app_root, pkg) if pkg else ""
+            if (not pkg or not APP_PKG_RE.match(pkg) or ".." in pkg
+                    or not os.path.isdir(target)
+                    or os.path.realpath(target) != target):
                 self._json({"ok": False, "error": "应用未安装：%s" % (pkg or "空")}, 404)
                 return
             rc, out = run(["appcenter-cli", "start", pkg], timeout=180)
@@ -9994,7 +10867,55 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "count": len(clean),
                         "note": "已保存，电视桌面会自动刷新（约 3 秒内）"})
 
-        elif path == "/api/display":
+        elif path == "/api/tv-plugins":
+            # 插件开关 / 卸载。安装走 /api/tv-plugins/upload（收二进制），
+            # 两个接口都只调 CLI，面板自己不碰插件目录。
+            if tv_plugin is None:
+                self._json({"ok": False, "error": "插件模块未加载：%s"
+                            % (PLUGIN_IMPORT_ERROR or "未知")}, 503)
+                return
+            action = str(data.get("action") or "").strip().lower()
+            pid = str(data.get("id") or "").strip()
+            if action not in ("enable", "disable", "uninstall", "reload"):
+                self._json({"ok": False, "error": "未知操作：%s" % action}, 400)
+                return
+            if action != "reload" and not tv_plugin.PLUGIN_ID_RE.match(pid):
+                self._json({"ok": False, "error": "插件 id 不合法"}, 400)
+                return
+            if action == "reload":
+                # 启动器 3 秒轮询 tv_apps.json，这里只需把插件重新并进清单
+                try:
+                    with _TV_APPS_LOCK:
+                        sync_new_apps_into_conf()
+                except Exception as exc:            # noqa: BLE001
+                    log("插件重载同步失败：" + repr(exc))
+                self._json({"ok": True, "state": _plugins_state()})
+                return
+            rc, out = _plugin_cli(action, pid)
+            log("插件 %s %s：rc=%s %s" % (action, pid, rc, out[-200:]))
+            if rc != 0:
+                self._json({"ok": False, "error": (out or "操作失败")[-300:]}, 500)
+                return
+            # 装卸完立刻对齐清单，不用等 60 秒的同步循环
+            try:
+                with _TV_APPS_LOCK:
+                    _drop_plugin_from_conf(pid)
+                    sync_new_apps_into_conf()
+            except Exception as exc:                # noqa: BLE001
+                log("插件变更后同步清单失败：" + repr(exc))
+            self._json({"ok": True, "state": _plugins_state()})
+
+        elif path == "/api/tv-layout":
+            # 拖动落位：只收一个 key + [列, 行]，服务端统一校验出界/重叠。
+            # 前端自己也挡一道，但真相以这里为准——面板是唯一写盘的人。
+            ok, why = _layout_move(data.get("key"), data.get("pos"))
+            if not ok:
+                self._json({"ok": False, "error": why,
+                            "state": _layout_state()}, 400)
+                return
+            self._json({"ok": True, "state": _layout_state()})
+
+
             # 面板手动选档：保存到 display.json 并立刻切，启动器下次启动照这份走。
             try:
                 st = display_apply(data.get("mode"))
@@ -10272,6 +11193,214 @@ def _tv_apps_write(home, apps):
 _DEAD_ENTRIES_REPORTED = set()
 
 
+# ---- 插件（面板「插件」页）
+PLUGIN_CLI = "/usr/local/bin/fnos-tv-plugin"
+PLUGIN_UPLOAD_MAX = 16 * 1024 * 1024
+
+
+# ---- 首页 5×4 网格（拖动摆放，不许重叠）
+def _tv_conf_load():
+    """读 tv_apps.json（坏文件当空表，绝不让面板 500）。"""
+    try:
+        with open(TV_APPS_CONF, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {"home": [], "apps": []}
+    if not isinstance(data, dict):
+        return {"home": [], "apps": []}
+    apps = [a for a in (data.get("apps") or []) if isinstance(a, dict)]
+    home = [n for n in (data.get("home") or []) if isinstance(n, str)]
+    return {"home": home, "apps": apps}
+
+
+def _layout_key(app):
+    """一条记录在网格里的唯一键：插件用 id，普通应用用名字。"""
+    if str((app or {}).get("type")) == "plugin":
+        return "p:" + str((app or {}).get("plugin") or (app or {}).get("name") or "")
+    return "n:" + str((app or {}).get("name") or "")
+
+
+def _layout_catalog(conf):
+    """面板网格要画的清单 = tv_apps.json 的 apps + 已启用插件（与桌面一致）。"""
+    catalog = [dict(a) for a in (conf.get("apps") or []) if isinstance(a, dict)]
+    have = {_layout_key(a) for a in catalog}
+    if tv_plugin is not None:
+        try:
+            for rec in tv_plugin.app_records():
+                if _layout_key(rec) not in have:
+                    catalog.append(rec)
+                    have.add(_layout_key(rec))
+        except Exception as exc:                        # noqa: BLE001
+            log("网格读插件失败：%r" % (exc,))
+    return catalog
+
+
+def _layout_home(conf, catalog):
+    home = [n for n in (conf.get("home") or []) if isinstance(n, str)]
+    # 插件装上就该在首页（启动器就是这么补的），网格里也照着画，否则用户在
+    # 面板里看不到它、也就没法拖。
+    names = {a.get("name") for a in catalog}
+    for a in catalog:
+        if str(a.get("type")) == "plugin" and a.get("name") in names:
+            if a.get("name") not in home:
+                home.append(a.get("name"))
+    return home
+
+
+def _layout_state():
+    if home_grid is None:
+        return {"ok": False, "error": "网格模块未加载：%s"
+                % (HOME_GRID_IMPORT_ERROR or "未知"), "items": []}
+    conf = _tv_conf_load()
+    catalog = _layout_catalog(conf)
+    home = _layout_home(conf, catalog)
+    placed, holes = home_grid.plan_home_grid(home, catalog)
+    items = []
+    for p in placed:
+        app = p["app"]
+        items.append({"key": _layout_key(app),
+                      "name": app.get("name") or "",
+                      "type": str(app.get("type") or "url"),
+                      "plugin": app.get("plugin") or "",
+                      "icon": app.get("icon") or "",
+                      "size": [p["w"], p["h"]],
+                      "pos": [p["x"], p["y"]],
+                      "pinned": bool(p.get("pinned"))})
+    return {"ok": True, "cols": home_grid.HOME_COLS, "rows": home_grid.HOME_ROWS,
+            "cells": home_grid.HOME_COLS * home_grid.HOME_ROWS,
+            "items": items, "holes": holes}
+
+
+def _layout_move(key, pos):
+    """把某一条挪到 pos；不合法（出界/撞人）就不动，返回 (ok, error)。"""
+    if home_grid is None:
+        return False, "网格模块未加载"
+    conf = _tv_conf_load()
+    catalog = _layout_catalog(conf)
+    home = _layout_home(conf, catalog)
+    placed, _holes = home_grid.plan_home_grid(home, catalog)
+    if not isinstance(key, str) or not key:
+        return False, "缺少 key"
+    target = next((p for p in placed if _layout_key(p["app"]) == key), None)
+    if target is None:
+        return False, "网格里没有这一条（可能已经不在首页）"
+    app = target["app"]
+    if pos is None:
+        new_pos = None
+    else:
+        if not (isinstance(pos, (list, tuple)) and len(pos) == 2):
+            return False, "pos 必须是 [列, 行]"
+        try:
+            x, y = int(pos[0]), int(pos[1])
+        except (TypeError, ValueError):
+            return False, "pos 必须是整数格子"
+        ok, why = home_grid.can_place(placed, lambda p: _layout_key(p["app"]),
+                                      key, target["w"], target["h"], x, y)
+        if not ok:
+            return False, why
+        new_pos = [x, y]
+    if str(app.get("type")) == "plugin":
+        if tv_plugin is None:
+            return False, "插件模块未加载"
+        pid = str(app.get("plugin") or "")
+        if tv_plugin.set_pos(pid, new_pos) is None:
+            return False, "注册表里没有这个插件"
+        return True, ""
+    # 普通应用：位置写在 tv_apps.json 的条目里（面板整份清单的保存会顺手带走）
+    with _TV_APPS_LOCK:
+        fresh = _tv_conf_load()
+        hit = None
+        for a in fresh.get("apps") or []:
+            if isinstance(a, dict) and _layout_key(a) == key:
+                hit = a
+                break
+        if hit is None:
+            return False, "清单里没有这一条"
+        if new_pos is None:
+            hit.pop("pos", None)
+        else:
+            hit["pos"] = [int(new_pos[0]), int(new_pos[1])]
+        if not _tv_apps_write(fresh.get("home") or [], fresh.get("apps") or []):
+            return False, "写清单失败"
+    return True, ""
+
+
+def _plugins_state():
+    """插件列表。只用注册表里已有的信息，不启动任何插件进程。"""
+    if tv_plugin is None:
+        return {"ok": False, "available": False,
+                "error": "插件模块未加载：%s" % (PLUGIN_IMPORT_ERROR or "未知"),
+                "plugins": []}
+    try:
+        ents = tv_plugin.enabled_plugins()
+        reg = tv_plugin.load_registry()
+    except Exception as exc:                        # noqa: BLE001
+        return {"ok": False, "available": False,
+                "error": "读注册表失败：%r" % (exc,), "plugins": []}
+    out = []
+    for pid, ent in (reg.get("plugins") or {}).items():
+        man = ent.get("manifest") or {}
+        tile = man.get("tile") or {}
+        out.append({
+            "id": pid,
+            "name": man.get("name") or pid,
+            "version": man.get("version") or "",
+            "author": man.get("author") or "",
+            "desc": man.get("desc") or man.get("description") or "",
+            "enabled": bool(ent.get("enabled")),
+            "span": tile.get("span") or 1,
+            "size": tile.get("size") or [min(2, tile.get("span") or 1), 1],
+            "layout": tile.get("layout") or "hero",
+            "refresh": tile.get("refresh") or 600,
+            "permissions": man.get("permissions") or [],
+            "dir": ent.get("dir") or "",
+            "kind": tv_plugin.manifest_kind(man),
+            "pet": man.get("pet") or None,
+            "has_tile": bool(man.get("tile")) and tv_plugin.manifest_kind(man) == "tile",
+            "has_pages": bool(man.get("pages")),
+            "installed_at": ent.get("installed_at") or "",
+        })
+    out.sort(key=lambda x: (not x["enabled"], x["name"]))
+    return {"ok": True, "available": True, "plugins": out,
+            "enabled_count": len(ents), "max_span": tv_plugin.MAX_SPAN,
+            "root": tv_plugin.PLUGINS_ROOT}
+
+
+def _drop_plugin_from_conf(pid):
+    """插件被停用/卸载后，把它从 tv_apps.json 的 apps/home 里摘掉。
+
+    启动器本身会按注册表过滤（enabled_plugins），这里再摘一次是为了让面板
+    自己的「应用」页也不留一条点不开的幽灵条目。
+    """
+    if not pid:
+        return
+    try:
+        with open(TV_APPS_CONF, encoding="utf-8") as fh:
+            conf = json.load(fh)
+    except (OSError, ValueError):
+        return
+    apps = conf.get("apps") or []
+    keep = [a for a in apps
+            if not (isinstance(a, dict) and a.get("type") == "plugin"
+                    and str(a.get("plugin") or "") == pid)]
+    if len(keep) == len(apps):
+        return
+    names = {a.get("name") for a in apps if a not in keep}
+    home = [n for n in (conf.get("home") or []) if n not in names]
+    _tv_apps_write(home, keep)
+
+
+def _plugin_cli(*args, timeout=120):
+    """调安装 CLI。CLI 是唯一动插件目录的地方（面板不自己解包）。"""
+    cmd = [PLUGIN_CLI] + [str(a) for a in args]
+    if not os.path.exists(PLUGIN_CLI):
+        cmd = [sys.executable, os.path.join(os.path.dirname(__file__),
+                                            "tv_plugin_register.py")] + \
+              [str(a) for a in args]
+    rc, out = run(cmd, timeout=timeout)
+    return rc, (out or "").strip()
+
+
 def _report_dead_entries(names):
     """清单里暂时用不了的条目只记一次日志（sync 每 60 秒跑一轮，别刷屏）。"""
     key = tuple(sorted(names))
@@ -10456,6 +11585,9 @@ class _UnixHTTPServer(ThreadingMixIn, UnixStreamServer):
 
 def cmd_serve(args):
     os.makedirs(PKGVAR, exist_ok=True)
+    # 默认凭据先落盘：面板的「默认开启密码」不是靠代码兜底，而是配置里真有
+    # 这个值——否则 /api/config 显示不出状态，用户也不知道该拿什么登录。
+    ensure_default_panel_cred()
 
     def _sync_loop():
         while True:
@@ -10465,6 +11597,12 @@ def cmd_serve(args):
                 pass
             try:
                 boost_mic_capture_gain()
+            except Exception:
+                pass
+            try:
+                # root 名下的 pulseaudio 会抢声卡（电视静音的直接原因），
+                # 每分钟核一次，用户手工以 root 跑出客户端也能自动清掉。
+                ensure_root_audio_quiet()
             except Exception:
                 pass
             time.sleep(60)
@@ -10482,6 +11620,12 @@ def cmd_serve(args):
         pass
     try:
         boost_mic_capture_gain(force=True)
+    except Exception:
+        pass
+    try:
+        # 板子刚从「电视没声音」这台机器上起来时，root 名下可能还留着一条
+        # pulseaudio 占着声卡，先清掉再谈挑设备。
+        ensure_root_audio_quiet()
     except Exception:
         pass
 
@@ -10541,22 +11685,21 @@ def cmd_apply(args):
             pass
     if getattr(args, "keep_pwd", False):
         values["panel_pwd"] = current["panel_pwd"]
-    # 面板密码语义由用户明确拍板：**留空 = 局域网免密访问**。
-    # 这是 NAS 管理面板的常见用法（面板只在本机/局域网用），不能因为
-    # 审计建议就擅自生成随机口令把用户锁在外面 —— 1.9.73 真机已踩过：
-    # 安装后 panel_pwd 变成随机值，用户以为「留空」，结果局域网打不开，
-    # 填自己想要的密码也被旧随机值顶掉。这里绝不改写空值。
+    # 面板密码语义（2026-12-11 用户拍板，取代旧版「留空 = 局域网免密」）：
+    # 默认就有密码（admin / 123456789），首登强制改密；空值不再是「免密」，
+    # 而是回落成默认口令（见 validate）。安装回调即使传空串，结果也是
+    # 「有密码 + 待改密」，不会把面板敞开在局域网上。
     conf, err = validate(values)
     if err:
         print(err, file=sys.stderr)
         return 2
     write_conf(conf)
-    if not conf.get("panel_pwd"):
-        # 清掉历史版本遗留的初始密码文件，避免用户继续拿旧随机口令试。
-        try:
-            os.unlink(INITIAL_PWD_PATH)
-        except OSError:
-            pass
+    # 旧版本曾有「安装时生成随机口令、写进 panel-initial-password 给用户看」
+    # 那套。现在默认口令固定，这个文件留着只会让人拿过期口令去试，删掉。
+    try:
+        os.unlink(INITIAL_PWD_PATH)
+    except OSError:
+        pass
     if conf.get("nas_user"):
         apply_album_creds(conf)
     print("配置已保存")
@@ -10762,6 +11905,13 @@ def main():
             _gateway_selfheal()
         except Exception:                      # noqa: BLE001
             pass
+        # 插件数据目录（/var/lib/fnos-tv）随面板起一次就够：老位置里的插件
+        # 在这里搬过来，之后升级不再丢。
+        if tv_plugin is not None:
+            try:
+                tv_plugin.ensure_data_root()
+            except Exception as exc:           # noqa: BLE001
+                log("插件数据目录初始化失败：%r" % (exc,))
     try:
         return args.func(args) or 0
     except Exception as exc:  # noqa: BLE001

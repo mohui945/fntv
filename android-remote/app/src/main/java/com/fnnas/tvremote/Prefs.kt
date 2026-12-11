@@ -25,7 +25,7 @@ class Prefs(ctx: Context) {
         get() = sp.getString("token", "") ?: ""
         set(v) = sp.edit().putString("token", v).apply()
 
-    /** FN Connect 的 FNID（例如 laomi999，对应 laomi999.fnos.net）。 */
+    /** FN Connect 的 FNID（例如 <fnid>，对应 <fnid>.fnos.net）。 */
     var fnid: String
         get() = sp.getString("fnid", "") ?: ""
         set(v) = sp.edit().putString("fnid", v).apply()

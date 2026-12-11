@@ -72,6 +72,9 @@ done
 #    purge 执行器（runner）由它自己收尾删除，这里不碰，避免「尚未 exec 就被删」
 #    导致彻底卸载静默不执行（README 记录过的坑）。
 if [ "${wizard_purge:-keep}" = "purge" ]; then
+    # 插件（/var/lib/fnos-tv）是用户数据：保留式卸载一律不动，
+    # 彻底卸载才连根删（2.6.0 起插件装在这里，不再随 share 目录被扫掉）。
+    rm -rf /var/lib/fnos-tv
     rm -f /usr/local/bin/fnos-desktop-audio-fix.sh \
           /etc/lightdm/lightdm.conf.d/90-fnos-desktop.conf \
           /etc/systemd/system/lightdm.service.d/10-fnos-desktop.conf \

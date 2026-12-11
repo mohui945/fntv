@@ -598,6 +598,22 @@ def _mount_roots_extra(mounts=None):
     return out
 
 
+def _has_dot_segment(real_path, root):
+    """realpath 之后复查：相对白名单根的那几段里不许出现点开头的段。
+
+    只看「根之下」的部分：根以上的目录（/vol1、/vol02/1000-0-xxxx）本来就
+    可能带点或 @，不属于用户可控范围，不该因此把整棵共享卷判死。
+    """
+    try:
+        rel = os.path.relpath(real_path, root)
+    except (OSError, ValueError):
+        return True
+    for seg in rel.split(os.sep):
+        if seg and seg != "." and seg.startswith("."):
+            return True
+    return False
+
+
 def safe_resolve(path):
     """把请求路径解析成本机 realpath；越界 / 非法返回 None。"""
     if not path or not isinstance(path, str):
@@ -622,6 +638,12 @@ def safe_resolve(path):
         return None
     for root in ROOTS + _mount_roots_extra():
         if cand == root or cand.startswith(root + os.sep):
+            # 审计 F-13 补口（FNTV-02 2026-12-10）：上面只查了「用户输入的原始串」，
+            # 真正打开的是 realpath 之后的结果。白名单目录里放一个普通名字的
+            # 软链指向 .ssh / .config，就能把点文件洗白。这里按「相对白名单根」
+            # 的路径段再复查一次，软链、硬链、mount 都逃不掉。
+            if _has_dot_segment(cand, root):
+                return None
             return cand
     return None
 
@@ -975,6 +997,10 @@ def install_status(task_id):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "fnos-tv-files/1.0"
+    # 入向 socket 超时（FNTV-09 2026-12-10）：BaseHTTPRequestHandler 默认
+    # timeout=None，连接建上来却一直不发请求会永久占住一个线程。
+    # 30 秒够传完一帧 4K 图的请求头，也不会让慢速连接长期挂着。
+    timeout = 30
 
     def log_message(self, fmt, *args):
         pass
@@ -987,6 +1013,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # 返回的可能是任意共享盘文件；禁止浏览器猜类型（以前 .txt 里的 HTML
+        # 会在 8768 这个源下被当页面执行）。
+        self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1013,10 +1042,33 @@ class Handler(BaseHTTPRequestHandler):
         return origin in ("http://127.0.0.1:%d" % PORT,
                           "http://localhost:%d" % PORT)
 
+    def _host_ok(self):
+        """Host 必须是本机回环（FNTV-03 2026-12-10）。
+
+        8768 只听 127.0.0.1，但「只听回环」挡不住在浏览器里跑的网页：
+        恶意站点把域名解析到 127.0.0.1（DNS rebinding）就能同源读 /raw。
+        这一层只认回环 Host，rebinding 发来的 Host 是攻击者域名，直接被拒。
+        """
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in ("127.0.0.1:%d" % PORT, "localhost:%d" % PORT,
+                        "127.0.0.1", "localhost")
+
+    def _guard(self):
+        """GET/POST 共用的入口校验：Host 回环 + 同源。"""
+        if self._host_ok() and self._same_origin():
+            return True
+        self._json(403, {"ok": False, "error": "cross-origin"})
+        return False
+
     # ---------- 路由 ----------
     def do_GET(self):
         path, q = self._query()
         try:
+            # 审计 FNTV-03：以前只有 do_POST 查同源，/raw、/api/list、/api/stat
+            # 全是裸的。GET 同样过一遍（无 Origin/Referer 的本机调用照旧放行，
+            # 电视端 urllib 不带这两个头）。
+            if not self._guard():
+                return
             if path == "/api/list":
                 return self._api_list(q)
             if path == "/api/partitions":
@@ -1042,8 +1094,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path, _q = self._query()
         try:
-            if not self._same_origin():
-                return self._json(403, {"ok": False, "error": "cross-origin"})
+            if not self._guard():
+                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:

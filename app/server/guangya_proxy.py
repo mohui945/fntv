@@ -120,6 +120,9 @@ class UnixConnection(http.client.HTTPConnection):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     request_queue_size = 64
+    # 入向 socket 超时（FNTV-09 2026-12-10）。这是个转发反代，要给大文件
+    # 流式下载留余地，所以比别的后端宽一档（120 秒只在"完全不动"时触发）。
+    timeout = 120
     # 请求体上限：这个反代只转发页面/接口请求，不该出现大上传
     MAX_BODY = 64 * 1024 * 1024
 

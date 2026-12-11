@@ -201,7 +201,8 @@ fun TvRemoteApp(
             }
             detail = reply
             status = when {
-                reply == TvApi.TAG_NO_COOKIE -> "需要先登录 FN Connect"
+                reply == TvApi.TAG_NO_COOKIE ->
+                    if (remote) "需要先登录 FN Connect" else "局域网令牌失效，正在重新配对…"
                 reply.startsWith("HTTP 2") -> if (remote) "远程已连接" else "已连接"
                 else -> "失败"
             }
@@ -400,7 +401,67 @@ fun TvRemoteApp(
                     // 那样用户会以为刚才的连接被重置了。
                     status = "局域网 ${d.ip} 可用"
                 }
+                if (!remote && (host.isBlank() || (hits.size == 1 && host != d.ip))) {
+                    // 扫描结果唯一（或还没选过）：直接选上，不用用户再点一下。
+                    host = d.ip
+                    port = d.port.toString()
+                    if (d.token.isNotBlank()) token = d.token
+                    status = "局域网 ${d.ip} 已连接"
+                }
             }
+        }
+    }
+
+    /**
+     * 打开 App 就先连上次那台，不再等用户点扫描。
+     *
+     * 真机反馈（2026-12-09）：「局域网连过一次，下次还得扫描点一下」。原因有两层：
+     * ① 首次扫描是手动扫描（auto=false），扫到也只写「发现 N 台」，不自动选；
+     * ② 老代理的 token 只在配对窗口开着时才发，窗口一关，手机上存的 token 就用不了。
+     * 现在：有记录就直接连，连不上就后台静默重扫，扫到同一台（或唯一一台）就自动
+     * 换上它的 token 继续，全程不需要用户点。
+     */
+    fun autoConnect() {
+        if (remote) return
+        val saved = host.trim()
+        if (saved.isBlank()) { scan(); return }
+        status = "连接 $saved …"
+        scope.launch {
+            val c = Conn(remote = false, host = saved,
+                         port = port.toIntOrNull() ?: 18690,
+                         appid = appid.trim(), fnid = fnid.trim())
+            val reply = TvApi.send(c, token, """{"t":"state"}""")
+            if (reply.startsWith("HTTP 2")) {
+                status = "已连接 $saved"
+                detail = ""
+                return@launch
+            }
+            if (reply == TvApi.TAG_NO_COOKIE) {
+                status = "正在重新配对…"
+                val hits = Discovery.scan()
+                found = hits
+                val d = hits.firstOrNull { it.ip == saved } ?: hits.singleOrNull()
+                if (d != null && d.token.isNotBlank()) {
+                    host = d.ip
+                    port = d.port.toString()
+                    token = d.token
+                    prefs.lanHost = d.ip
+                    prefs.lanPort = d.port
+                    prefs.token = d.token
+                    val c2 = Conn(remote = false, host = d.ip, port = d.port,
+                                  appid = appid.trim(), fnid = fnid.trim())
+                    val r2 = TvApi.send(c2, d.token, """{"t":"state"}""")
+                    status = if (r2.startsWith("HTTP 2")) "已连接 ${d.ip}"
+                             else "已找到 ${d.ip}，但连不上：$r2"
+                    detail = if (r2.startsWith("HTTP 2")) "" else r2
+                } else {
+                    status = "没扫到 TV，请确认手机和电视在同一 Wi-Fi"
+                    detail = "也可以在电视上打开「允许新手机配对」"
+                }
+                return@launch
+            }
+            status = "连不上：$reply"
+            detail = reply
         }
     }
 
@@ -473,7 +534,8 @@ fun TvRemoteApp(
     }
 
     LaunchedEffect(Unit) {
-        scan()
+        // 有上次的地址就直接连；没有才退回到扫描。
+        autoConnect()
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -759,7 +821,7 @@ private fun Field(
     Column(modifier) {
         Text(label, color = InkDim, fontSize = 11.sp)
         Spacer(Modifier.height(4.dp))
-        // 自绘 BasicTextField 在这台 vivo 上会吞字（输入 m810125228 进框变 m0125228，
+        // 自绘 BasicTextField 在这台 vivo 上会吞字（输入 <REDACTED> 进框变 m0125228，
         // 连删都删不掉），换成 material3 的输入组件，输入法走标准 InputConnection。
         OutlinedTextField(
             value = value,

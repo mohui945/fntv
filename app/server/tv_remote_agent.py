@@ -361,38 +361,68 @@ def _mark_paired():
 
 PAIRED_IPS_FILE = os.path.join(
     os.path.expanduser("~"), ".local", "state", "fnos-tv", "remote-paired-ips.json")
+# 配对记忆的有效期。以前过一次窗口就永久发 token；给个 30 天，长期不用的
+# 手机下次还得在电视上点一下，代价很小。
+PAIRED_TTL = 30 * 86400
 
 
-def _paired_ips():
-    """已经配对过的手机 IP 白名单。
+def _paired_entries():
+    """读白名单文件，返回 [{"ip": str, "at": float}]。
 
-    真机反馈（2026-12-09）：手机上「局域网连过一次，下次还得重新扫描点一下」。
-    根因是发现协议只在配对窗口开着时才带 token，窗口一关，老手机再扫就拿到
-    {need_pair: true}，只剩「去电视上点允许配对」一条路。既然这台手机已经
-    用正确的 token 控过电视，就按 IP 记住它：下次扫描照旧给它 token。
-    没配对过的机器仍然要等窗口——审计 F-05「谁问谁拿 token」的口子不重开。
+    兼容老格式（纯字符串数组）：老条目按"现在还在有效期内"算，升级后第一次
+    写入就换成新格式。
     """
     try:
         with open(PAIRED_IPS_FILE, encoding="utf-8") as fh:
             data = json.load(fh)
-        return {str(x) for x in data if isinstance(x, str)}
     except (OSError, ValueError):
-        return set()
+        return []
+    out = []
+    if not isinstance(data, list):
+        return out
+    now = time.time()
+    for item in data:
+        if isinstance(item, str) and item:
+            out.append({"ip": item, "at": now})
+        elif isinstance(item, dict):
+            ip = str(item.get("ip") or "")
+            try:
+                at = float(item.get("at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            if ip:
+                out.append({"ip": ip, "at": at})
+    return out
+
+
+def _paired_ips():
+    """还在有效期内的已配对手机 IP。
+
+    审计 FNTV-06（2026-12-10）：两条一起修。
+      1. 记的是**真正的来源地址**。原来这里存的是 probe.getsockname() 拿到
+         的本机出口地址（相当于把 NAS 自己的 IP 写进白名单），于是同一网段
+         任何设备来问都会命中，等于一台手机配对、全网段永久拿 token。
+      2. 加 30 天有效期（PAIRED_TTL），长期不用的记忆自动失效。
+    """
+    now = time.time()
+    return {e["ip"] for e in _paired_entries() if now - e["at"] <= PAIRED_TTL}
 
 
 def _remember_paired_ip(ip):
+    """把来源 IP 记进白名单（带时间戳）。"""
+    ip = str(ip or "").strip()
     if not ip:
         return
-    ips = _paired_ips()
-    if ip in ips:
-        return
-    ips.add(ip)
+    now = time.time()
+    entries = _paired_entries()
+    entries = [e for e in entries if now - e["at"] <= PAIRED_TTL and e["ip"] != ip]
+    entries.append({"ip": ip, "at": now})
     try:
         d = os.path.dirname(PAIRED_IPS_FILE)
         if d:
             os.makedirs(d, mode=0o700, exist_ok=True)
         with open(PAIRED_IPS_FILE, "w", encoding="utf-8") as fh:
-            json.dump(sorted(ips), fh)
+            json.dump(entries, fh)
         os.chmod(PAIRED_IPS_FILE, 0o600)
     except OSError as exc:
         print("[remote] 记录配对 IP 失败：%r" % (exc,), flush=True)
@@ -413,17 +443,21 @@ def serve_discovery(port, cmd_port, token):
         data, addr = sock.recvfrom(1024)
         if not data or DISCOVER_MAGIC not in data.decode("utf-8", "ignore"):
             continue
-        ip = addr[0]
+        src = addr[0]                       # 真正的来源地址（白名单只认它）
+        ip = src
         try:
             # 用发请求的那条链路地址回，多网卡(VPN/局域网)才不发错
             probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            probe.connect((ip, port))
+            probe.connect((src, port))
             ip = probe.getsockname()[0]
             probe.close()
         except OSError:
             pass
-        # 窗口开、或者这台手机以前配对成功过（按 IP 认），就继续给 token。
-        open_ = _pair_window_left() > 0 or ip in _paired_ips()
+        # 窗口开、或者这台手机以前配对成功过（按**来源 IP**认），就继续给 token。
+        # 审计 FNTV-06：以前这里和下面的 _remember 用的都是上面被改写成
+        # 本机出口地址的 ip，等于把 NAS 自己写进了白名单 —— 一台手机配对过，
+        # 同网段谁来问都拿得到 token。现在只认 addr[0]。
+        open_ = _pair_window_left() > 0 or src in _paired_ips()
         reply = {
             "magic": DISCOVER_REPLY,
             "name": host,
@@ -442,11 +476,15 @@ def serve_discovery(port, cmd_port, token):
         sock.sendto(json.dumps(reply, ensure_ascii=False).encode(), addr)
         if open_:
             _mark_paired()
-            _remember_paired_ip(ip)
+            _remember_paired_ip(src)
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "tv-remote-agent/0.2"
+    # 入向 socket 超时（FNTV-09 2026-12-10）。这个后端是唯一挂在 0.0.0.0
+    # 上的（手机遥控 18690），没有超时的话局域网随便几条慢连接就能把线程
+    # 全占住，遥控直接失灵。
+    timeout = 15
 
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode()
