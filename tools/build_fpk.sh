@@ -42,6 +42,12 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/voice_call.py" \
     "$ROOT/app/server/tv_voice_register.py" \
     "$ROOT/app/server/tv_display.py" \
+    "$ROOT/app/server/fnos_tv_plugin.py" \
+    "$ROOT/app/server/fnos_tv_plugin_host.py" \
+    "$ROOT/app/server/fnos_tv_tile.py" \
+    "$ROOT/app/server/tv_home_grid.py" \
+    "$ROOT/app/server/fntv_plugin.py" \
+    "$ROOT/app/server/tv_plugin_register.py" \
     "$ROOT/app/server/guangya_proxy.py" \
     "$ROOT/app/server/album_client.py" \
     "$ROOT/app/www/files/server.py" \

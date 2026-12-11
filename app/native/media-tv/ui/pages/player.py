@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import subprocess
 import time
 
 from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
@@ -38,6 +39,45 @@ from player.mpv import MpvPlayer, MpvError
 from ui.pages.base import Page
 
 OSD_HIDE_MS = 5000
+# 源码透传（bitstream）交给功放解码的格式：mpv 的 --audio-spdif 白名单。
+# 只列真正有消费级码流的：AC3 / EAC3(DD+) / DTS / DTS-HD / TrueHD。
+# AAC、FLAC、Vorbis 这些不存在「原码送功放」这条路（功放不认），开了也照常解码。
+SPDIF_FORMATS = "ac3,eac3,dts,dts-hd,truehd"
+
+
+def pulse_default_sink():
+    """当前 PulseAudio 默认输出的 sink 名；拿不到返回空串。"""
+    try:
+        out = subprocess.run(["pactl", "info"], capture_output=True, text=True, timeout=2)
+    except Exception:
+        return ""
+    for line in (out.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("Default Sink:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def sink_supports_spdif(sink):
+    """这个输出口能不能送 IEC61937（Dolby/DTS 原码）。
+
+    直通只对 HDMI 接功放/回音壁有意义。往 3.5mm 模拟口塞 EAC3 帧的结果是
+    **一声不响**，用户会以为「开了直通电视就没声音了」。判定故意放宽一点，
+    别把真能直通的机器误判成不支持。
+    """
+    if not sink:
+        return False
+    if "hdmi" in sink.lower():
+        return True
+    try:
+        out = subprocess.run(["pactl", "list", "sinks"], capture_output=True, text=True, timeout=2)
+    except Exception:
+        return False
+    blocks = [c for c in (out.stdout or "").split("Sink #") if ("Name: " + sink) in c]
+    low = "\n".join(blocks).lower()
+    if not low:
+        return False
+    return "iec958" in low or "iec61937" in low or "active port: hdmi" in low
 # ---------------------------------------------------------------- 设计稿尺寸（1920x1080）
 # 全部取自原版截图 1280x720 * 1.5 的测量值，实际绘制统一经 T.S() 缩放。
 MARGIN = 80                   # 左右内容边距（原版 54@720）
@@ -741,8 +781,28 @@ class PlayerPage(Page):
             self.hw_decoder = ""
             self._hw_probed = False
             self._intel_tried = False
+            # 音频直通必须在这里落到命令行上。以前只在「播放设置 → 音频直通」
+            # 里 set_prop：换个片、重开应用就丢，面板里开的「源码透传」看着
+            # 设了却没效果（2026-12-11 用户报的就是这个）。顺便重读一次配置，
+            # 面板改完不用退出应用，下一次起播就按新值走。
+            try:
+                self.ctx.config.load()
+            except Exception:
+                pass
+            self.audio_spdif = self._cfg_bool("audio_spdif", False)
+            extra = []
+            if self.audio_spdif:
+                sink = pulse_default_sink()
+                if sink_supports_spdif(sink):
+                    extra = ["--audio-spdif=" + SPDIF_FORMATS]
+                else:
+                    # 输出口不是 HDMI：真送原码只会静音。这里按 PCM 走，并说清楚原因，
+                    # 别让用户对着一片安静的画面猜。
+                    self.audio_spdif = False
+                    self.toast("当前输出口不支持源码直通，已按 PCM 输出", 3000)
             self.mpv = MpvPlayer(int(self.video.winId()), self.play_url,
-                                 self.ctx.api.token, hwdec="vaapi" if hw else "no")
+                                 self.ctx.api.token, hwdec="vaapi" if hw else "no",
+                                 extra_args=extra or None)
             self.mpv.start()
             if self.position > 5:
                 self.mpv.seek_absolute(self.position)
@@ -1137,9 +1197,14 @@ class PlayerPage(Page):
             self._set_mpv_prop("audio-channels", "auto")
 
     def _apply_audio_spdif(self, enabled):
+        """播放中切换直通（OSD 手动）。和面板共用 audio_spdif 这一个键。"""
         self.audio_spdif = bool(enabled)
         self._cfg_set("audio_spdif", enabled)
-        self._set_mpv_prop("audio-spdif", "ac3,eac3,dts,dts-hd,truehd" if enabled else "")
+        self._set_mpv_prop("audio-spdif", SPDIF_FORMATS if enabled else "")
+        if self.audio_spdif and not sink_supports_spdif(pulse_default_sink()):
+            # 允许用户设（可能正打算接功放），但先把后果说明白：
+            # 模拟口收到 EAC3/DTS 原码是没声音的，不是播放器坏了。
+            self.toast("当前输出口不是 HDMI，开了直通可能没声音", 3000)
 
     # ---------------- OSD 显隐 / 布局 ----------------
     def title_text(self):

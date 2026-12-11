@@ -46,15 +46,19 @@ async def _ws_login(host, port, user, password, timeout=10.0):
 
     url = "wss://%s:%s/websocket?type=main" % (host, port)
     # 自签证书：不做 CA 校验，改用 tls_pin 的 TOFU 指纹固定（见 tls_pin.py）。
-    ctx = tls_pin.make_context() if tls_pin is not None else ssl.create_default_context()
+    # 审计 FNTV-04（2026-12-10）：tls_pin 缺失时**不许**退化成 CERT_NONE ——
+    # 那等于把 NAS 明文口令（sha256 后仍是等价凭据）送给同网段任何中间人。
+    # 部署缺文件就该明确报错，而不是静默降级。
     if tls_pin is None:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        raise RuntimeError("tls_pin 模块缺失：拒绝在无指纹固定下登录 NAS"
+                           "（重新安装本应用即可恢复）")
+    ctx = tls_pin.make_context()
 
     async with websockets.connect(url, ssl=ctx, max_size=16 * 1024 * 1024,
                                   open_timeout=timeout) as ws:
         if tls_pin is not None:
             tls_pin.verify_websocket(ws, host)
+
         async def recv(t=timeout):
             raw = await asyncio.wait_for(ws.recv(), timeout=t)
             return json.loads(raw)
@@ -127,16 +131,14 @@ def _sha256_hex(text):
 
 
 def _post_json(url, payload, timeout=10.0):
-    import ssl
     import urllib.request
 
-    if tls_pin is not None:
-        opener = tls_pin.pinned_opener()
-    else:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+    # 审计 FNTV-04：tls_pin 缺失时不再静默退化成 CERT_NONE。宁可这次登录
+    # 失败（调用方把异常吞掉返回空 token，界面提示重新登录），也不把口令
+    # 送给一个没有固定指纹的连接。
+    if tls_pin is None:
+        raise RuntimeError("tls_pin 模块缺失：拒绝在无指纹固定下请求 NAS 接口")
+    opener = tls_pin.pinned_opener()
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")

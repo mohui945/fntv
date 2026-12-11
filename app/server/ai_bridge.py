@@ -66,7 +66,9 @@ def conf_path():
 def load_config():
     data = {"base": "", "key": "", "model": "", "prompt": "", "timeout": "",
             "search": "1", "search_engine": "auto", "search_key": "",
-            "search_base": "", "weather_city": ""}
+            "search_base": "", "weather_city": "",
+            # 审计 FNTV-01（2026-12-10）：密钥归属。见 key_for()。
+            "key_host": "", "search_host": ""}
     try:
         with open(conf_path(), encoding="utf-8") as fh:
             for line in fh:
@@ -89,9 +91,50 @@ def _atomic_write(path, body, mode=0o600):
     os.replace(tmp, path)
 
 
+def _host_of(url):
+    """取 URL 的主机名（小写、去掉端口）。取不出来返回空串。"""
+    try:
+        from urllib.parse import urlparse
+        return (urlparse(str(url or "").strip()).hostname or "").lower()
+    except Exception:                                  # noqa: BLE001
+        return ""
+
+
+def key_for(cfg, base=""):
+    """这个 base 能不能带已存的密钥（审计 FNTV-01 2026-12-10）。
+
+    密钥是「填给某个接口地址」的凭据。以前它跟着 base 走：谁能改 base，
+    下一句提问就把 Bearer 送到他家去。现在把密钥绑在它被填写时的那台
+    主机上——base 换了主机就不再带 Key，宁可用不了也不能送出去。
+    """
+    key = str(cfg.get("key") or "")
+    if not key:
+        return ""
+    saved = str(cfg.get("key_host") or "") or _host_of(cfg.get("base"))
+    target = _host_of(base or cfg.get("base"))
+    if not saved or not target:
+        return ""
+    return key if saved == target else ""
+
+
+def search_key_for(cfg):
+    """SearXNG 的检索密钥同一套规矩（只发给它被填写时那台主机）。"""
+    key = str(cfg.get("search_key") or "")
+    if not key:
+        return ""
+    saved = str(cfg.get("search_host") or "") or _host_of(cfg.get("search_base"))
+    target = _host_of(cfg.get("search_base"))
+    if not saved or not target:
+        return ""
+    return key if saved == target else ""
+
+
 def save_config(patch):
     """保存配置。密钥留空表示「不改」，避免前端把掩码写回去。"""
     cur = load_config()
+    old_host = _host_of(cur.get("base"))
+    old_search_host = _host_of(cur.get("search_base"))
+    key_given = bool(str(patch.get("key") or "").strip())
     for k in ("base", "key", "model", "prompt", "timeout",
               "search", "search_engine", "search_key", "search_base",
               "weather_city"):
@@ -101,10 +144,29 @@ def save_config(patch):
         if k in ("key", "search_key") and not val:
             continue                # 密钥留空=不改，别把掩码写回去
         cur[k] = val
+    new_host = _host_of(cur.get("base"))
+    # 审计 FNTV-01（2026-12-10）：密钥绑住它被填写时那台主机。
+    # 换了主机的 base 时**不销毁**用户填的密钥（前端回填空/掩码也不能覆盖，
+    # 用户把地址改回去还要能接着用），但归属仍是原来那台：key_for() 只认
+    # key_host，所以它绝不会被发到新地址上。
+    if key_given:
+        cur["key_host"] = new_host
+    elif cur.get("key"):
+        cur["key_host"] = old_host
+    else:
+        cur["key_host"] = ""
+    new_search_host = _host_of(cur.get("search_base"))
+    if str(patch.get("search_key") or "").strip():
+        cur["search_host"] = new_search_host
+    elif cur.get("search_key"):
+        cur["search_host"] = old_search_host
+    else:
+        cur["search_host"] = ""
     body = "".join("%s=%s\n" % (k, cur[k])
                    for k in ("base", "key", "model", "prompt", "timeout",
                              "search", "search_engine", "search_key",
-                             "search_base", "weather_city"))
+                             "search_base", "weather_city",
+                             "key_host", "search_host"))
     try:
         os.makedirs(os.path.dirname(conf_path()), exist_ok=True)
     except OSError:
@@ -133,10 +195,13 @@ def status(refresh=False):
         err = "还没填接口地址（面板「AI 助手」里填 OpenAI 兼容的 /v1 地址）"
     elif not cfg["model"]:
         err = "还没填模型名"
+    elif cfg["key"] and not key_for(cfg, cfg["base"]):
+        err = "接口地址换过主机，已存的密钥不再跟着走，请重新填一次密钥"
     return {"available": ok, "configured": ok, "logged_in": ok,
             "account": cfg["model"], "model": cfg["model"],
             "base": cfg["base"], "key": _mask(cfg["key"]),
             "has_key": bool(cfg["key"]), "prompt": cfg["prompt"],
+            "key_orphaned": bool(cfg["key"]) and not key_for(cfg, cfg["base"]),
             "timeout": cfg["timeout"], "error": err,
             "search": search_on(cfg), "search_engine": cfg["search_engine"] or "auto",
             "search_base": cfg["search_base"],
@@ -161,7 +226,7 @@ def _search_context(cfg, q):
     try:
         return search_bridge.context_block(
             q, engine=cfg.get("search_engine") or "auto",
-            key=cfg.get("search_key") or "",
+            key=search_key_for(cfg),
             base=cfg.get("search_base") or "",
             weather_city=cfg.get("weather_city") or "")
     except Exception as exc:                      # noqa: BLE001
@@ -350,8 +415,15 @@ def ask(prompt, timeout=None, sys_prompt=None, **_ignored):
     }
     headers = {"Content-Type": "application/json; charset=utf-8",
                "Accept": "application/json"}
-    if cfg["key"]:
-        headers["Authorization"] = "Bearer " + cfg["key"]
+    key = key_for(cfg, base)
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    elif cfg["key"]:
+        # 有 Key，但它属于另一台主机：宁可这次答不出来，也不把它送出去。
+        return (False,
+                "接口地址已经不是填密钥时那一台了（%s），已存的 Key 不会带来。"
+                "请在面板「AI 助手」里重新填一次地址和密钥。"
+                % (_host_of(base) or base), {})
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     # 免费模型排队会偶发几十秒不回（实测同一句 9 秒 / 84 秒 / 超时三种都遇到过），
     # 超时或 429 就再打一次：新连接基本能挤进去，比让用户听一句「没回答」强。

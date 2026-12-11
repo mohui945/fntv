@@ -64,8 +64,15 @@ def log(msg):
     桌面会话里 /tmp/fnos-tv-asr-1000.log 根本不存在），输出全进了没有人读的
     管道——量小的时候看着没事，攒满 64KB 就会把服务卡死。这里自己 append，
     启动器那边把管道直接丢 /dev/null。
+
+    FNTV-12：服务是常驻的，日志不能只 append 不轮转，超过 2MB 滚一份。
     """
     line = "[asr] %s\n" % msg
+    try:
+        if os.path.getsize(LOG_PATH) > 2 * 1024 * 1024:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+    except OSError:
+        pass
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(line)

@@ -186,27 +186,31 @@ def test_build_parser_tolerates_empty_service_port(panel, monkeypatch):
     assert args.port == 18620
 
 
-def test_fresh_install_keeps_panel_open_when_password_empty(panel):
-    """首次安装留空面板密码：保持空 = 局域网免密，不能自作主张生成随机口令。
+def test_fresh_install_enables_default_password(panel):
+    """首次安装（就算回调传了空密码）：默认有密码，并要求首登改密。
 
-    真机 1.9.73 回归：自动生成随机口令后，用户以为「留空」是开放，结果
-    局域网访问全部 401，连自己填的密码也被旧值顶掉。
+    2026-12-11 用户拍板替换旧语义：原先「留空 = 局域网免密」，现在面板
+    装上就是 admin / 123456789，改密之前只开放改密页。
     """
     assert not Path(panel.CONF_PATH).exists()
 
     assert _run(panel, ["apply", "--de", "tv", "--panel-pwd", ""]) == 0
 
     conf = _conf(panel)
-    assert conf["panel_pwd"] == "", "用户留空就必须保持空，不能生成随机口令"
-    assert not Path(panel.INITIAL_PWD_PATH).exists(), "留空时不能留下初始密码文件"
+    assert conf["panel_pwd"] == "123456789", "空值必须回落成默认口令"
+    assert conf["panel_must_change"] == "1", "默认口令必须带着改密标记"
+    assert conf["panel_user"] == "admin"
+    assert not Path(panel.INITIAL_PWD_PATH).exists(), "不再留初始随机口令文件"
 
 
 def test_apply_empty_password_removes_stale_initial_file(panel):
-    """从有密码改回空：要清掉历史初始密码文件，否则用户会继续拿旧口令试。"""
+    """从自己设的密码改回空：同样回落默认口令 + 强制改密，并清掉旧初始文件。"""
     assert _run(panel, ["apply", "--de", "tv", "--panel-pwd", "old-secret"]) == 0
     Path(panel.INITIAL_PWD_PATH).write_text("stale\n", encoding="utf-8")
 
     assert _run(panel, ["apply", "--de", "tv", "--panel-pwd", ""]) == 0
 
-    assert _conf(panel)["panel_pwd"] == ""
+    conf = _conf(panel)
+    assert conf["panel_pwd"] == "123456789"
+    assert conf["panel_must_change"] == "1"
     assert not Path(panel.INITIAL_PWD_PATH).exists()

@@ -122,11 +122,14 @@ def test_native_scheme_origin_allowlist():
 
 
 def test_peer_local_only_trusts_root_gateway():
-    """空密码免密只对「网关这一跳」和局域网成立。
+    """_peer_local 只回答「是不是真·本机这一跳」（FNTV-01/05 起收紧）。
 
     app.sock 改成 0600 root-only 之后，能连上来的只有 trim_http_cgi（root），
     而它对 /app/fnos-desktop 要求管理员登录，所以 unix:0:* 可以按本机放行；
-    其它 uid 的 unix 对端（本机普通账号伪造）一律不算本机。局域网直连照旧。
+    其它 uid 的 unix 对端（本机普通账号伪造）一律不算本机。
+
+    局域网私网来源不再算「本机」：空密码时它仍然能用面板（_peer_lan），
+    但「改密钥 / 改密码 / 装包」这类动作只认本机（_secret_ok）。
     """
     panel = load(os.path.join(SERVER, "panel.py"), "panel_peer_local")
     h = object.__new__(panel.Handler)
@@ -134,12 +137,33 @@ def test_peer_local_only_trusts_root_gateway():
         ("unix:0:12345", True),
         ("unix:1000:7", False),
         ("unix", False),
-        ("192.168.5.7", True),
-        ("10.1.2.3", True),
-        ("8.8.8.8", False),
+        ("127.0.0.1", True),
         ("::1", True),
+        ("192.168.5.7", False),      # 局域网 ≠ 本机
+        ("10.1.2.3", False),
+        ("169.254.1.1", False),      # link-local 不算（FNTV-05）
+        ("8.8.8.8", False),
         ("", False),
     ]
     for peer, want in cases:
         h.client_address = (peer, 0)
         assert h._peer_local() is want, (peer, want)
+
+
+def test_peer_lan_keeps_lan_but_drops_link_local():
+    """空密码的产品语义（局域网免密）保留，但公网与 link-local 不算内网。"""
+    panel = load(os.path.join(SERVER, "panel.py"), "panel_peer_lan")
+    h = object.__new__(panel.Handler)
+    cases = [
+        ("192.168.5.7", True),
+        ("10.1.2.3", True),
+        ("172.20.1.1", True),
+        ("127.0.0.1", True),
+        ("169.254.10.20", False),
+        ("8.8.8.8", False),
+        ("1.1.1.1", False),
+        ("", False),
+    ]
+    for peer, want in cases:
+        h.client_address = (peer, 0)
+        assert h._peer_lan() is want, (peer, want)

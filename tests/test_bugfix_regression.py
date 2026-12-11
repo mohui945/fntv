@@ -179,7 +179,8 @@ def test_bug4_cli_path_write_conf_also_revokes(panel_env):
 # ---------------------------------------------------------------- BUG-3
 
 def test_bug3_get_tv_apps_is_read_only(panel_env, monkeypatch):
-    _set_pwd("")
+    # 2026-12-11：面板不再有「空密码内网免密」，这里改成先设口令再登录拿 Cookie。
+    _set_pwd("s3cret")
     apps = [{"name": "A", "url": "http://a.example/"},
             {"name": "B", "url": "http://b.example/"}]
     with open(panel.TV_APPS_CONF, "w", encoding="utf-8") as fh:
@@ -187,9 +188,11 @@ def test_bug3_get_tv_apps_is_read_only(panel_env, monkeypatch):
     monkeypatch.setattr(panel, "backfill_app_icons", lambda apps: 1)
     srv, base = _serve(panel.Handler)
     try:
+        cookie = _login(base, "s3cret")
+        assert cookie, "登录没拿到 Cookie"
         mt0 = os.stat(panel.TV_APPS_CONF).st_mtime_ns
         time.sleep(0.01)
-        code, body, _ = _http("GET", base + "/api/tv-apps")
+        code, body, _ = _http("GET", base + "/api/tv-apps", cookie=cookie)
         assert code == 200 and json.loads(body)["ok"]
         assert os.stat(panel.TV_APPS_CONF).st_mtime_ns == mt0, "GET 仍在写盘"
     finally:

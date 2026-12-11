@@ -267,6 +267,8 @@ def detect_nas_url():
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "fnos-tv-album/1.0"
+    # 入向 socket 超时（FNTV-09 2026-12-10）：默认 None 会让慢速连接永久占线程。
+    timeout = 30
 
     def log_message(self, fmt, *args):
         pass

@@ -188,24 +188,26 @@ def test_normalize_drops_shell_native_entry():
     assert names == ["好应用"], names
 
 
-def test_empty_password_requires_private_peer():
+def test_no_password_no_access_even_from_lan():
+    """2026-12-11：面板不再有「空密码 = 内网免密」。
+
+    空口令在真实服务里会被兜成默认口令（见 Handler._password），这里直接
+    喂空串，验证的是「没 Cookie 一律拒」——内网、回环、网关、公网没区别。
+    """
     panel, tmp, old = _load_panel()
 
     class Fake(panel.Handler):
         def __init__(self, peer, pw=""):        # 不走 BaseHTTPRequestHandler.__init__
             self.client_address = (peer, 1234)
+            self.headers = {}
             self._pw = pw
 
         def _password(self):
             return self._pw
 
-    assert Fake("192.168.5.20")._auth_ok() is True
-    assert Fake("127.0.0.1")._auth_ok() is True
-    # unix socket（统一网关）是 0666，本机任何用户都能连，不能算"已登录"
-    assert Fake("unix")._auth_ok() is False
-    assert Fake("")._auth_ok() is False
-    assert Fake("8.8.8.8")._auth_ok() is False
-    assert Fake("2001:4860:4860::8888")._auth_ok() is False
+    for peer in ("192.168.5.20", "127.0.0.1", "unix", "", "8.8.8.8",
+                 "2001:4860:4860::8888"):
+        assert Fake(peer)._auth_ok() is False, "来源 %r 不该放行" % (peer,)
 
 
 def test_ai_config_not_loopback_exempt():
@@ -274,16 +276,39 @@ def test_pair_route_is_post_only():
     panel, _tmp, _old = _load_panel()
     base = _mkroot()
     srv = None
+    old_conf = panel.CONF_PATH
     try:
+        # 2026-12-11：面板恒有密码，这条路由也要先登录。顺手把配置指到临时
+        # 目录，绝不能写到真机 /var/apps 下。
+        panel.CONF_PATH = os.path.join(base, "desktop.conf")
+        conf, err = panel.validate({"panel_pwd": "pair-secret"})
+        assert err is None, err
+        panel.write_conf(conf)
+        panel.TOKENS.clear()
+        panel._LOGIN_FAILS.clear()
+
         panel.REMOTE_PAIR_FILE = os.path.join(base, "remote-pair")
         srv = ThreadingHTTPServer(("127.0.0.1", 0), panel.Handler)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
+        # 登录拿 Cookie（302 不跟随，Set-Cookie 在跳转响应上）
+        import http.client as http_client
+        conn = http_client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/login", body="u=admin&p=pair-secret",
+                     headers={"Content-Type":
+                              "application/x-www-form-urlencoded"})
+        resp = conn.getresponse()
+        resp.read()
+        cookie = (resp.getheader("Set-Cookie") or "").split(";")[0]
+        conn.close()
+        assert cookie, "登录没拿到 Cookie"
+
         root = "http://127.0.0.1:%d" % port
         req = urllib.request.Request(
             root + "/api/remote/pair", data=b"{}",
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers={"Content-Type": "application/json", "Cookie": cookie},
+            method="POST")
         with urllib.request.urlopen(req, timeout=5) as resp:
             got = json.loads(resp.read().decode("utf-8"))
         assert got.get("ok") is True, got
@@ -292,14 +317,17 @@ def test_pair_route_is_post_only():
 
         # GET 不是开窗口的入口（浏览器预取/分享链接都不该放行新手机）
         os.unlink(panel.REMOTE_PAIR_FILE)
+        req_get = urllib.request.Request(root + "/api/remote/pair",
+                                         headers={"Cookie": cookie})
         try:
-            with urllib.request.urlopen(root + "/api/remote/pair", timeout=5) as resp:
+            with urllib.request.urlopen(req_get, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8") or "{}")
             assert body.get("ok") is not True, body
         except urllib.error.HTTPError:
             pass
         assert not os.path.exists(panel.REMOTE_PAIR_FILE)
     finally:
+        panel.CONF_PATH = old_conf
         if srv is not None:
             srv.shutdown()
             srv.server_close()

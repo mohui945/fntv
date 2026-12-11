@@ -84,6 +84,24 @@ def _ec_masters():
     return items
 
 
+def _plain_sink(name):
+    """把「回声消除自己造出来的那条 sink」还原成它的 master。
+
+    真机踩到（2026-12-10）：默认输出曾经被设成
+    `alsa_output.platform-pcspkr.mono-fallback.echo-cancel` —— 那是
+    module-echo-cancel 自己建的 sink。再拿它当 sink_master 去加载模块，
+    PulseAudio 只会回「Master sink not found」，然后这条路径每 15 秒重试
+    一次、永远失败（日志里刷满了同一行）。所以进这个函数前必须先剥掉后缀，
+    master 只能是真实设备。
+    """
+    name = (name or "").strip()
+    if not name:
+        return ""
+    if name.endswith(".echo-cancel"):
+        return name[:-len(".echo-cancel")]
+    return name
+
+
 def echo_cancel_source(mic, sink=None, force=False):
     """确保 `fnos_tv_ec` 存在且对着「当前默认输出」；做不到返回空串。
 
@@ -92,7 +110,7 @@ def echo_cancel_source(mic, sink=None, force=False):
     都跟着乱。所以 masters 对不上就重建。
     """
     mic = mic or pick_mic()
-    sink = sink or default_sink()
+    sink = _plain_sink(sink or default_sink())
     if not mic or not sink:
         return ""
     names = list_sources()
