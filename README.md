@@ -5,7 +5,7 @@
 
 本项目以 fnOS 应用包（`.fpk`）形式发布，安装后出现在飞牛桌面的应用列表里。
 
-> **版本**：当前 **v0.0.4**（2026-12-12），对应桌面本体内部版本 2.7.45。仓库里的源码
+> **版本**：当前 **v0.0.5**（2026-12-12），对应桌面本体内部版本 2.7.48。仓库里的源码
 > 仍沿用内部版本号，两者是「发布线」与「开发线」的关系：对外发布按 0.0.x 起算，内部迭代照旧 2.x。
 
 ## 功能
@@ -20,6 +20,31 @@
 - **只装一个桌面**：安装器只提供 TV 电视桌面（X + lightdm + openbox + Qt6 WebEngine），不再提供 XFCE / GNOME 等通用桌面，也不装输入法、系统浏览器、VNC。依赖随包离线附带，断网也能装完。
 
 ## 更新日志
+
+### v0.0.5（2026-12-12）对比 v0.0.4
+
+本体从 2.7.45 升到 2.7.48。这一版几乎全是「别人装完用不了」的那类问题：
+
+**从飞牛 App 点开只有一屏「拒绝连接」（2.7.48）**
+服务一直是好的——同一时刻 curl 18620 回 200，5666/5667 的网关入口也回 200。坏在 scheme：
+App 从 https 的主界面点进来会照抄 https，去连 `https://<NAS>:18620`，而面板只讲明文 HTTP，
+TLS 握手被 RST，浏览器就报「拒绝连接」，同一个地址用 http 打开反而正常。
+现在 18620 同一端口认首字节：`0x16`（TLS ClientHello）就地用证书握手，其余仍按 HTTP 走；
+证书优先用飞牛自己那张（`/usr/trim/nginx/conf/server.crt`，App 访问 5667 用的就是它），拿不到再自签。
+顺带把 accept 队列从 Linux 默认的 5 放到 128——App 打开面板是一口气十几条请求，队列一窄就会被内核丢成和「没起来」一模一样的拒绝连接。
+
+**面板密码不再自相矛盾（2.7.46）**
+安装向导原来写着「留空＝局域网内免密访问」，而后端从 2.7.16 起就是「留空＝默认口令 123456789、
+首次登录必须改」。现在两页都按实情写，随机口令那份过期说明删掉。默认账号 `admin`。
+
+**首页布局可以一键回默认（2.7.46）**
+面板「首页布局」多了「恢复默认布局」：一次清掉所有手写坐标。之前拖一次就把「当时的自动位置」
+存成了永久钉子，插件卸了也不回来——真机上「相册常年在第 3 行」就是这么来的。
+
+**桌宠不再是磁贴上方那块白底的来源（2.7.47）**
+宠物舞台底下有一张烤好的背景图（不透明控件得自己补底），磁贴换位/重建后没人告诉它，
+旧底一直贴着。现在底盘记指纹（兄弟控件 id + 几何），一变就重抓；首页挂载时等磁贴画完再抓，
+抓到整片透明/死白直接判失败重试。
 
 ### v0.0.4（2026-12-12）对比 v0.0.3
 
@@ -209,8 +234,8 @@ AI 助手按次花钱、装机链路不再假成功」。
 ## 安装
 
 图形界面：飞牛桌面 → 应用中心 → 设置 → 手动安装应用 → 选择
-[fnos-tv-desktop_2.7.45_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.4/fnos-tv-desktop_2.7.45_x86.fpk)
-（在 [Releases](https://github.com/mohui945/fntv/releases/tag/v0.0.4) 下载；也可用 `tools/build_fpk.sh` 自行构建）。
+[fnos-tv-desktop_2.7.48_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.5/fnos-tv-desktop_2.7.48_x86.fpk)
+（在 [Releases](https://github.com/mohui945/fntv/releases/tag/v0.0.5) 下载；也可用 `tools/build_fpk.sh` 自行构建）。
 
 命令行（向导字段必须用 `-e` 传入）：
 
@@ -294,16 +319,16 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 ## 下载安装包
 
 所有安装包都挂在 [Releases](https://github.com/mohui945/fntv/releases) 的附件里：
-本体最新版在 [v0.0.4](https://github.com/mohui945/fntv/releases/tag/v0.0.4)，
+本体最新版在 [v0.0.5](https://github.com/mohui945/fntv/releases/tag/v0.0.5)，
 其余配套应用这次没有改动，仍沿用 [v0.0.2](https://github.com/mohui945/fntv/releases/tag/v0.0.2) 的包。
 仓库本身只放源码，不提交二进制（避免仓库随每次发版无限膨胀）。
 
-> 请只下最新那一版的本体包。v0.0.2（2.5.49）与 v0.0.3（2.7.17）的本体包还挂在旧 Release 里，
-> 装旧包会遇到已在 2.7.2 / 2.7.16 修掉的问题（典型是「从飞牛应用入口打开只剩 nginx 405」）。
+> 请只下最新那一版的本体包。v0.0.2（2.5.49）／v0.0.3（2.7.17）／v0.0.4（2.7.45）的本体包还挂在旧 Release 里，
+> 装旧包会遇到「从飞牛应用入口打开只剩 nginx 405」或「从 App 点开只有拒绝连接」这类已经在 2.7.2 / 2.7.48 修掉的问题。
 
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [fnos-tv-desktop_2.7.45_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.4/fnos-tv-desktop_2.7.45_x86.fpk) | 飞牛TV桌面（本体） | 2.7.45 | 电视桌面 + 面板 + 内置入口；插件沙箱、宠物气泡/坐睡、AI 服务端搜索与配额、装机链路加固都在这版 |
+| [fnos-tv-desktop_2.7.48_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.5/fnos-tv-desktop_2.7.48_x86.fpk) | 飞牛TV桌面（本体） | 2.7.48 | 电视桌面 + 面板 + 内置入口；**修「从飞牛 App 点开只有拒绝连接」**（同端口 http/https）、面板口令文案、首页恢复默认布局、桌宠底盘过期 |
 | [fn-music-tv_1.1.19_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fn-music-tv_1.1.19_x86.fpk) | 音乐TV | 1.1.19 | 音乐播放，对接 fnOS 音乐库；支持语音「播放我收藏的歌曲」；4K 下列表两列、播放页按设计画布排版 |
 | [guangyapan-tv_2.9.2_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/guangyapan-tv_2.9.2_x86.fpk) | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | [fn-hongguo-tv_1.3.1_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fn-hongguo-tv_1.3.1_x86.fpk) | 红果短剧 TV | 1.3.1 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
