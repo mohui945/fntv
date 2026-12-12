@@ -209,7 +209,7 @@ laomi 构建 APK → scp 到 kankan → adb install -r → adb screencap 回传�
 ### 5.3 验收清单
 
 - [x] LAN 内 20 秒发现 kankan（§12.9 自动扫到并自动填 token）
-- [x] 手动填 `100.66.1.13:18620` 能连（§12.7 测试连接）
+- [x] 手动填 `192.0.2.13:18620` 能连（§12.7 测试连接）
 - [~] 配对码错 5 次锁 5 分钟 —— **方案作废**：§12.8 改成发现回包带 token，不走配对码
 - [x] 方向键单击/连发、OK 长按、返回逐级退、首页回桌面
 - [x] 音量在第三方全屏前台仍生效（§12.20：mpv 全屏时 30%→35%→40%）
@@ -272,7 +272,7 @@ laomi 构建 APK → scp 到 kankan → adb install -r → adb screencap 回传�
 
 ## 9. M0 验证记录（真机已通）
 
-时间：2026-12-01。环境：laomi（打包机）+ 测试机 kankan（100.66.1.13，TV 会话 <NAS user>/DISPLAY=:0）+ vivo Y35 经 USB 挂 kankan。
+时间：2026-12-01。环境：laomi（打包机）+ 测试机 kankan（192.0.2.13，TV 会话 <NAS user>/DISPLAY=:0）+ vivo Y35 经 USB 挂 kankan。
 
 链路实测：手机 Compose 界面点键 → `POST http://<tv>:18690/cmd` → `app/server/tv_remote_agent.py` → `xdotool key` → launcher。
 
@@ -283,7 +283,7 @@ laomi 构建 APK → scp 到 kankan → adb install -r → adb screencap 回传�
 两个结论值得写进后续设计：
 
 1. 早前"launcher 对 xdotool 零响应"不成立，是观察位置问题：焦点停在「立即播放」这类没有相邻目标的控件时，方向键本来就无反应；弹层打开时方向键也只在弹层内移动；播放中按键则被 mpv 吃掉。判断注入是否成功不能只看一帧像素，要先确认当前页面与焦点。
-2. 手机与 TV 不在同一网段（手机 wlan0 = 192.168.5.55，TV = 100.66.1.13，手机 ping TV 100% 丢包）。M0 用 `adb reverse tcp:18690 tcp:18690` 打通验证。这恰好说明局域网发现 + FN Connect 降级不是可选项：不同 SSID/不同路由是常态，客户端必须能显示"连不上"的具体原因（超时 / 拒绝 / 无此设备），而不是干等。
+2. 手机与 TV 不在同一网段（手机 wlan0 = 192.168.5.55，TV = 192.0.2.13，手机 ping TV 100% 丢包）。M0 用 `adb reverse tcp:18690 tcp:18690` 打通验证。这恰好说明局域网发现 + FN Connect 降级不是可选项：不同 SSID/不同路由是常态，客户端必须能显示"连不上"的具体原因（超时 / 拒绝 / 无此设备），而不是干等。
 
 `import -window root` 抓不到 QtWebEngine / mpv 的 GL 画面（抓到纯黑），验证网页类页面时改用平均色 + 焦点窗口 + 页面标题组合判断。
 
@@ -299,7 +299,7 @@ M0 收尾清单：
 
 ## 10. M0.1 补充验证（发现 + FN Connect）
 
-**先纠正 M0 的一个错误判断。** 上一轮我拿 `100.66.1.13` 当 TV 地址去测，那是这台机器的异地组网地址（经 `NodeBabyLink` 隧道，路由 `100.66.1.x via 10.222.222.1`）。它的局域网地址其实是 `192.168.5.41`（wlan0），和手机 `192.168.5.55` 在同一网段——手机 ping 通、直连 HTTP 200 正常。所谓"手机和 TV 不在同一网段"不成立，是我按记忆填 IP 造成的误判。
+**先纠正 M0 的一个错误判断。** 上一轮我拿 `192.0.2.13` 当 TV 地址去测，那是这台机器的异地组网地址（经 `NodeBabyLink` 隧道，路由 `192.0.2.x via 10.222.222.1`）。它的局域网地址其实是 `192.168.5.41`（wlan0），和手机 `192.168.5.55` 在同一网段——手机 ping 通、直连 HTTP 200 正常。所谓"手机和 TV 不在同一网段"不成立，是我按记忆填 IP 造成的误判。
 
 **发现实现（已跑通）**
 
@@ -382,7 +382,7 @@ FN Connect 只反代应用子域（== 面板 18620），所以遥控命令必须
 | 登录入口 | WebView 打开 `https://<fnid>.fnos.net/login`，页面标题「kankan - 飞牛 fnOS」，含账号/密码/保持登录 |
 | 网络变化自动切回 | 在 FN 模式下 `svc wifi disable` → `enable`，App 自动切回「局域网 192.168.5.41 可用」，模式段选中局域网 |
 | 远程链路（未登录） | `https://fnos-desktop.<fnid>.fnos.net/api/remote/ping` → 403「FN Connect 暂无权限访问该服务」 |
-| 面板转发（已登录等价路径） | `http://100.66.1.13:18620/api/remote/cmd {"t":"state"}` → `{"ok":true}`；`/api/remote/ping` → `{"ok":true}` |
+| 面板转发（已登录等价路径） | `http://192.0.2.13:18620/api/remote/cmd {"t":"state"}` → `{"ok":true}`；`/api/remote/ping` → `{"ok":true}` |
 
 待办：手机端首次登录需要本人输入账号密码（App 不做代填）；登录后应能直接走子域遥控，此时 `/api/remote/*` 已就位。
 

@@ -212,15 +212,31 @@ def test_no_password_no_access_even_from_lan():
 
 def test_ai_config_not_loopback_exempt():
     panel, tmp, old = _load_panel()
+    # 本机回环现在还要 X-FNTV-Local 口令（审计 FNTV-17）：把口令路径指到临时
+    # 目录，别让用例写到真机的 /var/lib/fnos-tv 和桌面用户家目录。
+    la = panel.local_auth
+    tokdir = os.path.join(tmp, "loc")
+    os.makedirs(tokdir, exist_ok=True)
+    la.AUTH_PATH = os.path.join(tokdir, "local.token")
+    la._TOK = ""
+    la.desktop_home = lambda: ""
 
     class Fake(panel.Handler):
-        def __init__(self):
+        def __init__(self, token=""):
             self.client_address = ("127.0.0.1", 1)
             self.headers = {"Host": "127.0.0.1:18620"}
+            if token:
+                self.headers[la.HEADER] = token
 
-    h = Fake()
-    assert h._local_api_ok("/api/ai/config") is False
-    assert h._local_api_ok("/api/ai/chat") is True
+    # 改 AI 上游地址任何时候都不免密
+    assert Fake()._local_api_ok("/api/ai/config") is False
+    # 口令刚生成的那一次放行（老客户端还没开始带头），之后一律要口令
+    assert Fake()._local_api_ok("/api/ai/chat") is True
+    assert Fake()._local_api_ok("/api/ai/chat") is False
+    tok = la.current()
+    assert tok, "口令应该已经落盘"
+    assert Fake(tok)._local_api_ok("/api/ai/chat") is True
+    assert Fake("f" * 48)._local_api_ok("/api/ai/chat") is False
 
 
 # ---------------------------------------------------------------- remote

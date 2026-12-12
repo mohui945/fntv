@@ -26,17 +26,31 @@ panel = _load("panel_gystart", PANEL)
 proxy = _load("guangya_gystart", PROXY)
 
 
-def test_local_api_allows_app_start_from_loopback_only():
+def test_local_api_allows_app_start_from_loopback_only(tmp_path, monkeypatch):
+    # 回环免密现在还要 X-FNTV-Local 口令（审计 FNTV-17）：这里把口令路径指到
+    # 临时目录，别写进真机的 /var/lib/fnos-tv。
+    la = panel.local_auth
+    tok = "t" * 48
+    monkeypatch.setattr(la, "AUTH_PATH", str(tmp_path / "local.token"))
+    monkeypatch.setattr(la, "_TOK", tok)
+    monkeypatch.setattr(la, "desktop_home", lambda: "")
+    (tmp_path / "local.token").write_text(tok + "\n", encoding="utf-8")
+    ok_headers = {"Host": "127.0.0.1:18620", la.HEADER: tok}
+
     h = types.SimpleNamespace(client_address=("127.0.0.1", 5555),
-                              headers={"Host": "127.0.0.1:18620"})
+                              headers=dict(ok_headers))
     assert panel.Handler._local_api_ok(h, "/api/app-start") is True
     assert panel.Handler._local_api_ok(h, "/api/app-start/x") is False
-    h2 = types.SimpleNamespace(client_address=("192.168.5.4", 5555),
+    # 只来自回环、不带口令 → 拒（插件就是这种身份）
+    h4 = types.SimpleNamespace(client_address=("127.0.0.1", 5555),
                                headers={"Host": "127.0.0.1:18620"})
+    assert panel.Handler._local_api_ok(h4, "/api/app-start") is False
+    h2 = types.SimpleNamespace(client_address=("192.168.5.4", 5555),
+                               headers=dict(ok_headers))
     assert panel.Handler._local_api_ok(h2, "/api/app-start") is False
     h3 = types.SimpleNamespace(client_address=("127.0.0.1", 5555),
-                               headers={"Host": "127.0.0.1:18620",
-                                        "X-Forwarded-For": "192.168.5.4"})
+                               headers=dict(ok_headers,
+                                            **{"X-Forwarded-For": "192.168.5.4"}))
     assert panel.Handler._local_api_ok(h3, "/api/app-start") is False
 
 

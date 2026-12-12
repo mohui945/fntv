@@ -16,11 +16,13 @@ import time
 PLUGIN = {
     "id": "pet_cat",
     "name": "桌面猫",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "kind": "pet",
-    "desc": "在首页到处溜达的橘猫，夜里会趴下睡",
+    "desc": "在首页到处溜达的橘猫，夜里会趴下睡；问 AI 时它停下来说（气泡）",
     "author": "laomi",
-    "pet": {"size": 200, "fps": 12, "speed": 210},
+    # say=bubble：AI 的回答由这只猫在头顶气泡里说，桌面底部那排字幕就不画了
+    # （两处只能有一处，由桌面按这个字段定死）。改成 "subtitle" 就交还给桌面字幕。
+    "pet": {"size": 200, "fps": 12, "speed": 210, "say": "bubble"},
     "permissions": [],
 }
 

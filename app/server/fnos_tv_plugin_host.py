@@ -33,6 +33,16 @@ KILL_AFTER = 600.0
 BACKOFF = (5.0, 15.0, 60.0)
 FAIL_LIMIT = 3
 
+# ---- 协议侧硬约束（审计 FNTV-13 / FNTV-14，2026-12-11）
+# 插件是第三方代码，所以每条入向消息都要先过尺寸与
+# 归属两道门，不能因为它"看起来像协议"就直接信。
+# （进程侧的隔离见下面的 sandbox_argv：2.7.35 起插件跑在 bwrap 里。）
+MAX_LINE_BYTES = 1024 * 1024        # 单行上限：libc 读不出这么长的行一定是坏的
+MAX_INBOX = 256                     # 等待认领的响应上限（正常只有一个在途请求）
+MAX_PAYLOAD_BYTES = 256 * 1024      # 一次磁贴数据的上限，超过整条丢弃
+PAYLOAD_MIN_INTERVAL = 1.0          # push 合并窗口：窗口内只留最新的一份
+CACHE_MIN_INTERVAL = 1.0            # 落盘合并窗口：高频 push 不许 1:1 打到磁盘
+
 
 def _now():
     return time.monotonic()
@@ -43,6 +53,79 @@ def _dumps(obj):
         return json.dumps(obj, ensure_ascii=False)
     except (TypeError, ValueError):
         return "{}"
+
+
+# ---- 插件沙箱（审计 FNTV-16，2026-12-11）
+# 插件是第三方代码，跑起来就是桌面用户的身份。同 uid 能读 WebEngine 的
+# profile（里面存着面板登录 cookie，而面板以 root 跑）、~/.ssh、
+# ~/.git-credentials，还能免密打回环 /api。bwrap 把它关进一个只读系统目录：
+# 家目录、数据卷、/var、/run 全部换成空 tmpfs，/proc 自己一套（既看不到桌面
+# 进程，也就读不到它的 environ），只留插件代码（只读）和自己那份数据目录
+# （可写）。拿不到 bwrap 就退回直跑，并在启动日志里写明，不假装沙箱了。
+SANDBOX_BIN = "/usr/bin/bwrap"
+SANDBOX_EMPTY = ("/home", "/root", "/tmp", "/run", "/var",
+                 "/vol1", "/vol2", "/vol3", "/vol4", "/media", "/mnt",
+                 "/opt", "/srv", "/boot")
+_SANDBOX_OK = None
+
+
+def sandbox_supported():
+    """这台机器能不能起 bwrap（非特权 userns + 动态链接器齐全）。结果缓存。"""
+    global _SANDBOX_OK
+    if _SANDBOX_OK is not None:
+        return _SANDBOX_OK
+    ok = False
+    if os.path.isfile(SANDBOX_BIN) and os.access(SANDBOX_BIN, os.X_OK):
+        argv = [SANDBOX_BIN, "--ro-bind", "/usr", "/usr",
+                "--ro-bind-try", "/lib", "/lib",
+                "--ro-bind-try", "/lib64", "/lib64",
+                "--ro-bind-try", "/bin", "/bin"]
+        true_bin = "/usr/bin/true" if os.path.isfile("/usr/bin/true") else "/bin/true"
+        try:
+            r = subprocess.run(argv + [true_bin], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5)
+            ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+    _SANDBOX_OK = ok
+    return ok
+
+
+def sandbox_argv(argv, plugin_root, data_dir, sdk_dir=""):
+    """把插件启动命令包进 bwrap。用不了沙箱（或参数不成立）返回 None。"""
+    if not argv or not sandbox_supported():
+        return None
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+    except OSError:
+        return None
+    args = [SANDBOX_BIN, "--die-with-parent", "--new-session",
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+            "--unshare-cgroup", "--proc", "/proc", "--dev", "/dev",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind-try", "/lib", "/lib",
+            "--ro-bind-try", "/lib64", "/lib64",
+            "--ro-bind-try", "/bin", "/bin",
+            "--ro-bind-try", "/sbin", "/sbin",
+            "--ro-bind", "/etc", "/etc",
+            "--ro-bind-try", "/sys", "/sys"]
+    for d in SANDBOX_EMPTY:
+        if os.path.isdir(d):
+            args += ["--tmpfs", d]
+    # /etc/resolv.conf 在 fnOS 上是指向 /run/resolvconf 的符号链接，
+    # /run 被清空后它就成了悬空链接，DNS 直接失败（实测 gaierror -3）。
+    for d in ("/run/resolvconf", "/run/systemd/resolve"):
+        if os.path.isdir(d):
+            args += ["--ro-bind", d, d]
+    if plugin_root and os.path.isdir(plugin_root):
+        args += ["--ro-bind", plugin_root, plugin_root]
+    # SDK 目录（fntv_plugin.py）跟着桌面部署。装好的应用在 /usr 下，已被上面
+    # 整块挂进来；开发态跑 /vol2 里的源码时得单独挂，否则插件 import 不到。
+    if sdk_dir and os.path.isdir(sdk_dir) and not sdk_dir.startswith("/usr"):
+        args += ["--ro-bind", sdk_dir, sdk_dir]
+    args += ["--bind", data_dir, data_dir]
+    args += ["--"] + list(argv)
+    return args
 
 
 class PluginWorker(object):
@@ -72,7 +155,14 @@ class PluginWorker(object):
         self._last_visible = _now()
         self._cmd = queue.Queue()
         self._inbox = {}
+        self._pending = set()        # 已经发出去、正在等回复的 id（FNTV-13）
         self._inbox_cv = threading.Condition()
+        self._dropped = 0            # 丢掉多少条不合规的入向消息（只用于日志）
+        self._last_payload_at = 0.0  # 上一次真正推给 UI 的时刻（FNTV-14）
+        self._pending_payload = None
+        self._latest_cache = {}      # 最近一份该落盘的 payload
+        self._last_cache_at = 0.0
+        self._cache_dirty = False
         self._stop = threading.Event()
         self._proc = None
         self._seq = 0
@@ -99,10 +189,27 @@ class PluginWorker(object):
         except (OSError, ValueError):
             return {}
 
-    def _save_cache(self, payload):
+    def _save_cache(self, payload, force=False):
+        """把 payload 落到磁盘缓存。
+
+        审计 FNTV-14：以前每次 tile.update 都同步写一遍盘，插件在 every(1)
+        里 push 就是 1 秒一次全量 JSON 落盘。现在给写盘加合并窗口：窗口内
+        只记"欠一次"，由 worker 循环补写（退出前 force 一次，不丢最后状态）。
+        """
         p = self._cache_path()
         if not p:
             return
+        now = _now()
+        with self.lock:
+            self._latest_cache = payload
+            if not force and now - self._last_cache_at < CACHE_MIN_INTERVAL:
+                self._cache_dirty = True
+                return
+            self._last_cache_at = now
+            self._cache_dirty = False
+        self._write_cache(p, payload)
+
+    def _write_cache(self, p, payload):
         try:
             os.makedirs(os.path.dirname(p), exist_ok=True)
             tmp = p + ".tmp"
@@ -111,6 +218,20 @@ class PluginWorker(object):
             os.replace(tmp, p)
         except OSError:
             pass
+
+    def _flush_cache(self):
+        """把合并窗口里欠下的那次落盘补上（worker 循环每轮问一次）。"""
+        with self.lock:
+            if not self._cache_dirty:
+                return
+            if _now() - self._last_cache_at < CACHE_MIN_INTERVAL:
+                return
+            payload = self._latest_cache
+            self._cache_dirty = False
+            self._last_cache_at = _now()
+        p = self._cache_path()
+        if p:
+            self._write_cache(p, payload)
 
     # ---- 对外（UI 线程调用，全部无阻塞）
     def snapshot(self):
@@ -181,9 +302,15 @@ class PluginWorker(object):
         for k in list(env):
             if k.startswith("FNOS_TV_PANEL_"):
                 env.pop(k, None)
+        run_argv = argv
+        boxed = sandbox_argv(argv, getattr(P, "PLUGINS_ROOT", ""),
+                             self.cache_dir or "",
+                             os.path.dirname(os.path.abspath(__file__)))
+        if boxed:
+            run_argv = boxed
         try:
             self._proc = subprocess.Popen(
-                argv, cwd=os.path.dirname(argv[-1]), env=env,
+                run_argv, cwd=os.path.dirname(argv[-1]), env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, bufsize=0,
                 start_new_session=True)
@@ -195,15 +322,42 @@ class PluginWorker(object):
             target=self._read_loop, args=(self._proc,),
             name="plugin-%s-io" % self.pid, daemon=True)
         self._reader.start()
-        self._log_line("start argv=%s" % " ".join(argv[-2:]))
+        self._log_line("start argv=%s sandbox=%s"
+                       % (" ".join(argv[-2:]), "bwrap" if boxed else "off"))
         return True
 
     def _read_loop(self, proc):
-        """只做 readline，解析与逻辑都在 worker 线程。"""
+        """只做 readline，解析与逻辑都在 worker 线程。
+
+        审计 FNTV-13（2026-12-11）：这里以前是"带 id 就存进 _inbox"，而 _inbox
+        没有任何回收路径——插件在 stdout 上自增 id 发 20 万条，字典就长到 20 万
+        项，直到宿主重启。协议上 id 只属于"宿主发出去、正在等回复"的请求，所以
+        现在只认 _pending 里的 id；剩下一律当通知处理或丢弃。顺带把单行限长，
+        免得一条 50MB 的"响应"先把内存吃光再谈解析。
+        """
+        stream = proc.stdout
         try:
-            for raw in iter(proc.stdout.readline, b""):
+            import io
+            # bufsize=0 拿到的是裸文件对象，逐字节 readline 又慢又没法限长；
+            # 包一层 BufferedReader 才有 peek，readline(n) 能一次读满。
+            if not isinstance(stream, io.BufferedReader):
+                stream = io.BufferedReader(stream, 64 * 1024)
+        except (ImportError, ValueError):
+            stream = proc.stdout
+        try:
+            while True:
+                raw = stream.readline(MAX_LINE_BYTES + 1)
                 if not raw:
                     break
+                if not raw.endswith(b"\n") and len(raw) > MAX_LINE_BYTES:
+                    # 超长行：把这一行剩下的部分抽干，否则半截 JSON 会跟下一行
+                    # 粘在一起，之后每条都被判成坏 JSON。
+                    while True:
+                        rest = stream.readline(MAX_LINE_BYTES)
+                        if not rest or rest.endswith(b"\n"):
+                            break
+                    self._drop("超长消息行 > %dKB" % (MAX_LINE_BYTES // 1024))
+                    continue
                 try:
                     msg = json.loads(raw.decode("utf-8", "replace"))
                 except ValueError:
@@ -213,16 +367,31 @@ class PluginWorker(object):
                     continue
                 mid = msg.get("id")
                 with self._inbox_cv:
-                    if mid is not None:
-                        self._inbox[str(mid)] = msg
-                    else:
+                    if msg.get("method") is not None:
+                        # 通知（tile.update / log / toast…）。有些插件会顺手带上
+                        # 一个 id，那也是通知，不能当响应存起来。
                         self._notify(msg)
+                    elif mid is not None and str(mid) in self._pending:
+                        if len(self._inbox) >= MAX_INBOX:
+                            self._drop("inbox 已满 %d" % MAX_INBOX)
+                        else:
+                            self._inbox[str(mid)] = msg
+                    else:
+                        # 没有对应在途请求的 id：过期响应的迟到件，或者插件自己
+                        # 编的编号。丢掉并计数，不留在内存里。
+                        self._drop("无法认领的 id=%r" % (mid,))
                     self._inbox_cv.notify_all()
         except (OSError, ValueError):
             pass
         with self._inbox_cv:
             self._inbox["__eof__"] = True
             self._inbox_cv.notify_all()
+
+    def _drop(self, why):
+        """记一次"入向消息被丢弃"。只打前几条和每 200 条，免得日志本身刷爆。"""
+        self._dropped += 1
+        if self._dropped <= 5 or self._dropped % 200 == 0:
+            self._log_line("丢弃 %s（累计 %d 条）" % (why, self._dropped))
 
     def _notify(self, msg):
         method = str(msg.get("method") or "")
@@ -245,25 +414,38 @@ class PluginWorker(object):
         self._seq += 1
         mid = str(self._seq)
         line = _dumps({"id": int(mid), "method": method, "params": params or {}})
+        # 先登记再写：插件可能在 flush 之后立刻回包，反过来的话 reader 会
+        # 把这条真响应判成"无法认领"。
+        with self._inbox_cv:
+            self._pending.add(mid)
         try:
             proc.stdin.write(line.encode("utf-8") + b"\n")
             proc.stdin.flush()
         except (OSError, ValueError):
+            with self._inbox_cv:
+                self._pending.discard(mid)
             return None
         return mid
 
     def _wait(self, mid, timeout):
         deadline = _now() + timeout
-        with self._inbox_cv:
-            while True:
-                if mid in self._inbox:
-                    return self._inbox.pop(mid)
-                if self._inbox.pop("__eof__", False):
-                    return None
-                left = deadline - _now()
-                if left <= 0:
-                    return None
-                self._inbox_cv.wait(min(left, 0.1))
+        try:
+            with self._inbox_cv:
+                while True:
+                    if mid in self._inbox:
+                        return self._inbox.pop(mid)
+                    if self._inbox.pop("__eof__", False):
+                        return None
+                    left = deadline - _now()
+                    if left <= 0:
+                        return None
+                    self._inbox_cv.wait(min(left, 0.1))
+        finally:
+            # 不管拿到没拿到，这个 id 都不再等在途；迟到的响应当场清掉，
+            # 否则超时的那些会一直躺在 _inbox 里（FNTV-13 的另一半）。
+            with self._inbox_cv:
+                self._pending.discard(mid)
+                self._inbox.pop(mid, None)
 
     def _call(self, method, params=None, timeout=RENDER_TIMEOUT):
         mid = self._send(method, params)
@@ -276,16 +458,56 @@ class PluginWorker(object):
             self.status = status
             self.error = error
 
-    def _set_payload(self, payload):
+    def _set_payload(self, payload, force=False):
+        """换磁贴数据。插件推的和宿主 render 拿到的都走这里。
+
+        审计 FNTV-14：payload 之前不看大小、不看频率，push 一次就写一次盘。
+        现在先量体积（超过 MAX_PAYLOAD_BYTES 整条丢），再按 PAYLOAD_MIN_INTERVAL
+        合并——窗口内只留最新的一份，由 worker 循环补推。
+        """
         if not isinstance(payload, dict):
+            return
+        try:
+            size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        except (TypeError, ValueError):
+            # 序列化不了的东西后面写盘/传输都会炸，这里就拦掉
+            self._drop("payload 无法序列化成 JSON")
+            return
+        if size > MAX_PAYLOAD_BYTES:
+            self._drop("payload %dKB 超过上限 %dKB"
+                       % (size // 1024, MAX_PAYLOAD_BYTES // 1024))
             return
         payload = dict(payload)
         payload["_ts"] = time.time()
+        now = _now()
         with self.lock:
+            self._pending_payload = payload
+            if not force and now - self._last_payload_at < PAYLOAD_MIN_INTERVAL:
+                return              # 交给 _flush_payload 合并成一次
+            self._pending_payload = None
+            self._last_payload_at = now
             self.payload = payload
             self.updated = payload["_ts"]
             self.version += 1
         self._save_cache(payload)
+        self._emit(payload)
+
+    def _flush_payload(self):
+        with self.lock:
+            payload = self._pending_payload
+            if payload is None:
+                return
+            if _now() - self._last_payload_at < PAYLOAD_MIN_INTERVAL:
+                return
+            self._pending_payload = None
+            self._last_payload_at = _now()
+            self.payload = payload
+            self.updated = payload["_ts"]
+            self.version += 1
+        self._save_cache(payload)
+        self._emit(payload)
+
+    def _emit(self, payload):
         if self.on_update is not None:
             try:
                 self.on_update(self.pid, "payload", payload)
@@ -359,6 +581,9 @@ class PluginWorker(object):
                     cmd, params = self._cmd.get(timeout=0.25)
                 except queue.Empty:
                     cmd, params = "", {}
+                # 合并窗口到期就把欠下的那份 payload / 落盘补上（FNTV-14）。
+                self._flush_payload()
+                self._flush_cache()
                 if cmd == "stop":
                     self._shutdown()
                     return
@@ -405,6 +630,17 @@ class PluginWorker(object):
         self._kill()
 
     def _kill(self):
+        # 进程要走了：合并窗口里欠的那份数据先落盘，否则重启后首帧回到旧值
+        # （FNTV-14：写盘合并不能把最后一份状态也合没了）。
+        try:
+            self._flush_payload()
+            self._flush_cache()
+            with self.lock:
+                last = self._latest_cache
+            if last:
+                self._save_cache(last, force=True)
+        except Exception:      # noqa: BLE001 - 收尾不许再抛
+            pass
         proc = self._proc
         self._proc = None
         if proc is None:

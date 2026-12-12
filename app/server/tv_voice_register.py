@@ -32,10 +32,17 @@ MIRROR = "/usr/local/share/fnos-tv/tv_apps.json"
 
 
 def _post(path, payload, timeout=6.0):
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    # 回环免密现在还要 X-FNTV-Local 口令（local_auth.py）。
+    try:
+        import local_auth
+        headers.update(local_auth.headers())
+    except Exception:                                  # noqa: BLE001
+        pass
     req = urllib.request.Request(
         PANEL.rstrip("/") + path,
         data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers=headers,
         method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace") or "{}")

@@ -34,12 +34,31 @@ __all__ = ["Plugin", "Ctx", "main"]
 
 _lock = threading.Lock()
 
+# 与宿主 fnos_tv_plugin_host.MAX_PAYLOAD_BYTES 对齐（审计 FNTV-14）。
+# 宿主那边超限是整条丢弃——磁贴会一直停在旧数据上，插件侧却毫无反馈。
+# 所以 SDK 先自己拦一次，把"哪条消息、多大"写进 stderr（日志里有）。
+MAX_MESSAGE_BYTES = 256 * 1024
+
 
 def _write(obj):
     line = json.dumps(obj, ensure_ascii=False)
+    data = line.encode("utf-8")
+    if len(data) > MAX_MESSAGE_BYTES:
+        what = obj.get("method") or "响应 #%s" % obj.get("id")
+        sys.stderr.write("[sdk] %s 有 %dKB，超过上限 %dKB，已丢弃\n"
+                         % (what, len(data) // 1024,
+                            MAX_MESSAGE_BYTES // 1024))
+        sys.stderr.flush()
+        if "id" not in obj:
+            return
+        # 是响应就必须回一条，否则宿主只能等到超时（render 超时还会退避重试）
+        obj = {"id": obj.get("id"),
+               "error": {"code": "payload_too_large",
+                         "message": "数据超过 %dKB" % (MAX_MESSAGE_BYTES // 1024)}}
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     with _lock:
         try:
-            sys.stdout.write(line + "\n")
+            sys.stdout.write(data.decode("utf-8") + "\n")
             sys.stdout.flush()
         except (OSError, ValueError):
             pass
@@ -118,6 +137,11 @@ class Plugin(object):
 
     # ---- 主动通知
     def push(self, payload):
+        """把最新的磁贴数据推给桌面。
+
+        桌面侧做了合并：1 秒内的多次 push 只留最后一份，所以 every(1) 里
+        每秒 push 是安全的；但别推超大对象（上限 256KB，超了整条丢）。
+        """
         if not isinstance(payload, dict):
             return
         self._last = payload

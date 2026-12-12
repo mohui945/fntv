@@ -87,16 +87,16 @@ def test_null_origin_is_rejected():
 def test_proxy_stripped_port_still_same_origin():
     """网关把 Host 改写成 nginx 的 $host（端口被摘掉），Origin 仍带端口。
 
-    真机日志（2026-12-10）：Origin='http://100.66.1.4:5666' Host='100.66.1.4'
+    真机日志（2026-12-10）：Origin='http://192.0.2.4:5666' Host='192.0.2.4'
     —— 以前补默认端口再比，永远不等，于是面板里所有 POST 都被判跨站。
     现在只缺一边端口时按主机名认；两边都写了端口仍要相等。
     """
-    assert panel._cross_site("http://100.66.1.4:5666", "100.66.1.4") is False
+    assert panel._cross_site("http://192.0.2.4:5666", "192.0.2.4") is False
     assert panel._cross_site("https://nas.local:5667", "nas.local") is False
     # 主机名不同照样拒
-    assert panel._cross_site("http://100.66.1.5:5666", "100.66.1.4") is True
+    assert panel._cross_site("http://192.0.2.5:5666", "192.0.2.4") is True
     # 两边都带端口且不一致，仍然拒
-    assert panel._cross_site("http://100.66.1.4:5666", "100.66.1.4:5667") is True
+    assert panel._cross_site("http://192.0.2.4:5666", "192.0.2.4:5667") is True
 
 
 def test_opaque_origin_allowed_only_for_login():
@@ -104,11 +104,11 @@ def test_opaque_origin_allowed_only_for_login():
 
     只对登录表单开口子；别的路径仍按跨站拒。
     """
-    assert panel._cross_site("null", "100.66.1.4",
+    assert panel._cross_site("null", "192.0.2.4",
                              allow_opaque_origin=True) is False
-    assert panel._cross_site("NULL", "100.66.1.4",
+    assert panel._cross_site("NULL", "192.0.2.4",
                              allow_opaque_origin=True) is False
-    assert panel._cross_site("null", "100.66.1.4") is True
+    assert panel._cross_site("null", "192.0.2.4") is True
 
 
 def test_garbage_origin_does_not_crash():

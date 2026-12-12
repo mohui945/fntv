@@ -22,8 +22,9 @@ import os
 import random
 import time
 
-from PyQt6.QtCore import Qt, QTimer, QRect
-from PyQt6.QtGui import QImage, QPainter, QPixmap, QTransform
+from PyQt6.QtCore import Qt, QTimer, QRect, QRectF, QPointF
+from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QImage, QPainter,
+                         QPainterPath, QPen, QPixmap, QPolygonF, QTransform)
 from PyQt6.QtWidgets import QWidget
 
 # 硬上限：插件是用户能亲手改的东西，一帧 4K 图或者一百个状态能把桌面拖死。
@@ -142,6 +143,9 @@ class PetLayer(QWidget):
         self._ty = 0.0
         self._flip = False
         self._walking = False
+        # 被「叫住」：AI 说话期间猫停下来看向屏幕，插件的走动指令一律不理。
+        # 结束时解除，插件下一拍（1~2 秒）会自己把目标点重新发一遍。
+        self._hold = False
         self._paused = True
         # 比例坐标（0..1）：首页建好之前 setFixedSize 是对的、几何却算不出来
         # （那时 home 还是 640x480 的默认尺寸）。记住比例，父控件尺寸一变就按比例
@@ -238,6 +242,10 @@ class PetLayer(QWidget):
         """插件说：去某个点、切某个姿势。坐标为首页内的 0..1 比例。"""
         if not isinstance(msg, dict):
             return
+        if self._hold:
+            # 正被主人叫住说话，别一边答题一边溜达（见 hold()）
+            self._ensure_running()
+            return
         parent = self.parentWidget()
         if parent is None or not self._pix:
             return
@@ -261,6 +269,55 @@ class PetLayer(QWidget):
         if "flip" in msg and not self._walking:
             self._flip = bool(msg.get("flip"))
         self._ensure_running()
+
+    def hold(self, face_center=True):
+        """把猫叫住：停下走动、坐下、头朝屏幕中间。
+
+        AI 回答时用。素材只有侧面像，「看向屏幕外」只能是「停下 + 朝观众这半边
+        侧身」，翻面靠 _flip —— 猫在左半边就朝右、在右半边就朝左，观众读到的是
+        「它转过来对着我」。
+        """
+        self._hold = True
+        self._walking = False
+        for state in ("sit", "idle"):
+            if state in self._pix:
+                self._set_state(state)
+                break
+        if face_center:
+            parent = self.parentWidget()
+            if parent is not None:
+                self._flip = (self._x + self.width() / 2.0) > parent.width() / 2.0
+        self.update()
+        self._ensure_running()
+
+    def unhold(self):
+        """说完话放开：插件下一拍会把目标和姿势重新发过来，不用这里猜。"""
+        self._hold = False
+        self._flash = ""
+
+    def flash_mood(self, name, ms=2600):
+        """临时换个表情再自己回去（AI 回答带 [mood:...] 时用）。
+
+        帧版没有单独的表情层，只能切整帧：有 happy/think 那套帧就切，没有
+        就什么都不做（不能因为缺素材把回答搞崩）。
+        """
+        name = str(name or "").strip().lower()
+        if name not in ("happy", "think"):
+            return
+        if name not in self._pix:
+            return
+        base = self._state
+        self._set_state(name)
+        self.update()
+
+        def _back():
+            if self._flash == name and self._state == name:
+                self._flash = ""
+                self._set_state(base if base in self._pix else "idle")
+                self.update()
+
+        self._flash = name
+        QTimer.singleShot(max(300, int(ms)), _back)
 
     def _set_state(self, state):
         # 插件说「坐着/睡觉」就是让猫停下：否则画面在换姿势、坐标还在往目标飘。
@@ -344,6 +401,8 @@ class PetLayer(QWidget):
         # 定时器继续跑但一步都不算——子控件的显隐跟着父链走，不用自己维护。
         if not self.isVisible() or not self._pix:
             return
+        if self._hold:
+            self._walking = False        # 说话期间不许再迈步
         if self._rescale():
             self.raise_()               # 首页重建后要重新压回最上层
         # 走动与静止用两档节拍：动的时候要跟手，站着的时候只在换姿势的帧上画。
@@ -415,3 +474,203 @@ class PetLayer(QWidget):
             painter.setTransform(tr)
         painter.drawPixmap(QRect(0, 0, self.width(), self.height()), pix)
         painter.end()
+
+
+class PetBubble(QWidget):
+    _pet_no_bake = True          # 骨骼宠物拼底盘时跳过气泡（别把上一句话烤进底）
+
+    """宠物头顶的小气泡：AI 回答时猫替它说话，文字一点点冒出来、往上滚。
+
+    为什么是首页的子控件、不加独立置顶窗口：宠物本身就是首页的子控件，气泡得
+    贴着它头顶走。做成独立窗口就要跟着猫 raise、还要在进影视/直播时手动藏，
+    多两处会忘。子控件跟着首页一起显隐、一起重绘，位置也直接算父坐标。
+
+    这台机器没有合成器（见 ElevatedOsd 注释），全屏 ARGB 窗口会整块发黑；子控
+    件的半透明由 QPainter 自己混，圆角外面透的是首页壁纸，不受影响。
+
+    尺寸上刻意做小：固定宽、最多三行，多出来的老行往上滚走。框一大就成了另一
+    种字幕，用户要的是「猫在旁边小声说一句」。
+    """
+
+    PAD_X = 22
+    PAD_Y = 14
+    RADIUS = 16
+    TAIL = 14
+    MAX_LINES = 3            # 只留最近三行，多了往上滚
+    FONT_PX = 26
+    W_RATIO = 0.34           # 屏宽的 34%
+    W_MAX = 520              # 2160p 基准上限
+    KEEP_CHARS = 600         # 只为重排留住尾巴，不是全文
+    # 行首禁则：中文排版里这些标点不许顶行首，宁可把上一字一起带下来
+    NO_LINE_START = "，。、；：！？）》」』%…,.;:!?)]}"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        self._pet = None
+        self._buf = ""              # 已经吐出来的文字（留尾巴）
+        self._lines = []
+        self._font_px = self.FONT_PX
+        self._font = QFont("Noto Sans CJK SC")
+        self._font.setPixelSize(self._font_px)
+        self._tail_down = True      # 尾巴朝下 = 气泡在猫头顶
+        self._tail_x = 0            # 尾巴尖的横向位置（相对本控件）
+        self.hide()
+
+    # ---- 内部
+    def _u(self):
+        parent = self.parentWidget()
+        h = parent.height() if parent is not None else 1080
+        return max(0.5, h / 1080.0)
+
+    def text(self):
+        return self._buf
+
+    def _wrap(self, s, width, fm):
+        out, cur = [], ""
+        for ch in s:
+            if cur and fm.horizontalAdvance(cur + ch) > width:
+                if ch in self.NO_LINE_START and len(cur) > 1:
+                    out.append(cur[:-1])      # 上一字陪着标点一起换行
+                    cur = cur[-1] + ch
+                else:
+                    out.append(cur)
+                    cur = ch
+            else:
+                cur += ch
+        if cur:
+            out.append(cur)
+        return out
+
+    # ---- 对外的三个动作：开流 / 追加一段 / 收掉
+    def open(self, pet):
+        """开一个流：清空、记住猫在哪。真正显形等第一段字进来。"""
+        self._pet = pet
+        self._buf = ""
+        self._lines = []
+        return True
+
+    def feed(self, chunk):
+        """追加一段文字。只保留最近 MAX_LINES 行，新的挤上来、老的滚出去。"""
+        chunk = str(chunk or "")
+        if chunk:
+            self._buf += chunk
+            if len(self._buf) > self.KEEP_CHARS:
+                self._buf = self._buf[-self.KEEP_CHARS:]
+        return self._relayout()
+
+    def reposition(self, pet):
+        """首页重建 / 猫换位置后重排一次（不动文字）。"""
+        self._pet = pet
+        return self._relayout()
+
+    def close(self):
+        self._pet = None
+        self._buf = ""
+        self._lines = []
+        self.hide()
+
+    def _relayout(self):
+        parent = self.parentWidget()
+        pet = self._pet
+        if parent is None or pet is None:
+            return False
+        try:
+            # 骨骼版宠物是个固定不动的"舞台"，真正的位置要问它自己要
+            rect_fn = getattr(pet, "pet_rect", None)
+            if callable(rect_fn):
+                r = rect_fn()
+                px, py, pw, ph = r.x(), r.y(), r.width(), r.height()
+            else:
+                px, py, pw, ph = pet.x(), pet.y(), pet.width(), pet.height()
+        except RuntimeError:             # 猫已经被换掉/销毁
+            self._pet = None
+            return False
+
+        u = self._u()
+        self._font_px = max(12, int(round(self.FONT_PX * u)))
+        self._font.setPixelSize(self._font_px)
+        self._font.setBold(False)
+        fm = QFontMetrics(self._font)
+        pad_x = int(round(self.PAD_X * u))
+        pad_y = int(round(self.PAD_Y * u))
+        tail = int(round(self.TAIL * u))
+        # 框宽固定：跟着最长行变宽会左右跳，眼睛会跟着抖
+        box_w = int(min(parent.width() * self.W_RATIO, self.W_MAX * u))
+        text_w = max(120, box_w - pad_x * 2)
+
+        lines = self._wrap(self._buf, text_w, fm)[-self.MAX_LINES:]
+        if not lines:
+            return False
+
+        line_h = int(round(self._font_px * 1.35))
+        h = line_h * len(lines) + pad_y * 2 + tail
+        cx = int(px + pw / 2)
+        x = max(8, min(cx - box_w // 2, parent.width() - box_w - 8))
+        gap = int(round(6 * u))
+        y = int(py) - h - gap
+        if y < 8:
+            self._tail_down = False         # 猫贴着屏幕顶，气泡改放下面
+            y = int(py) + int(ph) + gap
+        else:
+            self._tail_down = True
+        y = max(0, min(y, parent.height() - h))
+
+        # 尾巴永远指着猫头顶：气泡被屏幕边夹住时，尾巴不能跟着跑到远处
+        cup = int(round(22 * u))
+        self._tail_x = max(cup, min(cx - x, box_w - cup))
+        self._lines = lines
+        self.setGeometry(x, y, box_w, h)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.update()
+        return True
+
+    # ---- 绘制
+    def paintEvent(self, ev):
+        if not self._lines:
+            return
+        u = self._u()
+        tail = int(round(self.TAIL * u))
+        pad_x = int(round(self.PAD_X * u))
+        pad_y = int(round(self.PAD_Y * u))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        body = QRectF(self.rect().adjusted(
+            0, 0 if self._tail_down else tail,
+            0, -tail if self._tail_down else 0))
+        path = QPainterPath()
+        path.addRoundedRect(body, self.RADIUS * u, self.RADIUS * u)
+        tri = QPolygonF()
+        bx = self._tail_x if self._tail_x else body.center().x()
+        half = 12 * u
+        if self._tail_down:
+            base = body.bottom() - 1
+            tri << QPointF(bx - half, base) << QPointF(bx + half, base) \
+                << QPointF(bx, base + tail)
+        else:
+            base = body.top() + 1
+            tri << QPointF(bx - half, base) << QPointF(bx + half, base) \
+                << QPointF(bx, base - tail)
+        path.addPolygon(tri)
+
+        p.fillPath(path, QColor(16, 18, 22, 234))
+        pen = QPen(QColor(255, 255, 255, 48))
+        pen.setWidthF(max(1.0, 1.5 * u))
+        p.setPen(pen)
+        p.drawPath(path)
+
+        p.setPen(QColor("#f2f5f8"))
+        p.setFont(self._font)
+        line_h = int(round(self._font_px * 1.35))
+        ty = int(body.top()) + pad_y
+        tw = int(body.width()) - pad_x * 2
+        for line in self._lines:
+            p.drawText(QRect(int(body.left()) + pad_x, ty, tw, line_h),
+                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
+                       line)
+            ty += line_h
+        p.end()

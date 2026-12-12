@@ -14,8 +14,11 @@ K = Qt.Key
     # ---- 主页
     ("home", False, K.Key_Left, "FOCUS_PREV"),
     ("home", False, K.Key_Right, "FOCUS_NEXT"),
-    ("home", False, K.Key_Up, "CONSUME"),          # 上键无操作，但不能丢给上层
-    ("home", False, K.Key_Down, "OPEN_LIST"),
+    # 上下键已是空间导航（_move_home）：第一排再按上=搜索/播放器入口，
+    # 最后一排再按下=全部应用。测试跟着实现走（旧期望 CONSUME/OPEN_LIST
+    # 是线性下标时代的语义，早就不成立了）。
+    ("home", False, K.Key_Up, "HOME_UP"),
+    ("home", False, K.Key_Down, "HOME_DOWN"),
     ("home", False, K.Key_PageDown, "OPEN_LIST"),  # README 声称支持，必须有
     ("home", False, K.Key_Return, "OPEN_FOCUSED"),
     ("home", False, K.Key_Enter, "OPEN_FOCUSED"),

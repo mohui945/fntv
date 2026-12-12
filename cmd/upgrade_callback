@@ -11,12 +11,32 @@ if [ ! -f "${TRIM_PKGETC}/desktop.conf" ] && [ -f "${APPDEST}/server/panel.py" ]
     python3 "${APPDEST}/server/panel.py" apply --de tv --audio 1 \
         --autostart 1 --panel-pwd "" >/dev/null 2>&1
 fi
-# 幂等重跑安装，把新版本修复带进已有安装（已装包会跳过，只补配置）
+# 幂等重跑安装，把新版本修复带进已有安装（已装包会跳过，只补配置）。
+# 顺序有讲究：会话脚本与启动器先同步部署一次，再排队后台安装。
+# 真机 2.7.23 踩过：应用中心停应用时会把 /usr/local/bin 下这几个文件收走，
+# 而补回来这一步只在后台安装的第 11 步；如果后台安装被跳过（上一轮还在跑，
+# 或者面板刚被重启），重启桌面时 /etc/X11/Xsession 找不到 fnos-tv-session，
+# 屏幕上就是一句「Failed to start session」。部署只花几秒，不必等后台。
 if [ -f "${APPDEST}/server/panel.py" ]; then
     python3 -c "
 import sys; sys.path.insert(0, '${APPDEST}/server')
 import panel
-panel.start_install_async()
+try:
+    ok = panel.ensure_tv_session()
+    print('[upgrade_callback] 会话与启动器同步部署：%s' % ('完成' if ok else '失败'))
+except Exception as exc:
+    print('[upgrade_callback] 会话与启动器同步部署失败：%r' % (exc,))
+# 清单也要在起桌面之前落地：后台安装的「生成 TV 应用清单」是第 12 步，
+# 而桌面这时已经被拉起来了，启动器读到的是一份还没写好的清单 —— 首启首页
+# 只有插件磁贴、应用磁贴全空（真机 2.7.24：要重启一次桌面才回来）。
+try:
+    panel.ensure_tv_apps_conf()
+    print('[upgrade_callback] 应用清单同步生成：完成')
+except Exception as exc:
+    print('[upgrade_callback] 应用清单同步生成失败：%r' % (exc,))
+ok, msg = panel.start_install_async()
+if not ok:
+    print('[upgrade_callback] 后台安装未排队：%s' % (msg or '未知原因'))
 " >> "${TRIM_PKGVAR}/install.log" 2>&1
 fi
 
@@ -42,5 +62,24 @@ if [ -f "${RL_SRC}" ]; then
         echo "[upgrade_callback] 已更新遥控器输入权限规则" \
             >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
     }
+fi
+
+# 升级路径要自己把「开机自启 + 自动登录」补回来，不能指望后台安装线程。
+# 应用中心点「更新」会先停应用，uninstall_init 顺手摘掉 drop-in 里的 autologin、
+# 关掉 lightdm 自启；而恢复这一下原来只写在后台安装流程的最后几步里 —— 升级收尾
+# 面板会被应用中心重启，那条线程跟着没了，机器就停在登录框（真机 2.7.23：电视上
+# 只剩 lightdm greeter，日志里只有「开机自启：已关闭」，之后没有任何步骤）。
+# 这里在装包完成之后同步做一次，不依赖任何后台线程；autostart=0 的机器保持关闭。
+AUTOSTART=$(sed -n 's/^autostart=//p' "${TRIM_PKGETC}/desktop.conf" 2>/dev/null | head -1)
+[ -n "${AUTOSTART}" ] || AUTOSTART=1
+if [ -f "${APPDEST}/server/panel.py" ]; then
+    python3 "${APPDEST}/server/panel.py" autostart --enable "${AUTOSTART}" \
+        >> "${TRIM_PKGVAR}/install.log" 2>&1
+    if [ "${AUTOSTART}" = "1" ]; then
+        # desktop start 不只是 systemctl start：它会先补齐会话入口与 autologin，
+        # 否则 lightdm 起来也只是又一个登录框。
+        python3 "${APPDEST}/server/panel.py" desktop start \
+            >> "${TRIM_PKGVAR}/install.log" 2>&1
+    fi
 fi
 exit 0

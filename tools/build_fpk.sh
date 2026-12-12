@@ -45,6 +45,9 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/fnos_tv_plugin.py" \
     "$ROOT/app/server/fnos_tv_plugin_host.py" \
     "$ROOT/app/server/fnos_tv_tile.py" \
+    "$ROOT/app/server/fnos_tv_pet.py" \
+    "$ROOT/app/server/pet_rig.py" \
+    "$ROOT/app/server/fnos_tv_pet_rig.py" \
     "$ROOT/app/server/tv_home_grid.py" \
     "$ROOT/app/server/fntv_plugin.py" \
     "$ROOT/app/server/tv_plugin_register.py" \
@@ -56,6 +59,7 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/native_player.py" \
     "$ROOT/app/server/tv_volume.py" \
     "$ROOT/app/server/ai_bridge.py" \
+    "$ROOT/app/server/local_auth.py" \
     "$ROOT/app/server/voice_ai.py" \
     "$ROOT/app/native/media-tv/main.py" \
     "$ROOT/app/native/media-tv/player/mpv.py" \

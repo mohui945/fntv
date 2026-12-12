@@ -92,6 +92,16 @@ except Exception as _ai_exc:                      # noqa: BLE001
 else:
     AI_IMPORT_ERROR = ""
 
+# 本机回环接口的共享口令（同目录 local_auth.py）：插件和面板同机同用户，
+# 只按来源 IP 放行等于让插件白用 AI Key、借面板起应用。缺失时退回旧行为。
+try:
+    import local_auth
+except Exception as _la_exc:                      # noqa: BLE001
+    local_auth = None
+    LOCAL_AUTH_IMPORT_ERROR = repr(_la_exc)
+else:
+    LOCAL_AUTH_IMPORT_ERROR = ""
+
 # 回答语音（同目录 tts_engine.py）：播音腔 / 克隆声线 / 机械音的选型与状态。
 # 面板只读写音色配置，真正的合成都走启动器那边（有 PulseAudio 的那个进程）。
 try:
@@ -505,7 +515,7 @@ def _cross_site(origin, host, forwarded_host="", remote_addr="", sec_fetch_site=
       - Origin 为 "null"（沙箱 iframe、data: 页面）→ 没有可比对的 host，默认拒；
         唯一例外是登录表单（allow_opaque_origin=True）：飞牛桌面客户端的
         app 窗口把面板页面装在不透明源的壳里，表单 POST 一律带 Origin: null，
-        真机日志实测 Origin='null' Host='100.66.1.4'。而登录 CSRF 本身没有
+        真机日志实测 Origin='null' Host='192.0.2.4'。而登录 CSRF 本身没有
         可利用价值（要拿到 cookie 得先知道密码），后续每个 /api/* 仍然要过
         Origin 与 Content-Type 两道闸；
       - Origin 的 host:port 与 Host 不一致 → 默认拒；
@@ -2035,6 +2045,33 @@ def atomic_write(path, text, mode=0o644):
             os.unlink(tmp)
 
 
+# 桌面息屏时间存独立文件，**不写 desktop.conf**。原因很实在：conf 是 root 0600
+# （里面还有面板口令），而读这个值的启动器跑在桌面用户下，读 conf 会被权限挡回来
+# ——第一版就写进了 conf，面板显示保存成功、桌面照旧 10 分钟关屏，日志里才看出
+# 读到的是默认值。这里跟 display.json 一样：单独一个小 json，0644，谁都能读。
+SCREEN_CONF = os.environ.get("FNOS_TV_SCREEN_CONF") or "/usr/local/share/fnos-tv/screen.json"
+SCREEN_IDLE_DEFAULT = 600     # 10 分钟，跟改造前写死的值一致
+SCREEN_IDLE_MAX = 7200        # 2 小时，再长就等于关不掉了，真不想关请选 0
+
+
+def read_screen_idle():
+    """面板/启动器当前生效的息屏秒数；文件不在或坏了按默认 600。"""
+    try:
+        with open(SCREEN_CONF, encoding="utf-8") as fh:
+            data = json.load(fh)
+        sec = int(data.get("idle_sec"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return SCREEN_IDLE_DEFAULT
+    return max(0, min(sec, SCREEN_IDLE_MAX))
+
+
+def write_screen_idle(sec):
+    body = json.dumps({"idle_sec": max(0, min(int(sec), SCREEN_IDLE_MAX)),
+                       "updated": time.strftime("%Y-%m-%d %H:%M:%S")},
+                      ensure_ascii=False, indent=2)
+    atomic_write(SCREEN_CONF, body + "\n", mode=0o644)
+
+
 # 驱动模块的日志与数据目录都在 panel 里定义，这里回注给它，避免两套常量分叉。
 if hw_driver is not None:
     hw_driver.configure(var_dir=PKGVAR, log=log)
@@ -2541,7 +2578,6 @@ def validate(values):
 
     for key in ("root_login", "audio", "autostart", "stop_deps"):
         conf[key] = norm_bool(conf[key], DEFAULTS[key])
-
     # 面板账号：默认 admin。只当登录标识，不做权限分级，所以允许字母数字和
     # 少量符号，长度受限，且不能含控制字符（会破坏逐行配置格式）。
     user_val = str(conf.get("panel_user") or "").strip() or DEFAULT_PANEL_USER
@@ -4469,6 +4505,8 @@ SHIP_PATHS = [
     "/usr/local/bin/tv_remote_keys.py",
     # 语音问答：TV 端请求面板 /api/ai/chat 的小客户端
     "/usr/local/bin/fnos-tv-voice-ai.py",
+    # 本机回环口令模块（启动器与上面几个客户端 import）
+    "/usr/local/bin/local_auth.py",
     "/usr/local/bin/tv_inject.js",
     TV_NATIVE_JS_PATH,
     TV_PLAYER_REMOTE_PATH,
@@ -4483,6 +4521,9 @@ SHIP_PATHS = [
     "/usr/local/bin/fnos_tv_plugin.py",
     "/usr/local/bin/fnos_tv_plugin_host.py",
     "/usr/local/bin/fnos_tv_tile.py",
+    "/usr/local/bin/fnos_tv_pet.py",
+    "/usr/local/bin/pet_rig.py",
+    "/usr/local/bin/fnos_tv_pet_rig.py",
     "/usr/local/bin/tv_home_grid.py",
     "/usr/local/bin/fntv_plugin.py",
     "/usr/local/bin/fnos-tv-plugin",
@@ -4809,7 +4850,16 @@ def ensure_tv_session():
         # 启动器按 import 名字加载前四个，所以文件名不能改。
         ("fnos_tv_plugin.py", "fnos_tv_plugin.py", 0o644),
         ("fnos_tv_plugin_host.py", "fnos_tv_plugin_host.py", 0o644),
+        # 本机回环口令（审计 FNTV-17）：启动器、语音问答客户端、光鸭反代、
+        # 语音登记 CLI 都要带这个头，模块得跟它们同目录（/usr/local/bin）。
+        ("local_auth.py", "local_auth.py", 0o644),
         ("fnos_tv_tile.py", "fnos_tv_tile.py", 0o644),
+        # 宠物（kind=pet）：启动器那条 import 是四连，少这一个整组都废——
+        # 表现是天气/仪表盘磁贴一起消失，日志只有一行「插件模块未加载」。
+        # 2.7.20 装机就是这个样子（漏在本表里）。
+        ("fnos_tv_pet.py", "fnos_tv_pet.py", 0o644),
+        ("pet_rig.py", "pet_rig.py", 0o644),
+        ("fnos_tv_pet_rig.py", "fnos_tv_pet_rig.py", 0o644),
         # 首页 5×4 网格的落位算法：启动器和面板共用（面板拖动预览要跟电视一致）
         ("tv_home_grid.py", "tv_home_grid.py", 0o644),
         ("fntv_plugin.py", "fntv_plugin.py", 0o644),
@@ -4847,6 +4897,24 @@ def ensure_tv_session():
             log("离线语音引擎已部署：%s" % name)
         except Exception as exc:      # noqa: BLE001 — 语音次要，别拖垮桌面安装
             log("离线语音引擎部署失败 %s：%r" % (name, exc))
+    # 桌面宠物的贴图（骨骼版「豆芽」）：宠物插件必须是单文件、不允许带图片目录，
+    # 所以贴图随包发到 /usr/local/share/fnos-tv/pet/<id>/，由启动器按 id 找。
+    pet_assets = os.path.join(APPDEST, "server", "pet-assets")
+    if os.path.isdir(pet_assets):
+        for name in sorted(os.listdir(pet_assets)):
+            src_path = os.path.join(pet_assets, name)
+            if not os.path.isdir(src_path):
+                continue
+            dst_path = os.path.join("/usr/local/share/fnos-tv/pet", name)
+            try:
+                shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
+                for root, _dirs, files in os.walk(dst_path):
+                    os.chmod(root, 0o755)
+                    for f in files:
+                        os.chmod(os.path.join(root, f), 0o644)
+                log("宠物贴图已部署：pet/%s" % name)
+            except Exception as exc:      # noqa: BLE001 — 贴图缺失只是没宠物，不许拖垮安装
+                log("宠物贴图部署失败 %s：%r" % (name, exc))
     # 必须放在拷贝之后：voice-py 是增量合并，包里已经不带 sense/ sherpa 了，
     # 旧文件不会因为「新版没有」而消失，只能显式删。
     freed = keep_voice_assets()
@@ -6403,6 +6471,15 @@ PLYMOUTH_QUIT_DROPIN = "/etc/systemd/system/plymouth-quit.service.d/fnos-tv.conf
 PLYMOUTH_QUIT_BODY = ("[Unit]\nAfter=lightdm.service\n\n"
                       "[Service]\nExecStartPre=/bin/sleep 2\n")
 
+# 重建 initramfs 的产物落地：真机第一次装主题时 update-initramfs -u -k all
+# 跑了 3 分 18 秒，全挡在「步骤 16」里。后台安装队列因此一直占着，用户紧接着
+# 发的第二次升级被「已有安装任务在运行」直接拒掉，桌面还停在登录框。
+# splash 只在下次开机生效，当场不等它没有任何副作用，所以改成后台跑。
+PLYMOUTH_REBUILD_LOG = "/var/apps/%s/var/plymouth-rebuild.log" % APP
+PLYMOUTH_REBUILD_UNIT = "fnos-tv-plymouth-rebuild"
+# 升级时主题会被卸载侧的还原器删掉：安装不能等，改成排这个后台任务补回来。
+PLYMOUTH_APPLY_UNIT = "fnos-tv-plymouth-apply"
+
 PLYMOUTH_CONFIG_BODY = """# 由飞牛TV桌面写入：把默认启动主题指向本应用的主题。
 # 卸载时会还原成安装前记录的主题（%s）。
 [Daemon]
@@ -6410,7 +6487,7 @@ Theme=%s
 """ % (PLYMOUTH_BAK, PLYMOUTH_THEME_NAME)
 
 
-def plymouth_lock(timeout=900):
+def plymouth_lock(timeout=120):
     """串行化「改启动主题」这件事，返回可用的文件对象（用完关掉即解锁）。
 
     拿不到锁就等，最多 timeout 秒；超时也照常继续——宁可冒险并发一次，
@@ -6647,18 +6724,113 @@ def _write_plymouth_conf_theme(name):
     atomic_write(PLYMOUTH_CONF, "\n".join(out) + "\n", mode=0o644)
 
 
-def _plymouth_set_theme(name, rebuild=None):
+def _spawn_systemd_oneshot(unit, script, desc):
+    """把一段 shell 丢给 systemd 一次性跑完，立刻返回。
+
+    固定 unit 名 + --collect：重复触发时 systemd 会拒掉第二次，那不是失败
+    —— 同一件事已经在后台做了，再起一份只会排在锁上白等。
+    """
+    try:
+        os.makedirs(os.path.dirname(PLYMOUTH_REBUILD_LOG), exist_ok=True)
+    except OSError:
+        pass
+    rc, out = run(["systemd-run", "--unit=" + unit, "--collect", "--no-block",
+                   "--property=Type=oneshot", "--", "/bin/sh", "-c", script],
+                  timeout=30)
+    if rc == 0:
+        log("%s已排到后台（unit %s）" % (desc, unit))
+        return True
+    text = (out or "").strip()
+    rc2, _ = run(["systemctl", "is-active", "--quiet", unit], timeout=10)
+    if rc2 == 0 or "already" in text.lower() or "exists" in text.lower():
+        log("%s已在后台排队（unit %s）" % (desc, unit))
+        return True
+    try:
+        subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
+                         stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+        log("systemd-run 失败（%s），改为后台进程执行：%s" % (text[:120], desc))
+        return True
+    except OSError as exc:
+        log("%s起不来：%r" % (desc, exc))
+        return False
+
+
+def _spawn_plymouth_rebuild(reason=""):
+    """把 initramfs 重建丢到后台跑一次，立刻返回。
+
+    为什么必须后台：2.7.22 真机首次装主题，update-initramfs -u -k all 花了
+    3 分 18 秒，整段时间都算在安装队列里，第二次升级直接被挡；而且这一步
+    对「当前这台机器能不能用桌面」毫无影响 —— splash 要下次开机才生效。
+    重建排队期间自己拿同一把 flock，和卸载脚本互斥，不会并发写 initrd。
+    """
+    script = (
+        "exec 9>>%s\n"
+        "flock -w 1200 9 || exit 0\n"
+        'echo "$(date "+%%F %%T") 开始重建 initramfs%s" > %s\n'
+        "update-initramfs -u -k all >>%s 2>&1\n"
+        "rc=$?\n"
+        'echo "$(date "+%%F %%T") 重建结束 rc=$rc" >>%s\n'
+        % (PLYMOUTH_LOCK, ("：" + reason) if reason else "",
+           PLYMOUTH_REBUILD_LOG, PLYMOUTH_REBUILD_LOG, PLYMOUTH_REBUILD_LOG)
+    )
+    return _spawn_systemd_oneshot(PLYMOUTH_REBUILD_UNIT, script,
+                                  "initramfs 重建")
+
+
+def _spawn_plymouth_apply(reason=""):
+    """排一个后台任务：等锁释放 → 补部署主题 → 切主题并重建 initramfs。
+
+    升级时 uninstall_init 的 restore-boot-splash 会先删掉
+    /usr/share/plymouth/themes/fnos-tv、把默认主题还成 portrait，再重建
+    initramfs（三分钟，全程持锁）。安装「步骤 16」不能等它，否则升级又被
+    拖住；但也不能就这么跳过 —— 2.7.28 真机就是这么把开机画面弄丢的：
+    装完主题目录已经没了，plymouthd.conf 停在 portrait。
+    """
+    panel_py = os.path.abspath(__file__)
+    py = sys.executable or "/usr/bin/python3"
+    script = (
+        'echo "$(date "+%%F %%T") 开始补部署启动主题%s" >> %s\n'
+        "%s %s plymouth-apply >> %s 2>&1\n"
+        "rc=$?\n"
+        'echo "$(date "+%%F %%T") 补部署结束 rc=$rc" >> %s\n'
+        % (("：" + reason) if reason else "", PLYMOUTH_REBUILD_LOG,
+           shlex.quote(py), shlex.quote(panel_py), PLYMOUTH_REBUILD_LOG,
+           PLYMOUTH_REBUILD_LOG)
+    )
+    return _spawn_systemd_oneshot(PLYMOUTH_APPLY_UNIT, script,
+                                  "启动主题补部署")
+
+
+def _plymouth_set_theme(name, rebuild=None, background=False):
     """把启动主题切成 name，必要时重建 initramfs。调用方负责持锁。
 
     rebuild=None 表示只在当前主题不是 name 时重建；True/False 强制。
-    先用 plymouth-set-default-theme（它会顺带改 plymouthd.conf 并跑
-    update-initramfs），它不可用或失败时才退化为直接改配置。
+    background=True 时只改主题配置、把重建丢后台（安装路径用它）。
+    先用 plymouth-set-default-theme（它会顺带改 plymouthd.conf），它不可用
+    或失败时才退化为直接改配置。
     """
     if rebuild is None:
         rebuild = _plymouth_theme_now() != name
     if not rebuild:
         log("启动画面已是 %s，跳过重建 initramfs" % name)
         return True
+
+    if background:
+        # 不带 -R 只改配置（毫秒级），重建交给后台。
+        rc, out = run(["plymouth-set-default-theme", name], timeout=60)
+        if rc != 0:
+            log("plymouth-set-default-theme %s 失败 rc=%s，退化为只改配置：%s"
+                % (name, rc, out.strip()[-200:]))
+            try:
+                _write_plymouth_conf_theme(name)
+            except OSError as exc:
+                log("写入 plymouthd.conf 失败：%r" % (exc,))
+                return False
+        _spawn_plymouth_rebuild("主题切成 %s" % name)
+        return True
+
     rc, out = run(["plymouth-set-default-theme", name, "-R"], timeout=900)
     if rc != 0:
         log("plymouth-set-default-theme %s 失败 rc=%s，退化为只改配置：%s"
@@ -6670,6 +6842,27 @@ def _plymouth_set_theme(name, rebuild=None):
         return False
     log("启动画面已切换到 %s（initramfs 已重建）" % name)
     return True
+
+
+def _theme_stamp(root):
+    """主题目录的内容指纹：相对路径 + 大小 + mtime。
+
+    只比文件名列表是不够的：改了一张 logo.png 但文件名照旧时，旧逻辑判
+    「没变」，initrd 里永远留着老图；反过来文件数一变就重建，3 分钟就白跑。
+    copytree 用 copy2 会保留 mtime，所以两边同源时指纹一致。
+    """
+    out = []
+    for root_dir, dirs, files in os.walk(root):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(root_dir, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            out.append((os.path.relpath(path, root), st.st_size,
+                        st.st_mtime_ns))
+    return tuple(out)
 
 
 def deploy_plymouth_theme_files():
@@ -6685,8 +6878,10 @@ def deploy_plymouth_theme_files():
     changed = True
     try:
         if os.path.isdir(PLYMOUTH_THEME_DIR):
-            changed = (sorted(os.listdir(PLYMOUTH_THEME_DIR))
-                       != sorted(os.listdir(src)))
+            try:
+                changed = _theme_stamp(PLYMOUTH_THEME_DIR) != _theme_stamp(src)
+            except OSError:
+                changed = True
             shutil.rmtree(PLYMOUTH_THEME_DIR, ignore_errors=True)
         shutil.copytree(src, PLYMOUTH_THEME_DIR)
         for root_dir, _dirs, files in os.walk(PLYMOUTH_THEME_DIR):
@@ -6710,12 +6905,32 @@ def deploy_plymouth_theme_files():
     return True, changed
 
 
+def _plymouth_busy():
+    """锁现在是否被别人占着（后台重建 / 卸载还原正在跑）。"""
+    import fcntl
+    try:
+        os.makedirs(os.path.dirname(PLYMOUTH_LOCK), exist_ok=True)
+        fh = open(PLYMOUTH_LOCK, "a+")
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        fh.close()
+
+
 def ensure_plymouth_theme():
     """部署并启用「飞牛TV桌面」启动画面。
 
-    换主题要重建 initramfs（splash 在 initrd 里就已经开工了），所以
-    只在主题真的变了的时候才跑 -R，升级安装不会每次都多等一分钟。
-    整段都是尽力而为：机器上没有 plymouth、重建失败，都只记日志。
+    换主题要重建 initramfs（splash 在 initrd 里就已经开工了），这一步真机
+    实测能到 3 分 18 秒。安装路径一律不在这里等：只改主题配置，重建丢后台
+    （_spawn_plymouth_rebuild），否则安装队列被占着，紧接着的第二次升级会被
+    「已有安装任务在运行」拒掉。整段都是尽力而为：机器上没有 plymouth、
+    重建失败，都只记日志。
     """
     ensure_plymouth_pkg()
     if not plymouth_present():
@@ -6725,16 +6940,24 @@ def ensure_plymouth_theme():
     if not os.path.isdir(src):
         return True
 
-    # 从拷贝主题到重建 initramfs 全程持锁：卸载时的还原在另一边做同一件事，
-    # 并发重建会把 initrd 写坏。
-    lock = plymouth_lock()
-    try:
-        ok, changed = deploy_plymouth_theme_files()
-        if not ok:
-            return True
-        _plymouth_set_theme(PLYMOUTH_THEME_NAME, rebuild=changed)
-    finally:
-        lock.close()
+    # 锁被占说明重建正在跑（后台任务或卸载还原）。这时既不能等（2.7.26 真机：
+    # 同步 plymouth_lock 把「步骤 16」从 2 秒拖到 6 分钟，比原来的同步重建还慢），
+    # 也不能 rmtree 主题目录 —— mkinitramfs 正读着里面的图。
+    if _plymouth_busy():
+        _spawn_plymouth_apply("等卸载侧的还原跑完再补")
+        log("initramfs 正在后台重建，本次只确认主题配置（不重建、不动主题目录）")
+    else:
+        # 从拷贝主题到重建 initramfs 全程持锁：卸载时的还原在另一边做同一件事，
+        # 并发重建会把 initrd 写坏。
+        lock = plymouth_lock(timeout=60)
+        try:
+            ok, changed = deploy_plymouth_theme_files()
+            if not ok:
+                return True
+            _plymouth_set_theme(PLYMOUTH_THEME_NAME, rebuild=changed,
+                                background=True)
+        finally:
+            lock.close()
 
     # 主题归位只是「有画面」的一半：命令行不带 splash，plymouth 全程文字模式。
     ensure_kernel_splash()
@@ -6781,6 +7004,29 @@ def restore_plymouth_theme():
     except OSError as exc:
         log("清理启动画面残留失败：%r" % (exc,))
     return True
+
+
+def cmd_plymouth_apply():
+    """后台收尾（CLI）：等锁 → 补部署主题 → 切主题并重建 initramfs。
+
+    由 _spawn_plymouth_apply 排到 systemd 里跑。这里是同步的 —— 反正整段
+    已经在后台进程里，不再占安装队列。
+    """
+    lock = plymouth_lock(timeout=1800)
+    try:
+        ok, _changed = deploy_plymouth_theme_files()
+        if not ok:
+            log("后台补部署启动主题失败：包内资源缺失")
+            return 1
+        _plymouth_set_theme(PLYMOUTH_THEME_NAME, rebuild=True)
+        try:
+            ensure_kernel_splash()
+        except Exception as exc:
+            log("补部署时确认内核 splash 参数失败：%r" % (exc,))
+        log("后台补部署启动主题完成")
+        return 0
+    finally:
+        lock.close()
 
 
 def apply_autostart(enable):
@@ -7888,6 +8134,12 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <label>状态</label><span id="aiSt" class="badge b-off">读取中</span>
     <span id="aiNote" class="hint"></span>
   </div>
+  <div class="row"><label>启用</label>
+    <select id="aiEnabled" style="min-width:200px">
+      <option value="1">开（电视上可以说「问一下…」）</option>
+      <option value="0">关（不填接口也能关，插件联网照旧）</option>
+    </select>
+    <span class="hint">关掉后语音问答直接回「已关闭」，不再请求接口；桌面插件走自己的网络，不受这里影响</span></div>
   <div class="row"><label>接口地址</label>
     <input type="text" id="aiBase" placeholder="https://api.openai.com/v1"
            style="flex:1;min-width:280px">
@@ -7906,11 +8158,23 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
            style="max-width:180px" oninput="aiFilterModels()">
     <select id="aiModelSel" style="flex:1;min-width:260px"></select>
     <span class="hint" id="aiModelCount"></span></div>
-  <div class="row"><label>联网搜索</label>
-    <select id="aiSearch" style="min-width:110px">
-      <option value="1">开（先查资料再答）</option>
-      <option value="0">关（只靠模型自己）</option>
+  <div class="row"><label>思考强度</label>
+    <select id="aiReasoning" style="min-width:170px">
+      <option value="low">低（默认，最快）</option>
+      <option value="medium">中</option>
+      <option value="high">高（想得久）</option>
+      <option value="off">关闭思考</option>
+      <option value="auto">交给服务端默认</option>
     </select>
+    <span class="hint">带思考的模型（deepseek-flash 等）默认只给低档</span></div>
+  <div class="row"><label>联网搜索</label>
+    <select id="aiSearchMode" style="min-width:220px">
+      <option value="server">服务端搜索（DeepSeek 自带，带引用）</option>
+      <option value="local">本机检索（自己查好再交给模型）</option>
+      <option value="off">关闭（只靠模型自己）</option>
+    </select>
+    <span class="hint" id="aiSearchMsg">服务端搜索在 DeepSeek 那边执行，搜不搜由模型判断；实测问天气 2.7 秒、常识题 1.2 秒</span></div>
+  <div class="row"><label>本机检索源</label>
     <select id="aiSearchEngine" style="min-width:150px">
       <option value="auto">自动挑（有 key 优先）</option>
       <option value="tavily">Tavily（要 key）</option>
@@ -7919,7 +8183,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
       <option value="so">360 搜索（免 key）</option>
       <option value="baidu">百度（免 key，慢）</option>
     </select>
-    <span class="hint" id="aiSearchMsg">免 key 用 360，实测 0.5 秒</span></div>
+    <span class="hint">只有「本机检索」用到；免 key 用 360，实测 0.5 秒</span></div>
   <div class="row"><label></label>
     <input type="text" id="aiSearchKey" placeholder="搜索 API 密钥（Tavily / 博查，留空=不改）"
            style="flex:1;min-width:280px">
@@ -7927,8 +8191,8 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row"><label></label>
     <input type="text" id="aiSearchBase" placeholder="SearXNG 实例地址（自建才填，如 http://127.0.0.1:8080）"
            style="flex:1;min-width:280px">
-    <input type="text" id="aiCity" placeholder="默认城市（如 成都）" style="max-width:180px">
-    <span class="hint">问天气时自动查 Open-Meteo，免 key</span></div>
+    <input type="text" id="aiCity" placeholder="问答默认城市（如 成都）" style="max-width:180px">
+    <span class="hint">问天气时本机先查 Open-Meteo 拿实况（免 key），插件用自己的城市配置，两边互不影响</span></div>
   <div class="row"><label>系统提示</label>
     <input type="text" id="aiPrompt" placeholder="留空=默认（回答简短、适合电视一屏读完）"
            style="flex:1;min-width:280px"></div>
@@ -7967,6 +8231,20 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row"><label>桌面声音</label><input type="checkbox" id="audio"><span class="hint">PulseAudio + 音量控制面板</span></div>
   <div class="row"><label>允许 root 登录</label><input type="checkbox" id="rootlogin"><span class="hint">不建议，仅排障时开启</span></div>
   <div class="row"><label>开机自启</label><input type="checkbox" id="autostart"></div>
+  <div class="row">
+    <label>桌面息屏</label>
+    <select id="idleSec">
+      <option value="0">不自动息屏</option>
+      <option value="300">5 分钟</option>
+      <option value="600">10 分钟（默认）</option>
+      <option value="900">15 分钟</option>
+      <option value="1200">20 分钟</option>
+      <option value="1800">30 分钟</option>
+      <option value="3600">60 分钟</option>
+    </select>
+    <span class="hint">遥控器闲置这么久、并且没有视频在播才关屏（真关 DPMS，显示器进待机，不是画一层黑窗）；
+      按任意键、手机遥控、说话都能唤醒。改完 10 秒内生效，不用重启桌面。</span>
+  </div>
   <div class="row"><label>依赖服务</label><input type="checkbox" id="stopdeps"><span class="hint">关闭桌面时一并停用「会把桌面拉起来」的服务（如 x11vnc 远程桌面）</span></div>
   <div class="row"><label>面板密码</label><input type="password" id="pwd" placeholder="留空=保持原密码"><span class="hint">登录账号固定 <code>admin</code>；首次安装默认密码 <code>123456789</code>，不改成别的就只开放改密页</span></div>
   <div class="row"><label>NAS 账号</label><input type="text" id="nasUser" placeholder="飞牛 NAS 登录用户名（所有应用共用）"></div>
@@ -8468,6 +8746,15 @@ function loadConf(){
     $('user').value=c.user||'';
     $('audio').checked=c.audio==='1';$('rootlogin').checked=c.root_login==='1';
     $('autostart').checked=c.autostart==='1';
+    // 息屏时间：配置值可能不在预设选项里（手工改过 conf），先补一个选项再选上，
+    // 否则 select 会变成空白，用户以为没存住。
+    if($('idleSec')){
+      var iv=String(c.screen_idle_sec==null?'600':c.screen_idle_sec), sel=$('idleSec');
+      if(!Array.prototype.some.call(sel.options,function(o){return o.value===iv;})){
+        var op=document.createElement('option');op.value=iv;op.text=iv+' 秒';sel.add(op);
+      }
+      sel.value=iv;
+    }
     // NAS 账号/密码必须回填：以前完全没回填，保存完再刷新表单是空的，
     // 用户根本看不出到底存没存进去（现象就是「我明明存了，怎么还是打不开应用」）。
     // 账号是用户名，可以明文回填；密码服务端只告诉我们「有没有」，不回传明文。
@@ -8500,7 +8787,8 @@ function applyNasState(user,hasPass){
 function collect(){return {de:'tv',user:$('user').value.trim(),
   audio:$('audio').checked,root_login:$('rootlogin').checked,
   nas_user:($('nasUser')||{value:''}).value.trim(),nas_pass:($('nasPass')||{value:''}).value,
-  autostart:$('autostart').checked,stop_deps:$('stopdeps').checked,panel_pwd:$('pwd').value};}
+  autostart:$('autostart').checked,stop_deps:$('stopdeps').checked,
+  screen_idle_sec:($('idleSec')||{value:'600'}).value,panel_pwd:$('pwd').value};}
 
 function doing(on){$('btnStart').disabled=on;$('btnStop').disabled=on;}
 $('btnStart').onclick=function(){msg('msg','正在开启桌面，请稍候（最长约 2 分钟）...',true);
@@ -9204,6 +9492,12 @@ function aiFill(d){
   if(d.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
   var b=$('aiSt'), note=$('aiNote');
   if(b){
+    if(d.enabled===false){
+      b.className='badge b-off'; b.textContent='已关闭';
+      if(note) note.textContent='面板里关掉了，电视提问会直接说已关闭；桌面插件不受影响';
+      if($('aiSend')) $('aiSend').disabled=true;
+      return;
+    }
     if(d.configured){
       b.className='badge b-on'; b.textContent='就绪';
       if(note) note.textContent=(d.model||'—')+(d.base?(' · '+d.base):'');
@@ -9218,7 +9512,9 @@ function aiFill(d){
   if($('aiBase') && !$('aiBase').value) $('aiBase').value=d.base||'';
   if($('aiModel') && !$('aiModel').value) $('aiModel').value=d.model||'';
   if($('aiPrompt') && !$('aiPrompt').value) $('aiPrompt').value=d.prompt||'';
-  if($('aiSearch')) $('aiSearch').value=d.search?'1':'0';
+  if($('aiEnabled')) $('aiEnabled').value=d.enabled===false?'0':'1';
+  if($('aiSearchMode')) $('aiSearchMode').value=d.search_mode||'server';
+  if($('aiReasoning')) $('aiReasoning').value=d.reasoning||'low';
   if($('aiSearchEngine') && d.search_engine) $('aiSearchEngine').value=d.search_engine;
   if($('aiSearchBase') && !$('aiSearchBase').value) $('aiSearchBase').value=d.search_base||'';
   if($('aiCity') && !$('aiCity').value) $('aiCity').value=d.weather_city||'';
@@ -9269,11 +9565,14 @@ function aiSave(){
     key:($('aiKey')?$('aiKey').value:''),
     model:($('aiModel')?$('aiModel').value:''),
     prompt:($('aiPrompt')?$('aiPrompt').value:''),
-    search:($('aiSearch')?$('aiSearch').value:'1'),
+    enabled:($('aiEnabled')?$('aiEnabled').value:'1'),
+    search_mode:($('aiSearchMode')?$('aiSearchMode').value:'server'),
+    search:(($('aiSearchMode')?$('aiSearchMode').value:'server')==='off'?'0':'1'),
     search_engine:($('aiSearchEngine')?$('aiSearchEngine').value:'auto'),
     search_key:($('aiSearchKey')?$('aiSearchKey').value:''),
     search_base:($('aiSearchBase')?$('aiSearchBase').value:''),
-    weather_city:($('aiCity')?$('aiCity').value:'')
+    weather_city:($('aiCity')?$('aiCity').value:''),
+    reasoning:($('aiReasoning')?$('aiReasoning').value:'low')
   };
   msg('aiSaveMsg','保存中…',true);
   post('/api/ai/config',body,function(r){
@@ -9615,6 +9914,60 @@ def _force_pwd_html(pfx=None):
 # 电视端请面板去应用中心启动上游应用（光鸭云盘磁贴），/api/tv-voice 是应用安装
 # 时用 fnos-tv-voice-register 登记自己的语音能力。三个条件同时成立才放行：
 # 对端回环、Host 回环、无 X-Forwarded-*（见 _local_api_ok）。
+# ---- AI 调用配额（审计 FNTV-18，2026-12-11）
+# 一次提问在服务端可能自己搜两轮网页、prompt 上万 token；电视上没有「这次花了
+# 多少」的反馈，插件又随时能打这条口子。给一个分钟窗口 + 日额度：超了回 429，
+# 前端照常显示错误，不会静默扣钱。日计数落盘，面板重启不清零。
+AI_MIN_LIMIT = int(os.environ.get("FNOS_TV_AI_MIN_LIMIT") or 6)
+AI_DAY_LIMIT = int(os.environ.get("FNOS_TV_AI_DAY_LIMIT") or 200)
+AI_QUOTA_PATH = os.path.join(PKGVAR, "ai_quota.json")
+_AI_HITS = []
+_AI_DAY = {"day": "", "n": 0}
+_AI_LOCK = threading.Lock()
+
+
+def _ai_quota_load():
+    try:
+        with open(AI_QUOTA_PATH, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        if isinstance(d, dict):
+            _AI_DAY["day"] = str(d.get("day") or "")
+            _AI_DAY["n"] = int(d.get("n") or 0)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _ai_quota_save():
+    try:
+        os.makedirs(PKGVAR, exist_ok=True)
+        tmp = AI_QUOTA_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_AI_DAY, fh)
+        os.replace(tmp, AI_QUOTA_PATH)
+    except OSError:
+        pass
+
+
+def ai_quota_take():
+    """记一次调用。返回 (ok, reason)。"""
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    with _AI_LOCK:
+        _ai_quota_load()
+        if _AI_DAY.get("day") != day:
+            _AI_DAY["day"] = day
+            _AI_DAY["n"] = 0
+        _AI_HITS[:] = [t for t in _AI_HITS if now - t < 60]
+        if len(_AI_HITS) >= AI_MIN_LIMIT:
+            return False, "问得太快了：每分钟最多 %d 次，稍等一下" % AI_MIN_LIMIT
+        if _AI_DAY["n"] >= AI_DAY_LIMIT:
+            return False, "今天的 AI 调用到了上限（%d 次）" % AI_DAY_LIMIT
+        _AI_HITS.append(now)
+        _AI_DAY["n"] += 1
+        _ai_quota_save()
+        return True, ""
+
+
 LOCAL_API_PREFIX = "/api/ai/"
 LOCAL_APP_PREFIX = "/api/app-start"
 LOCAL_VOICE_PREFIX = "/api/tv-voice"
@@ -9628,6 +9981,13 @@ SECRET_PATHS = frozenset((
     "/api/install",            # 以 root 装 fpk
     "/api/mediatv/login",      # 写 NAS 账号口令
     "/api/mediatv/save",       # 写影视服务器地址/凭据
+    "/api/tv-plugins/upload",  # 审计 FNTV-15：上传即安装插件，等于让桌面
+                               # 执行任意 Python，和"装 fpk"同一档
+))
+# 只对写入生效的敏感路径：GET /api/tv-plugins 是列表（面板页面自己要用），
+# POST 同一条路是装/卸/开关插件——后者和 upload 一样能让桌面跑任意代码。
+SECRET_POST_PATHS = frozenset((
+    "/api/tv-plugins",
 ))
 # 应用中心自己的包名规则（小写字母数字 + . _ -）。审计 FNTV-07：
 # 以前只禁 "/"，"pkg=.." 能过 isdir("/var/apps/..") 那一关。
@@ -9829,7 +10189,20 @@ class Handler(BaseHTTPRequestHandler):
                   "X-Forwarded-Uri", "X-Real-IP"):
             if self.headers.get(h):
                 return False
-        return True
+        # 审计 FNTV-17（2026-12-11）：只看「来源是回环」不够——插件也是本机
+        # 进程、同一个用户，它能白打 /api/ai/chat 烧付费 Key，也能借 /api/
+        # app-start 让 root 面板起应用。再要一个随机口令：权威副本在
+        # /var/lib/fnos-tv/local.token，桌面用户读的是自家 home 里那份；
+        # 插件被 bwrap 关起来之后两处都是空 tmpfs，拿不到。
+        if local_auth is None:
+            return True
+        got = (self.headers.get(local_auth.HEADER) or "").strip()
+        tok, created = local_auth.ensure()
+        if created and not got:
+            # 刚生成口令的这一次：还在跑的旧客户端还没开始带头，放行一次并
+            # 落盘，之后一律校验。不这么做，升级后的第一条电视语音会哑掉。
+            return True
+        return bool(got) and secrets.compare_digest(got, tok)
 
     def _secret_ok(self):
         """能不能碰「密钥 / root 动作」这一类接口（FNTV-01 2026-12-10）。
@@ -10024,6 +10397,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             conf = redact_conf(read_conf())
+            conf["screen_idle_sec"] = str(read_screen_idle())
             # 密码一律不回传给页面：面板 HTML 里只要带了明文密码，任何一个
             # 能读到页面的人（或一次误截图）就等于拿到了 NAS 凭据。
             # 页面需要知道的只是「存没存」——够用来显示状态了。
@@ -10303,10 +10677,12 @@ class Handler(BaseHTTPRequestHandler):
                         "error": "首次使用必须先修改默认密码"}, 403)
             return
 
-        if path in SECRET_PATHS and not self._secret_ok():
+        if (path in SECRET_PATHS or path in SECRET_POST_PATHS) \
+                and not self._secret_ok():
             self._json({"ok": False, "auth_required": True, "secret": True,
-                        "error": "空密码时「改密钥 / 改上游 / 装包起应用」"
-                                 "只允许在 NAS 本机操作，请先设置面板访问密码"},
+                        "error": "空密码时「改密钥 / 改上游 / 装包起应用 / "
+                                 "装插件」只允许在 NAS 本机操作，"
+                                 "请先设置面板访问密码"},
                        403)
             return
 
@@ -10550,6 +10926,20 @@ class Handler(BaseHTTPRequestHandler):
                 merged["nas_pass"] = current.get("nas_pass", "")
                 if not str(data.get("nas_user") or ""):
                     merged["nas_user"] = current.get("nas_user", "")
+            # 息屏时间不进 desktop.conf（见 SCREEN_CONF 那段注释），单独落盘
+            idle_sec = None
+            if "screen_idle_sec" in data:
+                try:
+                    idle_sec = int(str(data["screen_idle_sec"]).strip())
+                except (TypeError, ValueError):
+                    self._json({"ok": False,
+                                "error": "息屏时间必须是整数秒（0 = 不自动息屏）"}, 400)
+                    return
+                if idle_sec < 0 or idle_sec > SCREEN_IDLE_MAX:
+                    self._json({"ok": False,
+                                "error": "息屏时间要在 0～%d 秒之间（0 = 不自动息屏）"
+                                         % SCREEN_IDLE_MAX}, 400)
+                    return
             if "panel_pwd" in data:
                 pwd_val = str(data["panel_pwd"])
                 # 2026-12-11：空串不再等于「免密」，而是「保持原密码」。
@@ -10583,6 +10973,8 @@ class Handler(BaseHTTPRequestHandler):
             if new_conf["root_login"] != current["root_login"]:
                 ensure_lightdm(new_conf["root_login"])
             apply_autostart(new_conf["autostart"])
+            if idle_sec is not None:
+                write_screen_idle(idle_sec)
             self._json({"ok": True, "changed": changed})
 
         elif path == "/api/live-source":
@@ -10680,8 +11072,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": False,
                                 "error": "SearXNG 地址要以 http:// 或 https:// 开头"}, 400)
                     return
-            keys = ("base", "key", "model", "prompt", "search", "search_engine",
-                    "search_key", "search_base", "weather_city")
+            keys = ("base", "key", "model", "prompt", "enabled", "search_mode",
+                    "search", "search_engine", "search_key", "search_base",
+                    "weather_city", "reasoning")
             # 只提交来的字段才动，缺的不清空（别的客户端可能只传一部分）
             patch = {k: data[k] for k in keys if k in data}
             try:
@@ -10722,21 +11115,37 @@ class Handler(BaseHTTPRequestHandler):
                 if ctx:
                     q = "\n\n".join(ctx) + "\n\n现在问：" + q
             log("AI 提问 %d 字" % len(q))
+            quota_ok, quota_why = ai_quota_take()
+            if not quota_ok:
+                log("AI 拒绝 %s" % quota_why)
+                self._json({"ok": False, "error": quota_why, "quota": True}, 429)
+                return
             if data.get("route"):
                 # 二次识别：桌面规则没看懂的句子，让模型决定是「给指令」还是
                 # 「直接回答」。回包仍是 answer 字段，命令放 route 里。
                 ok, payload, meta = ai_bridge.route(q, timeout=120)
-                log("AI 路由 %s %s 用时 %ss"
+                log("AI 路由 %s %s 用时 %ss 思考=%s"
                     % ("成功" if ok else "失败", payload.get("kind"),
-                       meta.get("seconds")))
+                       meta.get("seconds"), meta.get("reasoning") or "-"))
                 self._json({"ok": ok,
                             "answer": payload.get("text") or "",
                             "route": payload, "meta": meta})
                 return
             ok, text, meta = ai_bridge.ask(q, timeout=120)
-            log("AI 回答 %s 用时 %ss %s" % ("成功" if ok else "失败",
-                                            meta.get("seconds"), meta.get("stopped")))
-            self._json({"ok": ok, "answer": text, "meta": meta})
+            sm = meta.get("search") or {}
+            us = meta.get("usage") or {}
+            log("AI 回答 %s 用时 %ss %s 思考=%s 情绪=%s 轮=%s 联网=%s 搜索=%s 引用=%s "
+                "token=%s/%s 缓存=%s 搜索次数=%s"
+                % ("成功" if ok else "失败", meta.get("seconds"),
+                   meta.get("stopped"), meta.get("reasoning") or "-",
+                   meta.get("mood") or "-", meta.get("turns") or 0,
+                   sm.get("mode") or "-",
+                   ("是" if sm.get("searched") else "否") if sm.get("mode") == "server" else "-",
+                   len(sm.get("citations") or []) or "-",
+                   us.get("prompt") or 0, us.get("completion") or 0,
+                   us.get("cached") or 0, us.get("search") or 0))
+            self._json({"ok": ok, "answer": text,
+                        "error": None if ok else text, "meta": meta})
 
         elif path == "/api/voice":
             try:
@@ -11814,6 +12223,11 @@ def build_parser():
     p = sub.add_parser("purge-plan")
     p.set_defaults(func=lambda a: cmd_purge_plan())
 
+    # 升级收尾用：卸载侧的还原会把我们的开机主题删掉，安装不能等它三分钟，
+    # 就排成这个后台任务，等锁释放后补部署再重建。
+    p = sub.add_parser("plymouth-apply")
+    p.set_defaults(func=lambda a: cmd_plymouth_apply())
+
     # 卸载时专用：输出登录用户名，供执行器清理本应用写进家目录的文件
     # （.xsessionrc / .xinputrc 等）。同样必须在应用文件被删之前取到。
     # BUG-1 修复：执行器会把该输出未转义插进 root heredoc，只允许输出
@@ -11912,6 +12326,13 @@ def main():
                 tv_plugin.ensure_data_root()
             except Exception as exc:           # noqa: BLE001
                 log("插件数据目录初始化失败：%r" % (exc,))
+        # 本机回环口令趁启动先落盘：桌面那边的语音问答第一句就能带上，
+        # 不用等谁先撞一次 401 才生成（见 local_auth.py）。
+        if local_auth is not None:
+            try:
+                local_auth.ensure()
+            except Exception as exc:           # noqa: BLE001
+                log("本机口令初始化失败：%r" % (exc,))
     try:
         return args.func(args) or 0
     except Exception as exc:  # noqa: BLE001

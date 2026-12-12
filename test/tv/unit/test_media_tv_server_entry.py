@@ -54,7 +54,7 @@ def test_is_legacy_media_port():
         "http://localhost:8005/": True,
         "127.0.0.1:8005": True,
         "http://127.0.0.1:5666": False,
-        "http://100.66.1.4:5666": False,
+        "http://192.0.2.4:5666": False,
         "http://192.168.5.17:8005": False,
         "": False,
     }.items():
@@ -104,5 +104,5 @@ def test_legacy_8005_is_upgraded_to_gateway(tmp_path, monkeypatch):
 def test_user_set_remote_server_is_kept(tmp_path, monkeypatch):
     mod = panelmod()
     data = _run_write(mod, monkeypatch, tmp_path,
-                      {"server": "http://100.66.1.4:5666", "token": "tk"})
-    assert data["server"] == "http://100.66.1.4:5666"
+                      {"server": "http://192.0.2.4:5666", "token": "tk"})
+    assert data["server"] == "http://192.0.2.4:5666"
