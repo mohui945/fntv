@@ -5,7 +5,7 @@
 
 本项目以 fnOS 应用包（`.fpk`）形式发布，安装后出现在飞牛桌面的应用列表里。
 
-> **版本**：当前 **v0.0.5**（2026-12-12），对应桌面本体内部版本 2.7.48。仓库里的源码
+> **版本**：当前 **v0.0.5**（2026-12-12），对应桌面本体内部版本 2.7.49。仓库里的源码
 > 仍沿用内部版本号，两者是「发布线」与「开发线」的关系：对外发布按 0.0.x 起算，内部迭代照旧 2.x。
 
 ## 功能
@@ -23,15 +23,22 @@
 
 ### v0.0.5（2026-12-12）对比 v0.0.4
 
-本体从 2.7.45 升到 2.7.48。这一版几乎全是「别人装完用不了」的那类问题：
+本体从 2.7.45 升到 2.7.49。这一版几乎全是「别人装完用不了」的那类问题：
 
-**从飞牛 App 点开只有一屏「拒绝连接」（2.7.48）**
+**从飞牛 App 点开只有一屏「拒绝连接」（2.7.48 → 2.7.49）**
 服务一直是好的——同一时刻 curl 18620 回 200，5666/5667 的网关入口也回 200。坏在 scheme：
-App 从 https 的主界面点进来会照抄 https，去连 `https://<NAS>:18620`，而面板只讲明文 HTTP，
-TLS 握手被 RST，浏览器就报「拒绝连接」，同一个地址用 http 打开反而正常。
-现在 18620 同一端口认首字节：`0x16`（TLS ClientHello）就地用证书握手，其余仍按 HTTP 走；
-证书优先用飞牛自己那张（`/usr/trim/nginx/conf/server.crt`，App 访问 5667 用的就是它），拿不到再自签。
-顺带把 accept 队列从 Linux 默认的 5 放到 128——App 打开面板是一口气十几条请求，队列一窄就会被内核丢成和「没起来」一模一样的拒绝连接。
+App 从 https 的主界面点进来会照抄 https，去连 `https://<NAS>:18620`，而面板只讲明文 HTTP。
+
+2.7.48 先让 18620 同一端口认首字节（`0x16` 是 TLS ClientHello，就地握手，其余仍按 HTTP），
+accept 队列也从 Linux 默认的 5 放到 128。**但这只解决了一半**：握手通了，证书还是自签的
+（飞牛自己那张 `CN=fnOS` 也一样），真浏览器照样拒——实测用 Edge 无头打开
+`https://<NAS>:18620/` 连截图都出不来，加 `--ignore-certificate-errors` 才看到登录页。
+自签证书不可能被信任，除非每台机器手动点一次「继续」。
+
+2.7.49 把这条路直接绕开：应用中心里这条应用的访问地址原来写的是 `://<host>/app/fnos-desktop/`
+（scheme 留空，客户端照着当前主界面的 https 补），现在改成显式 `http://<host>:18620/`，
+和音乐TV（18631）、红果TV（18632）这些裸端口应用一个写法——它们从 https 主界面点开一直是好的。
+统一网关那条 `/app/fnos-desktop/` 照旧保留，飞牛网页桌面里嵌的就是它，走 5667 的受信证书，不受影响。
 
 **面板密码不再自相矛盾（2.7.46）**
 安装向导原来写着「留空＝局域网内免密访问」，而后端从 2.7.16 起就是「留空＝默认口令 123456789、
@@ -234,7 +241,7 @@ AI 助手按次花钱、装机链路不再假成功」。
 ## 安装
 
 图形界面：飞牛桌面 → 应用中心 → 设置 → 手动安装应用 → 选择
-[fnos-tv-desktop_2.7.48_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.5/fnos-tv-desktop_2.7.48_x86.fpk)
+[fnos-tv-desktop_2.7.49_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.5/fnos-tv-desktop_2.7.49_x86.fpk)
 （在 [Releases](https://github.com/mohui945/fntv/releases/tag/v0.0.5) 下载；也可用 `tools/build_fpk.sh` 自行构建）。
 
 命令行（向导字段必须用 `-e` 传入）：
@@ -328,7 +335,7 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [fnos-tv-desktop_2.7.48_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.5/fnos-tv-desktop_2.7.48_x86.fpk) | 飞牛TV桌面（本体） | 2.7.48 | 电视桌面 + 面板 + 内置入口；**修「从飞牛 App 点开只有拒绝连接」**（同端口 http/https）、面板口令文案、首页恢复默认布局、桌宠底盘过期 |
+| [fnos-tv-desktop_2.7.49_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.5/fnos-tv-desktop_2.7.49_x86.fpk) | 飞牛TV桌面（本体） | 2.7.49 | 电视桌面 + 面板 + 内置入口；**修「从飞牛 App 点开只有拒绝连接」**（入口改走明文直连 + 同端口兼容 https）、面板口令文案、首页恢复默认布局、桌宠底盘过期 |
 | [fn-music-tv_1.1.19_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fn-music-tv_1.1.19_x86.fpk) | 音乐TV | 1.1.19 | 音乐播放，对接 fnOS 音乐库；支持语音「播放我收藏的歌曲」；4K 下列表两列、播放页按设计画布排版 |
 | [guangyapan-tv_2.9.2_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/guangyapan-tv_2.9.2_x86.fpk) | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | [fn-hongguo-tv_1.3.1_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fn-hongguo-tv_1.3.1_x86.fpk) | 红果短剧 TV | 1.3.1 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |

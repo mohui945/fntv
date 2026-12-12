@@ -17,8 +17,8 @@ fix_gateway() {
     mkdir -p "$(dirname "${sock}")" 2>/dev/null
     su - postgres -c "psql -d appcenter -v ON_ERROR_STOP=1" >> "${TRIM_PKGVAR}/install.log" 2>&1 <<SQL
 UPDATE app_service SET
-  url = '://\${host}/app/fnos-desktop/',
-  default_url = '://\${host}/app/fnos-desktop/',
+  url = 'http://\${host}:18620/',
+  default_url = 'http://\${host}:18620/',
   gateway_socket = '${sock}',
   gateway_prefix = '/app/fnos-desktop'
 WHERE service_name = 'fnos-desktop.Application';
