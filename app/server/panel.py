@@ -26,6 +26,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -8551,7 +8552,12 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
   <h3 style="margin:18px 0 2px">首页布局</h3>
   <p class="hint">屏幕等分成 20 格：横 4 排、竖 5 列。按住卡片拖到想要的位置，松手就存；<b>不能重叠、不能越界</b>，插件占几格由插件自己声明。
-  电视端 3 秒内跟随，不用重启。</p>
+  电视端 3 秒内跟随，不用重启。<br>
+  拖到某个位置就会<b>钉住</b>，之后装插件、加减应用、升级都不会自己挪；想回到默认排法（应用在前、插件往后，从左上角依次排）按下面这个按钮。</p>
+  <div class="row" style="margin:8px 0 12px">
+    <button class="ghost" onclick="lyReset()">恢复默认布局</button>
+    <span class="hint">清掉所有钉住的位置，电视端 3 秒内恢复默认排法</span>
+  </div>
   <div id="lyGrid" class="ly-grid"><div class="hint" style="padding:12px">读取中…</div></div>
   <div id="lyMsg"></div>
 
@@ -9292,6 +9298,19 @@ function lyRender(st){
   html+='</div>';
   box.innerHTML=html;
   (st.items||[]).forEach(function(it){ box.appendChild(lyTile(it,cols,rows)); });
+}
+function lyReset(){
+  if(!confirm('把所有卡片恢复成默认排法？钉住的位置会全部清掉。')) return;
+  msg('lyMsg','正在恢复默认布局…',true);
+  post('/api/tv-layout',{reset:true},function(r){
+    if(r.ok){
+      msg('lyMsg','已恢复默认布局'+(r.cleared?('（清掉 '+r.cleared+' 个钉住的位置）'):'')+'，电视端 3 秒内跟随',true);
+      lyRender(r.state);
+    }else{
+      msg('lyMsg',(r.error||'恢复失败'),false);
+      lyRender(r.state||LAYOUT);
+    }
+  });
 }
 function lyTile(it,cols,rows){
   var d=document.createElement('div');
@@ -11317,22 +11336,27 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/tv-layout":
             # 拖动落位：只收一个 key + [列, 行]，服务端统一校验出界/重叠。
             # 前端自己也挡一道，但真相以这里为准——面板是唯一写盘的人。
+            # reset=true：一次清掉所有钉位，回到默认排法。
+            if data.get("reset"):
+                ok, why, n = _layout_reset()
+                if not ok:
+                    self._json({"ok": False, "error": why,
+                                "state": _layout_state()}, 400)
+                    return
+                self._json({"ok": True, "cleared": n,
+                            "state": _layout_state()})
+                return
             ok, why = _layout_move(data.get("key"), data.get("pos"))
             if not ok:
                 self._json({"ok": False, "error": why,
                             "state": _layout_state()}, 400)
                 return
             self._json({"ok": True, "state": _layout_state()})
-
-
-            # 面板手动选档：保存到 display.json 并立刻切，启动器下次启动照这份走。
-            try:
-                st = display_apply(data.get("mode"))
-            except ValueError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
-                return
-            self._json(st)
+            # 这里必须 return：没有它，请求会继续掉进下面那段「手动选档」残留代码，
+            # 用同一个 body 再回一次响应（data 里没有 mode，白白报一次错）。
+            # 选档本身走 /api/display（见上方独立分支），这段是历史遗留、已删。
             return
+
 
         elif path == "/api/tv-voice":
             # 应用安装/升级时登记自己的语音能力（fnos-tv-voice-register 调这里）。
@@ -11680,6 +11704,58 @@ def _layout_state():
             "items": items, "holes": holes}
 
 
+def _layout_auto_pos(key):
+    """这一条在「一条钉位都没有」时会自动落在哪。
+
+    用来识别「多余的钉子」：某次保存把当时那个自动位置写成了 pos，之后哪怕
+    插件卸了、应用多了，它也就永远钉在那儿了——真机上「相册常年待在第 3 行」
+    就是这么来的（当时前两行被天气/仪表盘占着）。拖回原位时顺手把 pos 摘掉，
+    免得一个临时位置变成永久设置。
+    """
+    if home_grid is None:
+        return None
+    conf = _tv_conf_load()
+    catalog = [{k: v for k, v in a.items() if k != "pos"}
+               for a in _layout_catalog(conf)]
+    home = _layout_home(conf, catalog)
+    placed, _holes = home_grid.plan_home_grid(home, catalog)
+    for p in placed:
+        if _layout_key(p["app"]) == key:
+            return p["x"], p["y"]
+    return None
+
+
+def _layout_reset():
+    """清掉所有钉位：首页回到默认排法（行优先、应用在前、插件往后）。
+
+    返回 (ok, error, cleared)。插件与普通应用的位置各存一处，都要清。
+    """
+    if home_grid is None:
+        return False, "网格模块未加载", 0
+    cleared = 0
+    with _TV_APPS_LOCK:
+        fresh = _tv_conf_load()
+        for a in fresh.get("apps") or []:
+            if isinstance(a, dict) and a.pop("pos", None) is not None:
+                cleared += 1
+        if not _tv_apps_write(fresh.get("home") or [], fresh.get("apps") or []):
+            return False, "写清单失败", cleared
+    if tv_plugin is not None:
+        try:
+            for ent in tv_plugin.enabled_plugins():
+                pid = str(ent.get("id") or "")
+                if not pid:
+                    continue
+                had = ent.get("pos") is not None
+                if tv_plugin.set_pos(pid, None) is None:
+                    return False, "插件位置写回失败：%s" % pid, cleared
+                if had:
+                    cleared += 1
+        except Exception as exc:                     # noqa: BLE001
+            return False, "读插件注册表失败：%r" % (exc,), cleared
+    return True, "", cleared
+
+
 def _layout_move(key, pos):
     """把某一条挪到 pos；不合法（出界/撞人）就不动，返回 (ok, error)。"""
     if home_grid is None:
@@ -11708,6 +11784,12 @@ def _layout_move(key, pos):
         if not ok:
             return False, why
         new_pos = [x, y]
+    # 拖回「本来就会自动落在」的位置，就不写 pos：否则一次拖动就把当时的
+    # 自动位置固化成永久钉子（真机上相册卡在第 3 行就是这么留下的）。
+    if new_pos is not None:
+        auto = _layout_auto_pos(key)
+        if auto is not None and (int(new_pos[0]), int(new_pos[1])) == auto:
+            new_pos = None
     if str(app.get("type")) == "plugin":
         if tv_plugin is None:
             return False, "插件模块未加载"
@@ -11959,6 +12041,98 @@ def _sync_new_apps_into_conf_unlocked():
     return False
 
 
+def _self_signed_cert():
+    """飞牛自己那张证书拿不到时，签一张兜底用（只在本机生成一次，长期复用）。"""
+    d = os.path.join(PKGETC, "panel-tls")
+    crt = os.path.join(d, "panel.crt")
+    key = os.path.join(d, "panel.key")
+    if os.path.exists(crt) and os.path.exists(key):
+        return crt, key
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", key, "-out", crt, "-days", "3650",
+             "-subj", "/O=fnOS/CN=fnOS"],
+            check=True, timeout=30,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(key, 0o600)
+        log("面板 TLS：已生成自签证书 %s" % crt)
+        return crt, key
+    except Exception as exc:                      # noqa: BLE001
+        log("面板 TLS：自签证书生成失败（%r），只接受 http" % (exc,))
+        return None, None
+
+
+def _panel_tls_context():
+    """面板端口上的 TLS 上下文。
+
+    真机 2026-12-12：别人首次装完，从飞牛 App 里点「飞牛TV桌面」只有一屏
+    「192.168.1.22 拒绝连接」。服务本身是好的——同一时刻 curl 18620 回 200，
+    5666/5667 的网关入口也回 200。坏在 scheme：App 从 https 的主界面点进来
+    会照着套 https，于是去连 https://<nas>:18620，而我们只讲明文 HTTP，
+    TLS 握手直接被 RST，浏览器就报「拒绝连接」。同一个地址 http 打开是好的。
+
+    所以在同一个端口上认首字节：0x16 是 TLS ClientHello，就地拿证书握手；
+    其余仍按 HTTP 走。证书优先用飞牛自己的那张（cn=fnOS；App 访问 5667 用的
+    就是它，说明它不校验主机名），拿不到再自签一张。
+    """
+    crt, key = "/usr/trim/nginx/conf/server.crt", "/usr/trim/nginx/conf/server.key"
+    if not (os.path.exists(crt) and os.path.exists(key)):
+        crt, key = _self_signed_cert()
+    if not (crt and key):
+        return None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+        log("面板 TLS：已用 %s（同一端口同时接受 http / https）" % crt)
+        return ctx
+    except Exception as exc:                      # noqa: BLE001
+        log("面板 TLS：证书加载失败（%r），只接受 http" % (exc,))
+        return None
+
+
+class _PanelHTTPServer(ThreadingHTTPServer):
+    """面板的 TCP 端口：http / https 同端口，外加一个够大的 accept 队列。
+
+    backlog：Linux 默认 5 太窄了。App 打开面板是一口气十几条请求（HTML +
+    静态资源 + 那几个轮询接口），服务端稍慢一点，新连接就被内核丢掉，
+    客户端看到的是 ERR_CONNECTION_REFUSED——和「面板没起来」一模一样。
+    """
+
+    daemon_threads = True
+    request_queue_size = 128
+    tls_context = None
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        ctx = self.tls_context
+        if ctx is None:
+            return sock, addr
+        head = b""
+        try:
+            sock.settimeout(10)
+            head = sock.recv(1, socket.MSG_PEEK)
+        except OSError:
+            head = b""
+        if head == b"\x16":                       # TLS ClientHello
+            try:
+                sock.settimeout(None)
+                sock = ctx.wrap_socket(sock, server_side=True)
+            except (ssl.SSLError, OSError):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise OSError("TLS 握手失败")
+        else:
+            try:
+                sock.settimeout(None)
+            except OSError:
+                pass
+        return sock, addr
+
+
 class _UnixHTTPServer(ThreadingMixIn, UnixStreamServer):
     """
     unix socket 上的 HTTP 服务。
@@ -12066,9 +12240,11 @@ def cmd_serve(args):
 
         threading.Thread(target=_serve_unix, name="unix-gateway", daemon=True).start()
 
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
+    server = _PanelHTTPServer(("0.0.0.0", args.port), Handler)
     server.daemon_threads = True
-    log("面板服务已启动，端口 %s" % args.port)
+    server.tls_context = _panel_tls_context()
+    log("面板服务已启动，端口 %s（tls=%s）"
+        % (args.port, "on" if server.tls_context else "off"))
     server.serve_forever()
 
 

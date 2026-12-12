@@ -235,9 +235,23 @@ class RigPetLayer(QWidget):
         self.place(*self._frac)
         self.show()
         self.raise_()
-        # 首帧之前先把底盘抓好：不透明控件里画"透明"就是一片花
-        self._grab_bg()
+        # 首帧之前得有底盘：不透明控件里画"透明"就是一片花。
+        # 但**不能当场抓**——attach 是在首页 _build_home 里调的，磁贴刚 addWidget、
+        # 还没走完布局和首帧绘制，这时候抓到的是空白，烤进底盘就等于把磁贴盖白
+        # （真机 2026-12-12 点「恢复默认布局」后磁贴上方那条白块就是这个）。
+        # 等两拍再抓；这段时间宠物本身还没显示，不会闪。
+        self.hide()
+        QTimer.singleShot(160, self._restore_safe)
         self._ensure_running()
+
+    def _restore_safe(self):
+        """延迟回来：先按已经画好的磁贴抓底盘，再露脸。"""
+        try:
+            self._grab_safe()
+            self.show()
+            self.raise_()
+        except RuntimeError:                      # 这期间首页重建/换了宠物
+            pass
 
     def place(self, fx=0.5, fy=0.8):
         self._frac = (float(fx), float(fy))
@@ -258,10 +272,15 @@ class RigPetLayer(QWidget):
         lx = self._ax - self.x()          # 角色框底边中点在舞台内的位置
         ly = self._ay - self.y()
         # 内区：横向中间 ±30%，纵向 32%~72%
-        margin_x = sw * 0.30
+        # 内区放宽到 ±42%、纵向 22%~80%：真机上插件每 1~2 秒换一个目标点，
+        # 内区太窄时角色在舞台里走两步就顶到边，舞台跟着整块挪——每挪一次
+        # 父控件就要重画整窗，单核实测 35%。挪一次最少隔 1.5 秒，别来回抖。
+        margin_x = sw * 0.42
         if (not recenter
                 and sw * 0.5 - margin_x <= lx <= sw * 0.5 + margin_x
-                and sw * 0.32 <= ly <= sw * 0.72):
+                and sw * 0.22 <= ly <= sw * 0.80):
+            return False
+        if not recenter and time.time() - getattr(self, "_moved_t", 0.0) < 1.5:
             return False
         ox = int(round(self._ax - sw * 0.5))
         oy = int(round(self._ay - sw * 0.52))
@@ -270,6 +289,7 @@ class RigPetLayer(QWidget):
         moved = (ox, oy) != (self.x(), self.y())
         if moved:
             self.setGeometry(ox, oy, sw, sw)
+            self._moved_t = time.time()
         self._bg_dirty = True             # 换地方了，底盘要重抓
         if moved and self.isVisible():
             self._grab_bg()               # 立刻补一张，否则这一帧会闪一下旧底
@@ -359,6 +379,10 @@ class RigPetLayer(QWidget):
         # 底盘：舞台不动，底下的磁贴却会变（系统监控的数字），隔一会儿重抓一张。
         # 真机实测：抓一次只 2ms，但会连累整窗重绘，**频率一高就爆**——1.2 秒一次
         # 是 40% 单核，5 秒一次是 0%。所以只在站定时刷新，走动时不刷。
+        # 磁贴被重建/换位了：烤好的底图已经过期，别等 5 秒那一趟，当场重抓。
+        if (not self._bg_dirty
+                and self._sibling_sig() != getattr(self, "_bg_sig", None)):
+            self._bg_dirty = True
         if (not self._bg_dirty and not self._walking
                 and (now - self._bg_t) > BG_REFRESH):
             self._bg_dirty = True
@@ -422,6 +446,60 @@ class RigPetLayer(QWidget):
                 self._paint_ms = 0.0
         self._dirty = QRect(0, 0, self._stage, self._stage)
 
+    def _sibling_sig(self):
+        """底盘里有哪些兄弟、各自在哪——任何一条变了，烤好的底图就过期。
+
+        真机 2026-12-12：面板点「恢复默认布局」后磁贴整体换位（相册从第 3 行
+        回到第 1 行、仪表盘换列），宠物底盘还是旧的那张，上面烤着原来那块空
+        背景，于是磁贴上方被贴了一块白底、十几秒不消失。磁贴对象是重建的、
+        几何也全变了，把这些都算进指纹里就能当场发现，不用等 5 秒的定时刷新。
+        """
+        p = self.parentWidget()
+        if p is None:
+            return ()
+        out = []
+        try:
+            for child in p.findChildren(
+                    QWidget, "",
+                    Qt.FindChildOption.FindDirectChildrenOnly):
+                if child is self or not child.isVisible():
+                    continue
+                if getattr(child, "_pet_no_bake", False):
+                    continue
+                g = child.geometry()
+                out.append((id(child), g.x(), g.y(), g.width(), g.height()))
+        except RuntimeError:                      # 首页正在重建，这一拍跳过
+            return ()
+        return tuple(out)
+
+    @staticmethod
+    def _bg_looks_empty(img):
+        """抓到的到底是"还没画"还是真背景：整块透明、或一片死白都算失败。
+
+        采样 64 点就够判断——真首页是深色壁纸 + 深色磁贴，不可能 90% 是白的。
+        """
+        st = img.width()
+        if st <= 0:
+            return True
+        step = max(1, st // 8)
+        white = total = 0
+        for y in range(step // 2, st, step):
+            for x in range(step // 2, st, step):
+                c = img.pixelColor(x, y)
+                total += 1
+                if (c.alpha() == 0
+                        or (c.red() > 246 and c.green() > 246 and c.blue() > 246)):
+                    white += 1
+        return total > 0 and white >= total * 0.9
+
+    def _grab_safe(self):
+        """延迟抓底用：控件在这期间可能已经被销毁（首页重建/换宠物）。"""
+        try:
+            if self.isVisible():
+                self._grab_bg()
+        except RuntimeError:
+            pass
+
     def _grab_bg(self):
         """抓一张舞台底下的父控件背景。舞台不动，所以抓到就能一直用。"""
         p = self.parentWidget()
@@ -442,8 +520,9 @@ class RigPetLayer(QWidget):
             pa.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             p.render(pa, QPoint(0, 0), QRegion(QRect(gx, gy, st, st)),
                      QWidget.RenderFlag.DrawWindowBackground)
-            for child in p.findChildren(QWidget,
-                                        options=Qt.FindChildOption.FindDirectChildrenOnly):
+            for child in p.findChildren(
+                    QWidget, "",
+                    Qt.FindChildOption.FindDirectChildrenOnly):
                 if child is self or not child.isVisible():
                     continue
                 if getattr(child, "_pet_no_bake", False):   # 气泡：别把上一句话烤进底
@@ -461,6 +540,15 @@ class RigPetLayer(QWidget):
             self._bg = img
             self._bg_dirty = False
             self._bg_t = time.time()
+            self._bg_sig = self._sibling_sig()
+            # 抓了个空（磁贴还在画/刚好被藏起来）：别把它当底，隔 0.35 秒再来，
+            # 最多连续三次，防止在某种布局下死循环重抓。
+            if getattr(self, "_bg_bad", 0) < 3 and self._bg_looks_empty(img):
+                self._bg_bad = getattr(self, "_bg_bad", 0) + 1
+                self._bg = None
+                self._bg_dirty = True
+            else:
+                self._bg_bad = 0
         except Exception as exc:
             print("[tv] 宠物底盘抓取失败：%r" % (exc,), flush=True)
             self._bg = None
