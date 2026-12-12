@@ -1,0 +1,275 @@
+{
+ "version": 2,
+ "name": "douya",
+ "source": "source/douya_base.png",
+ "canvas": 768,
+ "ref_height": [
+  0.086,
+  0.926
+ ],
+ "bones": {
+  "body": {
+   "parent": null,
+   "origin": [
+    0.505,
+    0.742
+   ]
+  },
+  "head": {
+   "parent": "body",
+   "origin": [
+    0.508,
+    0.4505208333333333
+   ]
+  },
+  "shadow": {
+   "parent": null,
+   "origin": [
+    0.52,
+    0.932
+   ]
+  }
+ },
+ "joints": {
+  "neck": [
+   0.508,
+   0.4505208333333333
+  ],
+  "chest": [
+   0.5,
+   0.56
+  ],
+  "hip": [
+   0.505,
+   0.742
+  ],
+  "feet": [
+   0.54,
+   0.926
+  ],
+  "shadow": [
+   0.52,
+   0.932
+  ]
+ },
+ "parts": {
+  "head": {
+   "img": "parts/head.png",
+   "bone": "head",
+   "z": 30,
+   "offset": [
+    239,
+    65
+   ],
+   "size": [
+    290,
+    288
+   ],
+   "pivot": [
+    0.5211862068965517,
+    0.9756944444444444
+   ]
+  },
+  "body": {
+   "img": "parts/body.png",
+   "bone": "body",
+   "z": 20,
+   "offset": [
+    293,
+    339
+   ],
+   "size": [
+    196,
+    372
+   ],
+   "pivot": [
+    0.4838775510204083,
+    0.6205806451612903
+   ]
+  },
+  "shadow": {
+   "img": "parts/shadow.png",
+   "bone": "shadow",
+   "z": 5,
+   "offset": [
+    288,
+    698
+   ],
+   "size": [
+    222,
+    35
+   ],
+   "pivot": [
+    0.5,
+    0.5
+   ]
+  },
+  "body_sit": {
+   "img": "parts/body_sit.png",
+   "bone": "body",
+   "z": 20,
+   "offset": [
+    187,
+    445
+   ],
+   "size": [
+    426,
+    267
+   ],
+   "pivot": [
+    0.6232394366197183,
+    0.02247191011235955
+   ]
+  },
+  "body_sleep": {
+   "img": "parts/body_sleep.png",
+   "bone": "body",
+   "z": 20,
+   "offset": [
+    166,
+    334
+   ],
+   "size": [
+    467,
+    378
+   ],
+   "pivot": [
+    0.49970021413276233,
+    0.9977989417989418
+   ]
+  }
+ },
+ "face": {
+  "eyes": {
+   "closed": {
+    "img": "parts/eyes_closed.png",
+    "box": [
+     136,
+     175,
+     256,
+     230
+    ],
+    "size": [
+     120,
+     55
+    ],
+    "iou": 0.925
+   },
+   "happy": {
+    "img": "parts/eyes_happy.png",
+    "box": [
+     136,
+     175,
+     256,
+     230
+    ],
+    "size": [
+     120,
+     55
+    ],
+    "iou": 0.93
+   }
+  },
+  "mouth": {
+   "open": {
+    "img": "parts/mouth_open.png",
+    "box": [
+     203,
+     205,
+     249,
+     228
+    ],
+    "size": [
+     46,
+     23
+    ],
+    "iou": 0.95
+   }
+  },
+  "default": {
+   "eyes": "open",
+   "mouth": "closed"
+  }
+ },
+ "slots": {
+  "head_top": [
+   0.5,
+   0.12
+  ],
+  "neck": [
+   0.5,
+   0.47
+  ],
+  "hand_near": [
+   0.6,
+   0.7
+  ],
+  "hand_far": [
+   0.4,
+   0.7
+  ]
+ },
+ "pose": {
+  "idle": {
+   "head": 0.0,
+   "body": 0.0
+  },
+  "nod": {
+   "head": 4.0,
+   "body": 1.0
+  },
+  "tilt": {
+   "head": -5.0,
+   "body": -1.5
+  }
+ },
+ "poses": {
+  "stand": {
+   "body": "body",
+   "head": "head",
+   "joints": {
+    "neck": [
+     0.508,
+     0.4505208333333333
+    ],
+    "feet": [
+     0.54,
+     0.926
+    ]
+   }
+  },
+  "sit": {
+   "body": "body_sit",
+   "head": "head",
+   "joints": {
+    "neck": [
+     0.5892,
+     0.5872
+    ],
+    "feet": [
+     0.54,
+     0.926
+    ]
+   }
+  },
+  "sleep": {
+   "body": "body_sleep",
+   "head": null,
+   "joints": {
+    "neck": [
+     0.508,
+     0.4505208333333333
+    ],
+    "feet": [
+     0.54,
+     0.926
+    ]
+   },
+   "shadow": {
+    "scale_x": 1.9,
+    "dx": 46,
+    "dy": -2
+   }
+  }
+ }
+}

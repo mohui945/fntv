@@ -129,6 +129,14 @@ except Exception as _pl_exc:          # noqa: BLE001
     print("[tv] 插件模块未加载：%r（插件磁贴不显示，其余正常）" % (_pl_exc,),
           flush=True)
 
+# 骨骼宠物引擎：新东西，单独兜住——它坏掉只该「退回帧版宠物」，
+# 不能连累上面那组插件模块（否则一次 import 失败整桌磁贴消失）。
+try:
+    import fnos_tv_pet_rig as pet_rig_mod
+except Exception as _rig_exc:      # noqa: BLE001
+    pet_rig_mod = None
+    print("[tv] 骨骼宠物引擎未加载：%r（退回帧版宠物）" % (_rig_exc,), flush=True)
+
 # 复合指令拆分 / 「打开收藏」升「打开并播收藏」这类文本判断，纯函数放独立
 # 模块。不能在这里 import：启动器实际跑在 /usr/local/bin，那个目录里没有
 # voice_route.py（2.5.27 真机就是 ModuleNotFoundError，拆分形同没装）。
@@ -195,6 +203,8 @@ VOICE_APP = {"name": "语音助手", "type": "voice", "icon": ""}
 # （原生应用 F8 在用），且只触发语音；这里要能开应用/回首页/调音量，必须是
 # 带应答的 JSON 协议，不能共用一个连接。
 CTL_SOCKET = "fnos-tv-ctl-%d" % os.getuid()
+# 宠物气泡说完后再挂多久（毫秒）：立刻收掉会让人来不及看最后一句
+BUBBLE_LINGER_MS = 2200
 
 
 class _NoVolume:
@@ -2610,6 +2620,35 @@ def reap_stale_native_apps(own_pid, keep_pids=(), log=None, cmd_names=()):
 # 唯一的硬区别在 /sys/class/drm/card*-*/dpms：真关是 Off，画黑窗仍是 On。
 
 SCREEN_IDLE_SEC = int(os.environ.get("FNOS_TV_SCREEN_IDLE_SEC") or 600)
+# 面板「桌面息屏」存这里（面板也是这份路径）：单独的小 json、0644，桌面用户读得到。
+# 不能存 desktop.conf —— 那份是 root 0600，启动器读它会被权限挡回来。
+SCREEN_CONF = os.environ.get("FNOS_TV_SCREEN_CONF") or "/usr/local/share/fnos-tv/screen.json"
+# 按 mtime 缓存重读：面板改完，下一次 tick（10 秒内）就按新值判，不用重启桌面。
+_SCREEN_IDLE_CACHE = {"stamp": None, "sec": SCREEN_IDLE_SEC}
+
+
+def desktop_conf_screen_idle():
+    """当前生效的息屏阈值（秒），0 = 不自动关屏。
+
+    优先级：环境变量 FNOS_TV_SCREEN_IDLE_SEC > screen.json > 默认 600。
+    环境变量只给排障用（临时钉住一个值），面板改的是 screen.json。
+    """
+    if os.environ.get("FNOS_TV_SCREEN_IDLE_SEC"):
+        return SCREEN_IDLE_SEC
+    try:
+        stamp = os.stat(SCREEN_CONF).st_mtime_ns
+    except OSError:
+        return _SCREEN_IDLE_CACHE["sec"]
+    if stamp == _SCREEN_IDLE_CACHE["stamp"]:
+        return _SCREEN_IDLE_CACHE["sec"]
+    sec = _SCREEN_IDLE_CACHE["sec"]
+    try:
+        with open(SCREEN_CONF, encoding="utf-8") as fh:
+            sec = max(0, min(int(json.load(fh).get("idle_sec")), 7200))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    _SCREEN_IDLE_CACHE.update(stamp=stamp, sec=sec)
+    return sec
 # 网页「有没有视频在播」的探测结果最多信这么久。超过就说明 runJavaScript 的
 # 回调早停了（页面卡死、视图正在销毁），旧值不能继续当成「在播」——否则屏幕
 # 永远不会关。取值远大于 10 秒的 tick 周期，正常探测不会误判。
@@ -4545,6 +4584,7 @@ class MainWindow(QMainWindow):
         self._pet_id = ""
         self._pet_pos = (0.82, 0.86)
         self._pet_def = None
+        self._pet_bubble_w = None   # 宠物头顶的 AI 气泡（首页子控件，懒建）
         self.last_action = ""
         # kiosk 去边框由窗口管理器规则完成（panel 生成的 fnos-tv-openbox-rc.xml
         # 对 class=fnos-tv-launcher 设 <decor>no</decor>）。
@@ -5038,25 +5078,22 @@ class MainWindow(QMainWindow):
         btn.setToolTip("")
 
     def _paint_placeholder(self, btn):
-        """空格：什么都不画（用户规格 2026-12-10）。
+        """空格：什么都不画，也不接焦点（用户规格 2026-12-10 / 2026-12-11）。
 
-        原来给空格留了一圈 10% 白的虚线，本意是让人看出「这台电视能放 5×4」，
-        实际效果是整屏浮着一层网格虚影，跟深色背景叠在一起像没擦干净的底纹。
-        现在空格完全透明：不占视觉、只占键盘焦点 —— 焦点走到空格时才亮一圈
-        淡蓝环（这就是「能放几格」的提示），按 OK 依旧提示去面板添加。
+        先是去掉了 10% 白的虚线（整屏浮着一层网格虚影，像没擦干净的底纹），
+        现在连焦点也不给了：空格只负责撑住 5×4 的版式，遥控器不许走进去。
+        想知道能放几格看面板就够了，不必让用户在空环里空按。
         """
         m = self._home_metrics_or()
         radius = max(2, int(round(m["radius"])))
         btn.setProperty("placeholder", True)
         btn.setProperty("app_index", -1)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn.setText("")
         btn.setIcon(QIcon())
         btn.setStyleSheet(
             "QToolButton{background:transparent;border:none;"
-            "border-radius:%dpx;}"
-            "QToolButton:hover{background:rgba(255,255,255,0.03);}"
-            "QToolButton:focus{background:rgba(255,255,255,0.05);"
-            "border:2px solid rgba(120,180,255,0.45);}" % radius)
+            "border-radius:%dpx;}" % radius)
         btn.setToolTip(PLACEHOLDER_TEXT)
 
     def _tag_home_cell(self, btn, place):
@@ -5256,6 +5293,8 @@ class MainWindow(QMainWindow):
         return ents[0] if ents else None
 
     def _pet_release(self):
+        # 换宠物/卸载时猫要走了，头顶的气泡也别留着
+        self._pet_rest()
         pet = self._pet
         self._pet = None
         self._pet_id = ""
@@ -5287,7 +5326,29 @@ class MainWindow(QMainWindow):
                 h = self._kiosk_geometry().height()
             except Exception:       # noqa: BLE001
                 h = 2160
-            pet = plugin_pet_mod.PetLayer()
+            # 两种引擎：帧版（老橘猫，清单里给 base64 帧）和骨骼版（新豆芽，
+            # 清单里 pet.engine="rig"，贴图放在插件目录的 assets/ 下）。
+            # 骨骼版加载失败就退回帧版，不把宠物搞没。
+            pet = None
+            if str(cfg.get("engine") or "frames").lower() == "rig" and pet_rig_mod is not None:
+                # 贴图有两个地方可放：插件目录的 assets/（开发时直接指仓库），
+                # 或随包部署的 /usr/local/share/fnos-tv/pet/<id>/（宠物插件是单文件，
+                # 正规安装只能走这条路）。谁先有就用谁。
+                aid = str(cfg.get("assets") or pid or "")
+                for adir in (os.path.join(str(ent.get("dir") or ""), "assets"),
+                             os.path.join("/usr/local/share/fnos-tv/pet", aid)):
+                    try:
+                        cand = pet_rig_mod.RigPetLayer(adir)
+                    except Exception:              # noqa: BLE001
+                        continue
+                    if getattr(cand, "rig", None) is not None:
+                        pet = cand
+                        print("[tv] 宠物引擎=rig，贴图目录 %s（%d 件）"
+                              % (adir, len(cand.rig.parts)), flush=True)
+                        break
+                    cand.deleteLater()
+            if pet is None:
+                pet = plugin_pet_mod.PetLayer()
             pet.configure(size=cfg.get("size", 200), fps=cfg.get("fps", 8),
                           speed=cfg.get("speed", 240), height_ref=h)
             self._pet = pet
@@ -5323,6 +5384,117 @@ class MainWindow(QMainWindow):
         print("[tv] 宠物挂上首页：首页 %dx%d，猫 %dpx（配置 size=%s）"
               % (home.width(), home.height(), pet.size_px, cfg.get("size")),
               flush=True)
+        # 首页重建时气泡是挂在旧 home 上的，得跟过来，否则说话说到一半就没了
+        bub = self._pet_bubble_w
+        if bub is not None and bub.isVisible():
+            try:
+                bub.setParent(home)
+                bub.reposition(pet)
+            except RuntimeError:
+                self._pet_bubble_w = None
+
+    # ---- 宠物 × AI：说话期间把猫叫住，头顶冒字（流式）
+    #
+    # 回答「说在哪儿」由插件在清单里定死：pet.say = "bubble" 就把底部字幕让出来，
+    # 桌面只喂气泡；= "subtitle"（默认）时宠物不参与，底部字幕照旧。两处不并存——
+    # 一个屏幕上下各滚一版答案，没人想看第二遍（2026-12-11 用户规格）。
+    def _pet_say_mode(self):
+        """当前宠物插件要求 AI 回答在哪儿说：bubble / subtitle。"""
+        ent = self._pet_entry() or {}
+        cfg = (ent.get("manifest") or {}).get("pet") or {}
+        mode = str(cfg.get("say") or "subtitle").lower()
+        return "bubble" if mode == "bubble" else "subtitle"
+
+    def _pet_bubble_ready(self):
+        """能不能真的冒泡：要有宠物、有首页、模块加载了。"""
+        return (plugin_pet_mod is not None
+                and getattr(self, "_pet", None) is not None
+                and getattr(self, "home", None) is not None
+                and self._pet_say_mode() == "bubble")
+
+    def _pet_stream_start(self, text):
+        """AI 开口：猫停下、转朝屏幕，气泡开一个流等着吐字。"""
+        if not self._pet_bubble_ready():
+            return False
+        pet = self._pet
+        home = self.home
+        try:
+            pet.hold(True)
+            bub = self._pet_bubble_w
+            if bub is None:
+                bub = plugin_pet_mod.PetBubble(home)
+                self._pet_bubble_w = bub
+            elif bub.parentWidget() is not home:
+                bub.setParent(home)
+            bub.open(pet)
+        except (RuntimeError, AttributeError) as exc:
+            print("[tv] 宠物冒泡失败：%s" % (exc,), flush=True)
+            return False
+        # 打字机节奏：每 120ms 吐两个字（约 16 字/秒），比朗读快半拍，
+        # 但不至于一屏字瞬间刷完——那样就不像「边想边说」了。
+        self._pet_stream_stop(timer_only=True)      # 先清上一轮的定时器和缓冲
+        self._pet_pending = " ".join(str(text or "").split())
+        self._pet_typer = QTimer(self)
+        self._pet_typer.setInterval(120)
+        self._pet_typer.timeout.connect(self._pet_typer_tick)
+        self._pet_typer.start()
+        print("[tv] 宠物冒泡开流：%d 字（每拍 2 字）" % (len(self._pet_pending),),
+              flush=True)
+        return True
+
+    def _pet_typer_tick(self):
+        """每拍从待吐文字里取两个字符推进气泡。"""
+        bub = getattr(self, "_pet_bubble_w", None)
+        buf = getattr(self, "_pet_pending", "")
+        if bub is None or not buf:
+            if not buf and getattr(self, "_pet_typer", None) is not None:
+                self._pet_typer.stop()
+            return
+        take, buf = buf[:2], buf[2:]
+        self._pet_pending = buf
+        try:
+            bub.feed(take)
+        except RuntimeError:
+            self._pet_bubble_w = None
+            self._pet_typer.stop()
+
+    def _pet_stream_finish(self):
+        """朗读结束：把剩下的字一次吐完，留一会儿再收，别让人看不完最后一句。"""
+        bub = getattr(self, "_pet_bubble_w", None)
+        rest = getattr(self, "_pet_pending", "")
+        if bub is not None and rest:
+            try:
+                bub.feed(rest)
+            except RuntimeError:
+                self._pet_bubble_w = None
+        self._pet_pending = ""
+        self._pet_stream_stop(timer_only=True)
+        QTimer.singleShot(int(BUBBLE_LINGER_MS), self._pet_rest)
+
+    def _pet_stream_stop(self, timer_only=False):
+        typer = getattr(self, "_pet_typer", None)
+        if typer is not None:
+            typer.stop()
+            typer.deleteLater()
+            self._pet_typer = None
+        self._pet_pending = ""
+        if not timer_only:
+            bub = getattr(self, "_pet_bubble_w", None)
+            if bub is not None:
+                try:
+                    bub.close()
+                except RuntimeError:
+                    self._pet_bubble_w = None
+
+    def _pet_rest(self):
+        """回答结束/被中断：收气泡、放开猫。位置不用猜，插件下一拍会重发。"""
+        self._pet_stream_stop()
+        pet = getattr(self, "_pet", None)
+        if pet is not None:
+            try:
+                pet.unhold()
+            except (RuntimeError, AttributeError):
+                pass
 
     def _pet_apply_def(self, pid, params):
         ent = self._pet_entry()
@@ -5422,11 +5594,13 @@ class MainWindow(QMainWindow):
         for (x, y) in holes:
             ph = QToolButton()
             ph.setFixedSize(int(round(cell_w)), int(round(cell_h)))
-            ph.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            # 空格不进焦点链、也不进 tile_btns：方向键只能在真有磁贴的格子间走
+            # （用户规格 2026-12-11）。以前它 StrongFocus 且混在同一张表里，
+            # 遥控器一路按下去全是空环，"焦点落到没磁贴的网格里"就是这么来的。
+            ph.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self._paint_placeholder(ph)
             self._tag_home_cell(ph, {"x": x, "y": y, "w": 1, "h": 1})
             grid.addWidget(ph, y, x, 1, 1, Qt.AlignmentFlag.AlignCenter)
-            self.tile_btns.append(ph)
 
         v.addLayout(grid, 1)
         self.home = home
@@ -7116,8 +7290,15 @@ class MainWindow(QMainWindow):
     def _panel_start_app(self, pkg):
         """请面板（root）去应用中心启动一个包；面板只放行本机回环。"""
         data = json.dumps({"pkg": pkg}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        # 回环免密现在还要 X-FNTV-Local 口令（local_auth.py）。
+        try:
+            import local_auth
+            headers.update(local_auth.headers())
+        except Exception:                              # noqa: BLE001
+            pass
         req = urllib.request.Request(PANEL_BASE + "/api/app-start", data=data,
-                                     headers={"Content-Type": "application/json"})
+                                     headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 resp.read()
@@ -7334,7 +7515,7 @@ class MainWindow(QMainWindow):
         if blank:
             self._screen_blank_at = time.monotonic()
             print("[tv] 关闭显示器（dpms=%s，空闲阈值 %ss）"
-                  % (state, SCREEN_IDLE_SEC), flush=True)
+                  % (state, desktop_conf_screen_idle()), flush=True)
             return
         dark = ""
         since = getattr(self, "_screen_blank_at", None)
@@ -7342,7 +7523,7 @@ class MainWindow(QMainWindow):
             dark = "，已暗屏 %.1f 分钟" % ((time.monotonic() - since) / 60.0)
             self._screen_blank_at = None
         print("[tv] 唤醒显示器（dpms=%s%s，空闲阈值 %ss）"
-              % (state, dark, SCREEN_IDLE_SEC), flush=True)
+              % (state, dark, desktop_conf_screen_idle()), flush=True)
         # HDMI 从 Off 回来要重新握手，显示器这几百毫秒里是黑的。立刻主动
         # 重绘一次，让画面恢复的第一帧就是完整内容，而不是等 Qt 下一次自然
         # 刷新 —— 那段空窗正是用户「以为没醒、继续按」的来源。
@@ -7370,19 +7551,24 @@ class MainWindow(QMainWindow):
     def _screen_idle_tick(self):
         """每 10 秒：没视频 + 空闲够久 → 真关输出；有任何输入 → 立刻恢复。"""
         try:
-            if SCREEN_IDLE_SEC <= 0:
-                return
+            sec = desktop_conf_screen_idle()
+            if sec <= 0:
+                return                      # 面板选了「不自动息屏」
             self._screen_poll_media()
             playing = self._screen_media_playing()
+            idle = x_idle_ms()
+            # 排障：touch /tmp/fnos-tv-screen-debug，就每 10 秒打一行判定依据
+            if os.path.exists("/tmp/fnos-tv-screen-debug"):
+                print("[tv] screen tick sec=%s playing=%r idle=%r" % (sec, playing, idle),
+                      flush=True)
             if playing is None:
                 return                      # 还没问到，先不决定
             if playing:
                 self._screen_apply(False)
                 return
-            idle = x_idle_ms()
             if idle is None:
                 return                      # 拿不到 X 空闲，宁可不关
-            self._screen_apply(idle >= SCREEN_IDLE_SEC * 1000)
+            self._screen_apply(idle >= sec * 1000)
         except Exception:
             pass
 
@@ -8656,6 +8842,32 @@ class MainWindow(QMainWindow):
             print("[tts] 面板试听：%s" % text[:40], flush=True)
             threading.Thread(target=_preview, daemon=True).start()
             return {"ok": True, "t": "speak", "text": text}
+        if t == "pet_state":
+            # 自检用：把宠物直接钉在某个姿态（stand/sit/sleep），方便截图核对
+            # 关节接缝与落地位，不必等插件自己算。
+            st = str(req.get("state") or "").strip().lower()
+            if st not in ("idle", "sit", "sleep", "happy", "think"):
+                return {"ok": False, "error": "state 只认 idle/sit/sleep/happy/think"}
+            pet = getattr(self, "_pet", None)
+            fn = getattr(pet, "apply_state", None)
+            if fn is None:
+                return {"ok": False, "error": "宠物不是 rig 引擎"}
+            to = req.get("to")
+            try:
+                pet._frozen = True
+                if isinstance(to, (list, tuple)) and len(to) == 2:
+                    pet.place(float(to[0]), float(to[1]))
+            except (AttributeError, TypeError, ValueError):
+                pass
+            fn({"state": st, "_force": True})
+            pw = pet.parentWidget()
+            print("[tv] 自检 %s：ay=%.0f y=%d stage=%d 父高=%s 尺寸=%.0f"
+                  % (st, float(getattr(pet, "_ay", -1)), int(pet.y()),
+                     int(getattr(pet, "_stage", 0)),
+                     pw.height() if pw else "无", float(getattr(pet, "_size_px", 0))),
+                  flush=True)
+            print("[tv] 自检：宠物钉在 %s" % st, flush=True)
+            return {"ok": True, "t": "pet_state", "state": st}
         if t == "plugin_state":
             # 自检用：插件磁贴到底拿到 payload 没有（控制口仅本机可连）。
             tiles = []
@@ -9361,7 +9573,9 @@ class MainWindow(QMainWindow):
         proc.readyReadStandardOutput.connect(self._voice_ai_read)
         proc.readyReadStandardError.connect(self._voice_ai_read)
         proc.finished.connect(self._voice_ai_finished)
+        proc.errorOccurred.connect(self._voice_ai_failed)
         self._voice_ai_buf = ""
+        self._voice_ai_err = ""
         self._voice_ai_proc = proc
         self._voice_ai_route = bool(route)
         cmd = [VOICE_AI_SCRIPT]
@@ -9377,10 +9591,43 @@ class MainWindow(QMainWindow):
             return
         self._voice_ai_buf += bytes(proc.readAllStandardOutput()).decode(
             "utf-8", "ignore")
-        # stderr 必须抽走，否则管道填满会把子进程卡死
-        proc.readAllStandardError()
+        # stderr 必须抽走，否则管道填满会把子进程卡死。抽走不等于扔掉：
+        # 子进程零输出退出时，这里就是唯一的现场（见 _voice_ai_finished）。
+        err = bytes(proc.readAllStandardError()).decode("utf-8", "ignore")
+        if err:
+            self._voice_ai_err = (getattr(self, "_voice_ai_err", "") + err)[-400:]
+
+    def _voice_ai_failed(self, err):
+        """子进程根本没起来（解释器路径不对、脚本丢了权限之类）。
+
+        这种时候不会走 finished，干等 75 秒超时才给提示，屏幕上一直是「正在问
+        AI…」。起不来就当场说清楚。
+        """
+        try:
+            if err != QProcess.ProcessError.FailedToStart:
+                return          # 崩溃/被杀还有 finished，那边有完整收尾
+        except AttributeError:
+            pass
+        proc = self._voice_ai_proc
+        if proc is None:
+            return
+        self._voice_ai_proc = None
+        self._voice_ai_timer.stop()
+        reason = proc.errorString()
+        print("[voice] AI 问答进程起不来：%s" % (reason,), flush=True)
+        self._voice_ai_route = False
+        self._voice_mode = "error"
+        self._voice_show("AI 问答没能启动", reason[:60] or "换句话再试",
+                         "按任意键关闭", "error")
+        self._voice_hide.start(3200)
+        proc.deleteLater()
 
     def _voice_ai_finished(self, *_args):
+        # finished 可能先于最后一次 readyReadStandardOutput 派发。子进程答得快
+        # （deepseek-flash 一秒就回）时这个竞态很容易撞上：回答明明已经写进管道，
+        # 这里不补读一次就当成了空输出，屏幕上只剩「没听懂」。真机 21:0x 那次
+        # 「讲个笑话」什么都没回来，就是栽在这。
+        self._voice_ai_read()
         self._voice_ai_timer.stop()
         data = {}
         for line in reversed(self._voice_ai_buf.splitlines()):
@@ -9392,10 +9639,25 @@ class MainWindow(QMainWindow):
                 break
             except ValueError:
                 continue
+        if not data:
+            print("[voice] AI 子进程没有交出结果：退出码=%s stderr=%s"
+                  % (proc.exitCode() if proc is not None else "?",
+                     (getattr(self, "_voice_ai_err", "") or "").strip()[-200:] or "-"),
+                  flush=True)
         self._voice_ai_buf = ""
+        self._voice_ai_err = ""
         proc, self._voice_ai_proc = self._voice_ai_proc, None
         if proc is not None:
             proc.deleteLater()
+        meta = data.get("meta") or {}
+        if meta.get("disabled"):
+            # 面板里把 AI 助手关了：直接说清楚，别显示成「调用失败」
+            self._voice_ai_route = False
+            self._voice_mode = "error"
+            self._voice_show("AI 助手已关闭", "要问答可在面板「AI 助手 → 启用」里打开",
+                             "按任意键关闭", "error")
+            self._voice_hide.start(3200)
+            return
         route = data.get("route") or {}
         was_route = bool(getattr(self, "_voice_ai_route", False))
         self._voice_ai_route = False
@@ -9471,7 +9733,29 @@ class MainWindow(QMainWindow):
         pieces = self._split_speech(text)
         print("[voice] AI 回答 %d 字，朗读 %d 段（%s）"
               % (len(text), len(pieces), note or "-"), flush=True)
-        self._answer_speak(pieces, note)
+        # 回答说在哪儿由宠物插件在清单里定死（pet.say）：bubble = 只走气泡，
+        # 底部字幕整个让出来；subtitle（默认）= 底部字幕，宠物不参与。
+        # 朗读永远照走，只是画不画那一版字幕的区别。
+        bubble = self._pet_stream_start(text)
+        if bubble:
+            print("[voice] 字幕交给宠物气泡（插件 pet.say=bubble）", flush=True)
+        self._pet_flash_mood(meta.get("mood"))
+        self._answer_speak(pieces, note, subtitle=not bubble)
+
+    def _pet_flash_mood(self, mood):
+        """回答自带的情绪标签让宠物闪一下表情（happy/think），不认得的当没说。"""
+        name = str(mood or "").strip().lower()
+        if not name:
+            return
+        pet = getattr(self, "_pet", None)
+        fn = getattr(pet, "flash_mood", None)
+        if fn is None:
+            return
+        try:
+            fn(name, 2600)
+            print("[voice] 宠物表情：%s" % name, flush=True)
+        except (RuntimeError, TypeError, AttributeError):
+            pass
 
     def _split_speech(self, text):
         try:
@@ -9481,17 +9765,24 @@ class MainWindow(QMainWindow):
             print("[voice] 分段失败，整段读：%r" % (exc,), flush=True)
             return [text]
 
-    def _answer_speak(self, pieces, note=""):
+    def _answer_speak(self, pieces, note="", subtitle=True):
         self._speak_pieces = list(pieces)
         self._speak_idx = 0
         self._speak_stop = False
         self._speak_done = False
+        self._speak_subtitle = bool(subtitle)
         self._voice_mode = "answer"
         self._voice_hide.stop()
         if self._answer_card is not None:
             self._answer_card.hide()
-        title = "AI 回答" + ("（%s）" % note if note else "")
-        self._voice_show(title, self._speak_pieces[0], "任意键停止朗读", "done")
+        if self._speak_subtitle:
+            title = "AI 回答" + ("（%s）" % note if note else "")
+            self._voice_show(title, self._speak_pieces[0], "任意键停止朗读", "done")
+        elif self._voice_overlay is not None:
+            # 气泡接管字幕时，请求阶段那块「正在问 AI…」也要收：它不属于字幕，
+            # 挂着会跟气泡叠成两处显示（2.7.37 真机复现）。这里只隐画面，
+            # 不走 _voice_hide —— 那个定时器连的是 _voice_reset，会把朗读掐断。
+            self._voice_overlay.hide_overlay()
         self._speak_tick.start()
         threading.Thread(target=self._speak_worker,
                          args=(self._speak_pieces,), daemon=True).start()
@@ -9576,9 +9867,16 @@ class MainWindow(QMainWindow):
             self._speak_tick.stop()
             if self._voice_mode == "answer":
                 self._voice_mode = "idle"
-                self._voice_hide.start(1200)
+                if self._speak_subtitle:
+                    self._voice_hide.start(1200)
+                elif self._voice_overlay is not None:
+                    self._voice_overlay.hide_overlay()
             print("[voice] 字幕收尾（第 %d/%d 段）"
                   % (self._speak_idx + 1, len(self._speak_pieces)), flush=True)
+            if self._speak_subtitle:
+                self._pet_rest()
+            else:
+                self._pet_stream_finish()
             return
         if not self._speak_pieces:
             return
@@ -9586,6 +9884,8 @@ class MainWindow(QMainWindow):
         if i == getattr(self, "_speak_shown", -1):
             return
         self._speak_shown = i
+        if not getattr(self, "_speak_subtitle", True):
+            return                  # 字幕被宠物气泡接管了，这一版不画
         self._voice_show("AI 回答", self._speak_pieces[i], "任意键停止朗读", "done")
 
     def _answer_page(self, delta):
@@ -9602,6 +9902,7 @@ class MainWindow(QMainWindow):
             self._voice_overlay.hide_overlay()
         self._voice_hide.stop()
         self._voice_mode = "idle"
+        self._pet_rest()
 
     def _voice_pump(self):
         """队列里取一条来执行。busy 期间新指令只入队，不抢执行位。"""
@@ -10571,6 +10872,9 @@ class MainWindow(QMainWindow):
             proc.deleteLater()
         self._voice_gap.stop()
         self._voice_busy = False
+        # 按键打断时朗读 tick 已经被停掉，收尾分支跑不到：气泡和猫得在这里放开，
+        # 否则气泡挂在猫头顶、猫一直停着（只有 bubble 模式会遇到，别处调用无害）。
+        self._pet_rest()
         if self._voice_overlay is not None:
             self._voice_overlay.hide_overlay()
         if self.kbd_visible:

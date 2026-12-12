@@ -133,29 +133,33 @@ def test_home_metrics_is_twenty_cells():
         assert abs(total_h - h) < 2, "4 排 + 间距 + 留白 必须正好等于屏高"
 
 
-def test_placeholder_ok_shows_panel_hint():
-    """空格按 OK 只能提示，不能顺手打开别的应用。"""
+def test_empty_slots_stay_out_of_the_focus_chain():
+    """空格不进焦点链，也不进导航列表（用户规格 2026-12-11）。
+
+    以前占位是 StrongFocus 又混在 tile_btns 里，遥控器一路按下去全落在空环上，
+    「焦点落到没有磁贴的网格里」。现在方向键只在真有磁贴的格子之间走。
+    """
     src = open(SRC, encoding="utf-8").read()
-    assert "PLACEHOLDER_TEXT" in src
-    assert "请在面板添加应用" in src
-    act = src.split("def _activate_home_slot", 1)[1].split("    def ", 1)[0]
-    assert "placeholder" in act
-    assert act.index("_home_add_hint") < act.index("open_app"), \
-        "占位必须先弹提示再返回，不能走到 open_app"
+    body = src.split("def _paint_placeholder", 1)[1].split("    def ", 1)[0]
+    assert "NoFocus" in body, "空格必须显式 NoFocus"
+    assert "StrongFocus" not in body
+    holes = src.split("for (x, y) in holes:", 1)[1].split("v.addLayout(grid", 1)[0]
+    assert "NoFocus" in holes, "构建占位时就要设 NoFocus，不能只靠绘制函数"
+    assert "tile_btns.append(ph)" not in holes, \
+        "占位一旦进 tile_btns，方向键又会走进去"
 
 
 def test_empty_slots_draw_no_ghost_grid():
     """空格不许画虚影网格（用户规格 2026-12-10）。
 
-    20 格里没放满时，淡虚线边框会让整屏浮着一层格子；现在空格除了焦点环
-    什么都不画，只在鼠标悬停/焦点态才有一点反馈。
+    20 格里没放满时，淡虚线边框会让整屏浮着一层格子；现在空格什么都不画，
+    也不再有焦点环——它只负责撑住版式。
     """
     src = open(SRC, encoding="utf-8").read()
     body = src.split("def _paint_placeholder", 1)[1].split("    def ", 1)[0]
     assert "dashed" not in body, "空格不能再画虚线"
     assert "border:none" in body, "空格的常态边框必须是 none"
-    # 焦点态要留，否则遥控器走到空格上看不出焦点在哪
-    assert "QToolButton:focus" in body
+    assert "QToolButton:focus" not in body, "空格不接焦点，就不该再留焦点样式"
 
 
 def test_plugins_stay_off_the_all_apps_page():

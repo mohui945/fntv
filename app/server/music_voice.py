@@ -403,10 +403,23 @@ def play(track, app=None, roam=False, page="", play_page=False):
     cfg = Config()
     ctx = AppContext(cfg)
     ctx.playback = PlaybackController(ctx)
-    win = MainWindow(ctx)
-    ctx.window = win
     scr = app.primaryScreen()
     geo = scr.geometry() if scr else None
+    # 缩放基准必须先于 MainWindow：首页/播放页在构造时就把设计稿尺寸换算成
+    # 像素缓存下来了，等窗口建完再调 set_screen，已经算好的那份不会重算。
+    if geo:
+        # theme 里的默认值是 1920x1080 / scale=1.0，少了这一步，4K 上画布只铺到
+        # 1920x1080 —— 整个播放页缩在左上角，面积正好是屏幕的四分之一
+        # （2.7.38 真机截图就是这么一副样子）。main.py 的启动流程里一直有
+        # T.set_screen()，这条语音入口是照着它抄的，抄漏了这一句：走 rm 脚本
+        # 启动时正常，走语音启动就只剩 1/4 屏。
+        try:
+            from ui import theme as _theme
+            _theme.set_screen(geo.width(), geo.height())
+        except Exception as exc:      # noqa: BLE001
+            print("[music-voice] 缩放基准设置失败：%r" % (exc,), flush=True)
+    win = MainWindow(ctx)
+    ctx.window = win
     if geo:
         win.setFixedSize(geo.size())
     win.showFullScreen()

@@ -62,9 +62,14 @@ def main():
     if route:
         payload["route"] = 1
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=body,
-        headers={"Content-Type": "application/json; charset=utf-8"})
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    # 本机回环不再是「只认 IP」：面板还要 X-FNTV-Local 口令，见 local_auth.py。
+    try:
+        import local_auth
+        headers.update(local_auth.headers())
+    except Exception:                                  # noqa: BLE001
+        pass
+    req = urllib.request.Request(url, data=body, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=90) as resp:
             data = json.loads((resp.read() or b"{}").decode("utf-8", "ignore"))

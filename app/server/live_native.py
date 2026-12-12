@@ -151,7 +151,10 @@ def log(msg):
 VOLUME_STEP = 5
 
 
-DEFAULT_SOURCE = "http://100.66.1.4:1905/interface.m3u8"
+# 默认不内置任何直播源：这里曾经写着一个真实可用的 m3u 地址（作者自己 NAS 的），
+# 装到别人机器上会默认去连那台机器，也把私有内网地址带进了公开仓库。
+# 没配源时 load_source() 回空串，由界面按「还没配置直播源」处理。
+DEFAULT_SOURCE = ""
 _LAST_FETCH_ERROR = ""
 
 

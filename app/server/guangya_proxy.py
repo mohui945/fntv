@@ -74,8 +74,14 @@ def request_panel_start(pkg=None):
         return
     _start_guard["t"] = now
     data = json.dumps({"pkg": pkg or APP_PKG}).encode("utf-8")
-    req = urllib.request.Request(PANEL_START_URL, data=data,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    # 回环免密现在还要 X-FNTV-Local 口令（local_auth.py）。
+    try:
+        import local_auth
+        headers.update(local_auth.headers())
+    except Exception:                                  # noqa: BLE001
+        pass
+    req = urllib.request.Request(PANEL_START_URL, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             resp.read()

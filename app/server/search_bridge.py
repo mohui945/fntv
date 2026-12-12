@@ -191,35 +191,54 @@ def _guess_city(q, default=""):
     return default or ""
 
 
-def weather(city, timeout=8, retries=2):
+# 地名 → 坐标：Open-Meteo 要先 geocode 再取预报，两跳各三四百毫秒，
+# 而地名到坐标一辈子不变。真机上问一句天气光这一步就 2.5 秒，缓存在进程里。
+_GEO_CACHE = {}
+# city → (时间戳, ok, 一行中文, 详细 dict)。问答要的是「现在」，5 分钟够新了；
+# 同一句话连问两句、以及磁贴 30 秒一刷，都不必每次都去外面绕两圈。
+_WEATHER_CACHE = {}
+WEATHER_TTL = 300
+
+
+def weather(city, timeout=8, retries=2, fresh=False):
     """Open-Meteo：免 key。返回 (ok, 一行中文, 详细 dict)。
 
     实测有一次 SSL 握手超时（8 秒），重试一次就通，故留 retries。
+    fresh=True 忽略缓存（面板手动刷新用）。
     """
     if not city:
         return False, "", {}
+    hit = _WEATHER_CACHE.get(city)
+    if hit and not fresh and (time.time() - hit[0]) < WEATHER_TTL:
+        return hit[1], hit[2], hit[3]
     last = (False, "", {})
     for attempt in range(max(1, retries)):
         last = _weather_once(city, timeout)
         if last[0]:
+            _WEATHER_CACHE[city] = (time.time(), last[0], last[1], last[2])
             return last
     return last
 
 
 def _weather_once(city, timeout=8):
-    try:
-        geo = _get_json("https://geocoding-api.open-meteo.com/v1/search?%s"
-                        % urllib.parse.urlencode({"name": city, "count": 1,
-                                                  "language": "zh", "format": "json"}),
-                        timeout=timeout)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        return False, "查天气失败：%s" % (exc,), {}
-    places = geo.get("results") or []
-    if not places:
-        return False, "没找到「%s」这个地名" % city, {}
-    p = places[0]
-    lat, lon = p.get("latitude"), p.get("longitude")
-    name = p.get("name") or city
+    cached = _GEO_CACHE.get(city)
+    if cached:
+        lat, lon, name = cached
+    else:
+        try:
+            geo = _get_json("https://geocoding-api.open-meteo.com/v1/search?%s"
+                            % urllib.parse.urlencode({"name": city, "count": 1,
+                                                      "language": "zh", "format": "json"}),
+                            timeout=timeout)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            return False, "查天气失败：%s" % (exc,), {}
+        places = geo.get("results") or []
+        if not places:
+            return False, "没找到「%s」这个地名" % city, {}
+        p = places[0]
+        lat, lon = p.get("latitude"), p.get("longitude")
+        name = p.get("name") or city
+        _GEO_CACHE[city] = (lat, lon, name)
     try:
         fc = _get_json("https://api.open-meteo.com/v1/forecast?%s"
                        % urllib.parse.urlencode({
@@ -243,12 +262,14 @@ def _weather_once(city, timeout=8):
     highs = daily.get("temperature_2m_max") or []
     lows = daily.get("temperature_2m_min") or []
     probs = daily.get("precipitation_probability_max") or []
+    # 中文习惯说「今天 7~10℃」（低在前）。先写的是 max~min，问 AI 时
+    # 被原样复述成「今天 10℃到7℃」，跟磁贴上的「7~10°」对不上。
     if highs and lows:
-        line += "；今天 %s~%s" % (_num(highs[0], "℃"), _num(lows[0], "℃"))
+        line += "；今天 %s~%s" % (_num(lows[0], "℃"), _num(highs[0], "℃"))
     if probs:
         line += "，降水概率 %s%%" % _num(probs[0], "")
     if len(highs) > 1:
-        line += "；明天 %s~%s" % (_num(highs[1], "℃"), _num(lows[1], "℃"))
+        line += "；明天 %s~%s" % (_num(lows[1], "℃"), _num(highs[1], "℃"))
     return True, line, {"city": name, "current": cur, "daily": daily}
 
 

@@ -19,6 +19,7 @@ DeepSeek、one-api 网关、本地 Ollama / LM Studio 的 /v1 都能用），在
 要多维护一条 SSE 解析。这里 stream=false，一次拿完整答案。
 """
 import json
+import re
 import os
 import ssl
 import threading
@@ -30,9 +31,16 @@ CONF_NAME = "ai.conf"
 DEFAULT_TIMEOUT = 60
 
 DEFAULT_PROMPT = (
-    "你在给一台电视上的用户回答语音提问。只回答问题本身："
+    "你是「豆芽」，住在用户电视桌面上的一个小女孩：有点懒、话不多，被问了才"
+    "认真答，不主动凑热闹，也不装可爱。回答语音提问，只回答问题本身："
     "不要执行操作、不要读写文件、不要给与本机系统有关的命令步骤。"
-    "回答控制在 120 字以内，用纯文本，不要 markdown 标记，适合一屏看完。"
+    "硬要求在下面这三条：\n"
+    "1. 开头必须先给一个情绪标签，只能从 [mood:happy]、[mood:think]、"
+    "[mood:calm] 里挑一个——有意思、被夸、轻松的话题用 happy，需要想一下、"
+    "比较、算数用 think，其余用 calm。\n"
+    "2. 正文 60 字以内（气泡只有三行），纯文本，不要 markdown、不要列表、"
+    "不要分点。\n"
+    "3. 直接说内容，不要「好的」「当然」「让我来看看」这类开场，也不要复述问题。"
 )
 
 # 二次识别：桌面自己没解析出动作的句子才走这里。让模型先判断这是不是
@@ -47,6 +55,13 @@ ROUTE_PROMPT = (
     "不要 markdown），输出一行 JSON：{\"answer\":\"回答\"}。"
     "只输出这一行 JSON，不要前后缀，不要代码块标记。"
 )
+
+# ---- 多轮记忆（"这次聊天"的边界）----------------------------------------
+# 只落在本机 @appconf 下、0600，存 role/content 与时间戳，不存别的东西。
+# 保留 6 轮：再多，prompt 就要顶到一千 token 以上，而电视上的问句都很短。
+HISTORY_TURNS = 6
+HISTORY_GAP_SEC = 600          # 距最后一条超过 10 分钟，就当换了一次聊天
+HISTORY_MSG_CHARS = 120        # 单条超长截断（模型回复顶多 60 字，留一倍余量）
 
 _conf_dir = ""
 _conf_lock = threading.Lock()
@@ -65,8 +80,19 @@ def conf_path():
 
 def load_config():
     data = {"base": "", "key": "", "model": "", "prompt": "", "timeout": "",
+            # 总开关：不想用 AI 助手的人把它关掉即可，插件联网与它无关。
+            "enabled": "1",
+            # 联网方式：server 走 DeepSeek 服务端搜索（deepseek_web_search，
+            # 搜完带引用），local 用本机检索再拼进提示词，off 不联网。
+            # 默认留空：老配置文件只有 search=0/1，留空才走「search=0 当 off」
+            # 的回落，不然升级会把用户自己关掉的联网又打开。
+            "search_mode": "",
             "search": "1", "search_engine": "auto", "search_key": "",
             "search_base": "", "weather_city": "",
+            # 思考强度：deepseek-flash 这类带 thinking 的模型默认只给低档。
+            # 实测同一句 reasoning token 138 → 71，1.29s → 0.90s，答案没变短。
+            # 老配置文件里没有这一行时，这里就是默认值（low），不用迁移。
+            "reasoning": "low",
             # 审计 FNTV-01（2026-12-10）：密钥归属。见 key_for()。
             "key_host": "", "search_host": ""}
     try:
@@ -89,6 +115,107 @@ def _atomic_write(path, body, mode=0o600):
         fh.write(body)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
+
+
+def history_path():
+    return os.path.join(os.path.dirname(conf_path()), "ai-history.json")
+
+
+def load_history(now=None):
+    """读回"这次聊天"的消息。超时的那一段直接丢掉，不参与提示词。"""
+    try:
+        with open(history_path(), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    items = raw.get("messages") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return []
+    now = time.time() if now is None else float(now)
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        role = str(it.get("role") or "")
+        text = str(it.get("content") or "").strip()
+        try:
+            ts = float(it.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if role not in ("user", "assistant") or not text or not ts:
+            continue
+        if now - ts > HISTORY_GAP_SEC:
+            continue
+        out.append({"role": role, "content": text[:HISTORY_MSG_CHARS], "ts": ts})
+    return out[-HISTORY_TURNS * 2:]
+
+
+def save_history(items):
+    body = json.dumps({"messages": items[-HISTORY_TURNS * 2:]},
+                      ensure_ascii=False, indent=1)
+    _atomic_write(history_path(), body + "\n", 0o600)
+
+
+def clear_history():
+    """"忘掉刚才"：面板上的按钮和 10 分钟边界都走这里。"""
+    items = []
+    try:
+        save_history(items)
+    except OSError:
+        pass
+    return items
+
+
+def remember(question, answer):
+    """一问一答记进去。失败只影响"下一句还记不记得"，不影响这次回答。"""
+    items = load_history()
+    now = time.time()
+    items.append({"role": "user", "content": str(question)[:HISTORY_MSG_CHARS],
+                  "ts": now})
+    items.append({"role": "assistant", "content": str(answer)[:HISTORY_MSG_CHARS],
+                  "ts": now})
+    try:
+        save_history(items)
+    except OSError:
+        pass
+
+
+_MOOD_TAGS = ("happy", "think", "calm")
+_MOOD_RE = None
+
+
+def parse_mood(text):
+    """剥掉开头的 [mood:xxx]，返回 (mood, 正文)。
+
+    标签不许吃掉整句：解析不出来就原样返回、mood 给 calm。模型偶尔会写成
+    「[mood: happy]」带空格、或者把标签塞在第二行，都认。
+    """
+    global _MOOD_RE
+    body = str(text or "").strip()
+    if not body:
+        return "calm", ""
+    if _MOOD_RE is None:
+        import re as _re
+        _MOOD_RE = _re.compile(r"^\s*[\[【(（]\s*mood\s*[:：]\s*(\w+)\s*[\]】)）]\s*",
+                               _re.IGNORECASE)
+    m = _MOOD_RE.match(body)
+    mood = "calm"
+    if m:
+        tag = m.group(1).lower()
+        mood = tag if tag in _MOOD_TAGS else "calm"
+        body = body[m.end():].strip()
+    else:
+        # 标签跑到后面去了：整段里找一次，找到就抠掉，别让它念出来
+        import re as _re2
+        m2 = _re2.search(r"[\[【(（]\s*mood\s*[:：]\s*(\w+)\s*[\]】)）]",
+                         body, _re2.IGNORECASE)
+        if m2:
+            tag = m2.group(1).lower()
+            mood = tag if tag in _MOOD_TAGS else "calm"
+            body = (body[:m2.start()] + body[m2.end():]).strip()
+    # "[【mood：happy】]" 这种嵌套括号抠完会剩个空气泡，顺手清掉
+    body = re.sub(r"^\s*\[\s*\]\s*", "", body) if body else body
+    return mood, body
 
 
 def _host_of(url):
@@ -135,15 +262,18 @@ def save_config(patch):
     old_host = _host_of(cur.get("base"))
     old_search_host = _host_of(cur.get("search_base"))
     key_given = bool(str(patch.get("key") or "").strip())
-    for k in ("base", "key", "model", "prompt", "timeout",
-              "search", "search_engine", "search_key", "search_base",
-              "weather_city"):
+    for k in ("base", "key", "model", "prompt", "timeout", "enabled",
+              "search_mode", "search", "search_engine", "search_key",
+              "search_base", "weather_city", "reasoning"):
         if k not in patch:
             continue
         val = str(patch.get(k) or "").strip()
         if k in ("key", "search_key") and not val:
             continue                # 密钥留空=不改，别把掩码写回去
         cur[k] = val
+    cur["reasoning"] = think_level(cur)     # 非法值一律落回 low
+    cur["search_mode"] = search_mode(cur)   # 非法值一律落回 server
+    cur["enabled"] = "1" if enabled(cur) else "0"
     new_host = _host_of(cur.get("base"))
     # 审计 FNTV-01（2026-12-10）：密钥绑住它被填写时那台主机。
     # 换了主机的 base 时**不销毁**用户填的密钥（前端回填空/掩码也不能覆盖，
@@ -164,9 +294,10 @@ def save_config(patch):
         cur["search_host"] = ""
     body = "".join("%s=%s\n" % (k, cur[k])
                    for k in ("base", "key", "model", "prompt", "timeout",
-                             "search", "search_engine", "search_key",
-                             "search_base", "weather_city",
-                             "key_host", "search_host"))
+                             "enabled", "search_mode", "search",
+                             "search_engine", "search_key", "search_base",
+                             "weather_city", "reasoning", "key_host",
+                             "search_host"))
     try:
         os.makedirs(os.path.dirname(conf_path()), exist_ok=True)
     except OSError:
@@ -189,20 +320,25 @@ def status(refresh=False):
     """返回配置状态。字段沿用老契约（available / logged_in / account），
     面板与电视端都不用改调用方式。"""
     cfg = load_config()
-    ok = bool(cfg["base"] and cfg["model"])
+    on = enabled(cfg)
+    ok = bool(on and cfg["base"] and cfg["model"])
     err = ""
-    if not cfg["base"]:
+    if not on:
+        err = "AI 助手已在面板关闭"
+    elif not cfg["base"]:
         err = "还没填接口地址（面板「AI 助手」里填 OpenAI 兼容的 /v1 地址）"
     elif not cfg["model"]:
         err = "还没填模型名"
     elif cfg["key"] and not key_for(cfg, cfg["base"]):
         err = "接口地址换过主机，已存的密钥不再跟着走，请重新填一次密钥"
     return {"available": ok, "configured": ok, "logged_in": ok,
+            "enabled": on, "search_mode": search_mode(cfg),
             "account": cfg["model"], "model": cfg["model"],
             "base": cfg["base"], "key": _mask(cfg["key"]),
             "has_key": bool(cfg["key"]), "prompt": cfg["prompt"],
             "key_orphaned": bool(cfg["key"]) and not key_for(cfg, cfg["base"]),
             "timeout": cfg["timeout"], "error": err,
+            "reasoning": think_level(cfg),
             "search": search_on(cfg), "search_engine": cfg["search_engine"] or "auto",
             "search_base": cfg["search_base"],
             "has_search_key": bool(cfg["search_key"]),
@@ -215,6 +351,237 @@ def search_on(cfg=None):
     cfg = cfg if isinstance(cfg, dict) else load_config()
     val = str(cfg.get("search") if cfg.get("search") is not None else "1").strip().lower()
     return val not in ("0", "off", "false", "no")
+
+
+# 联网方式。server 是 DeepSeek 的服务端搜索工具（deepseek_web_search）：
+# 搜不搜由模型自己判断，搜索在服务端跑，回来的正文里带 url 引用。
+# 实测（2026-12-11，deepseek-flash）：问「成都现在天气」5.8 秒、
+# prompt 13176 token，带 3 条引用；关掉思考后 0.9 秒但一次都没搜 ——
+# thinking=disabled 会把服务端工具一起关掉，只有显式 tool_choice=auto 才回得来。
+SEARCH_MODES = ("server", "local", "off")
+SEARCH_DEFAULT = "server"
+SERVER_SEARCH_TOOL = {"type": "deepseek_web_search"}
+
+# 哪些问题算「要新鲜信息」。模型自己判断搜不搜，但它会漏 —— 同一句
+# 「成都现在天气」实测 2 次都没搜、直接答「我无法获取实时天气」。
+# 这种问题在服务端没搜时补问一次（明确要求它联网），比让电视答错强。
+FRESH_HINTS = ("今天", "今晚", "明天", "昨天", "现在", "目前", "当前", "最新",
+               "实时", "天气", "气温", "下雨", "降雨", "新闻", "股价", "汇率",
+               "油价", "房价", "比分", "赛况", "票价", "多少钱", "发布了",
+               "上映", "开售", "几号", "几点", "今年", "这个月")
+
+
+def enabled(cfg=None):
+    """AI 助手总开关。关掉之后电视语音问答直接说明已关闭，不再发请求。"""
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    val = cfg.get("enabled")
+    val = str("1" if val is None else val).strip().lower()
+    return val not in ("0", "off", "false", "no", "disabled")
+
+
+def search_mode(cfg=None):
+    """取联网方式。老配置只有 search=0/1：0 当关闭，1 按默认（服务端）走。"""
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    raw = str(cfg.get("search_mode") or "").strip().lower()
+    if raw in SEARCH_MODES:
+        return raw
+    return SEARCH_DEFAULT if search_on(cfg) else "off"
+
+
+def _needs_fresh(prompt):
+    text = str(prompt or "")
+    return any(h in text for h in FRESH_HINTS)
+
+
+def _citations_of(message):
+    """从响应里摘出引用（annotations → url_citation）。最多 5 条、按 url 去重。"""
+    out, seen = [], set()
+    for item in (message.get("annotations") or []):
+        if not isinstance(item, dict) or item.get("type") != "url_citation":
+            continue
+        cite = item.get("url_citation") or {}
+        url = str(cite.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        out.append({"url": url, "title": str(cite.get("title") or "").strip()})
+        if len(out) >= 5:
+            break
+    return out
+
+
+def _rejects_tools_arg(body):
+    """400 是不是因为上游不认联网工具声明（非 DeepSeek 的网关常见）。"""
+    low = str(body or "").lower()
+    if not low:
+        return False
+    if "tool" not in low:
+        return False
+    hints = ("unsupported", "unknown", "unrecognized", "unexpected",
+             "invalid", "not support", "不允许", "不支持", "未知", "无法识别")
+    return any(h in low for h in hints)
+
+
+def _post_chat(url, headers, payload, limit, attempts=3):
+    """发一次 chat/completions，返回 (ok, data, err, notes)。
+
+    notes 记录「为了兼容上游丢掉了什么」：dropped_think / dropped_tools。
+    两种 400 各留一次重试机会：不认思考参数（老网关、Ollama）、不认联网
+    工具（大部分中转）。真机上都遇到过，摘掉重发比让用户听「没回答」强。
+    """
+    notes = {}
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=body_bytes,
+                                     headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=limit,
+                                        context=ssl.create_default_context()) as resp:
+                raw = resp.read()
+            try:
+                return True, json.loads(raw.decode("utf-8", "replace") or "{}"), "", notes
+            except ValueError:
+                return False, None, "接口返回的不是 JSON（地址可能指向了网页而不是 API）。", notes
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", "replace")
+            except OSError:
+                pass
+            if exc.code == 429 and attempt + 1 < attempts:
+                time.sleep(1.5)
+                continue
+            has_think = any(k in payload for k in ("reasoning_effort", "thinking"))
+            if (exc.code == 400 and has_think and _rejects_think_arg(err_body)
+                    and attempt + 1 < attempts):
+                payload.pop("reasoning_effort", None)
+                payload.pop("thinking", None)
+                notes["dropped_think"] = True
+                body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                continue
+            has_tools = "tools" in payload or "tool_choice" in payload
+            if (exc.code == 400 and has_tools and _rejects_tools_arg(err_body)
+                    and attempt + 1 < attempts):
+                payload.pop("tools", None)
+                payload.pop("tool_choice", None)
+                notes["dropped_tools"] = True
+                body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                continue
+            return False, None, _friendly_http_error(exc.code, err_body), notes
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError) and attempt + 1 < attempts:
+                continue
+            return False, None, "连不上接口（%s）。检查地址、DNS、防火墙。" % (reason,), notes
+        except TimeoutError:
+            if attempt + 1 < attempts:
+                continue
+            return False, None, "接口 %.0f 秒没回，可能模型太慢或地址不通。" % limit, notes
+        except OSError as exc:
+            return False, None, "请求接口失败：%r" % (exc,), notes
+    return False, None, "接口没有响应", notes
+
+
+# 思考强度：low / medium / high 走 OpenAI 的 reasoning_effort，off 走
+# thinking.type=disabled，auto 什么都不传（老网关、非思考模型更安全）。
+THINK_LEVELS = ("low", "medium", "high", "off", "auto")
+THINK_DEFAULT = "low"
+
+
+def think_level(cfg=None):
+    """取思考强度。缺省、写错、大写一律落回 low —— 默认低思考度。"""
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    val = str(cfg.get("reasoning") or "").strip().lower()
+    return val if val in THINK_LEVELS else THINK_DEFAULT
+
+
+def _thinking_fields(level):
+    """思考强度 → chat/completions 请求体里要加的字段。"""
+    level = level if level in THINK_LEVELS else THINK_DEFAULT
+    if level in ("low", "medium", "high"):
+        return {"reasoning_effort": level}
+    if level == "off":
+        return {"thinking": {"type": "disabled"}}
+    return {}
+
+
+def _rejects_think_arg(body):
+    """400 是不是因为不认思考参数。
+
+    老网关、Ollama、部分中转会把 reasoning_effort / thinking 当未知字段整单
+    退回。认出这种情况就把参数摘掉重发，别让一句话问不出来。
+    """
+    low = str(body or "").lower()
+    if not low:
+        return False
+    if "reasoning" not in low and "thinking" not in low:
+        return False
+    hints = ("unsupported", "unknown", "unrecognized", "unexpected",
+             "invalid", "not support", "extra", "不允许", "不支持", "未知")
+    return any(h in low for h in hints)
+
+
+def _usage_of(data):
+    """一次响应的用量。DeepSeek 在 usage 里给得很全，直接写日志对账用。"""
+    u = (data or {}).get("usage") or {}
+    det = u.get("prompt_tokens_details") or {}
+    cdet = u.get("completion_tokens_details") or {}
+    st = u.get("server_tool_use") or {}
+    return {"prompt": u.get("prompt_tokens") or 0,
+            "completion": u.get("completion_tokens") or 0,
+            "total": u.get("total_tokens") or 0,
+            "cached": u.get("prompt_cache_hit_tokens") or det.get("cached_tokens") or 0,
+            "reasoning": cdet.get("reasoning_tokens") or 0,
+            "search": st.get("tool_search") or 0,
+            "requests": 1}
+
+
+def _usage_add(a, b):
+    """同一句问答补问了第二次时，用量要加在一起，不能只看最后一次。"""
+    out = dict(a or {})
+    for k, v in (b or {}).items():
+        if isinstance(v, int):
+            out[k] = (out.get(k) or 0) + v
+        else:
+            out[k] = v
+    return out
+
+
+def _today_line():
+    """给模型一句准确的「今天是几号」。
+
+    真机踩到：问「成都现在天气」，模型搜回来一堆旧网页，答成「3月5日 14~20℃」
+    （当天实际 12 月 11 日、10℃）。它自己没有时间感，日期必须由外面告诉它。
+    """
+    import datetime
+    now = datetime.datetime.now()
+    week = "一二三四五六日"[now.weekday()]
+    return ("今天是 %d 年 %d 月 %d 日 星期%s（本地时间 %02d:%02d）。"
+            "回答里的『今天/明天/昨天』一律按这个日期推算；"
+            "实时类问题只采信最新数据，宁可说不确定，也不要用过时的数字。"
+            % (now.year, now.month, now.day, week, now.hour, now.minute))
+
+
+def _weather_line(cfg, prompt):
+    """天气问题先用本机直连拿实况（Open-Meteo，免 key、0.5 秒）。
+
+    服务端搜索回来的网页可能是几天前的（实测把成都答成 14~20℃），
+    而这块数据是此刻的。两条一起给模型，让它以实况为准。
+    """
+    try:
+        import search_bridge
+    except Exception:                                  # noqa: BLE001
+        return ""
+    try:
+        if not search_bridge.wants_weather(prompt):
+            return ""
+        city = search_bridge._guess_city(prompt, cfg.get("weather_city") or "")
+        if not city:
+            return ""
+        ok, line, _detail = search_bridge.weather(city)
+    except Exception:                                  # noqa: BLE001
+        return ""
+    return line if ok else ""
 
 
 def _search_context(cfg, q):
@@ -383,21 +750,41 @@ def _friendly_http_error(code, body):
     return "接口返回 HTTP %d：%s" % (code, body[:200] or "无内容")
 
 
-def ask(prompt, timeout=None, sys_prompt=None, **_ignored):
+def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
+        **_ignored):
     """问一句，返回 (ok, text, meta)。
 
     ok=False 时 text 是给人看的原因；meta 里只有耗时、字数、模型，面板拿它
-    显示「2.3 秒 / 86 字」。
+    显示「2.3 秒 / 86 字」。search=False 给 route() 用：让它专心判断指令，
+    不必为一句「打开音乐」去联网。
     """
     cfg = load_config()
+    if not enabled(cfg):
+        return (False, "AI 助手已在面板关闭",
+                {"disabled": True, "seconds": 0.0, "chars": 0})
     base, model = cfg["base"], cfg["model"]
     if not base or not model:
         return False, status()["error"] or "AI 助手还没配置接口地址和模型", {}
     url = _endpoint(base)
     sys_prompt = sys_prompt or cfg["prompt"] or DEFAULT_PROMPT
-    smeta = {}
-    if search_on(cfg):
+    live = ""
+    if search is not False:
+        # 语音问答才注入：route() 要的是严格一行 JSON，别塞别的东西进去。
+        sys_prompt = sys_prompt + "\n\n" + _today_line()
+        live = _weather_line(cfg, prompt)
+        if live:
+            sys_prompt = (
+                sys_prompt
+                + "\n本机刚取到的实况（以此为准，不要采用搜索里的旧天气）：" + live
+                + "\n天气问题就照着上面这句复述：温度、天气现象、湿度、体感、"
+                  "今天的区间和降水概率都用上面的数字，不要改写，也不要补上面"
+                  "没给的数字；最多再加一句穿衣或带伞的提醒。")
+    level = think_level(cfg)
+    mode = search_mode(cfg) if search is None else ("server" if search else "off")
+    smeta = {"mode": mode}
+    if mode == "local":
         ctx, smeta = _search_context(cfg, prompt)
+        smeta["mode"] = "local"
         if ctx:
             sys_prompt = sys_prompt + "\n\n" + ctx
     try:
@@ -405,14 +792,31 @@ def ask(prompt, timeout=None, sys_prompt=None, **_ignored):
     except (TypeError, ValueError):
         limit = float(timeout or DEFAULT_TIMEOUT)
 
+    # 多轮：把"这次聊天"里最近的几句原样带上，模型才接得住"刚才那个""再说一遍"。
+    # route() 走 use_history=False —— 判指令不需要上下文，带了只会更爱跑偏。
+    hist = load_history() if use_history else []
     payload = {
         "model": model,
         "stream": False,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": prompt},
-        ],
+        "messages": ([{"role": "system", "content": sys_prompt}]
+                     + [{"role": it["role"], "content": it["content"]}
+                        for it in hist]
+                     + [{"role": "user", "content": prompt}]),
     }
+    payload.update(_thinking_fields(level))
+    # 联网工具的声明本身就是一千个 token（schema），纯常识题不该为此付钱：
+    # 实测「NAS 和硬盘盒有什么区别」带 tools 时 prompt 1047，不带只有 47。
+    # 只在问题明显要新鲜信息、并且本机没拿到实况时才声明。
+    use_tools = bool(mode == "server" and _needs_fresh(prompt) and not live)
+    smeta["tools"] = use_tools
+    if use_tools:
+        # 服务端搜索：搜不搜由模型判断，搜索、抓网页都在 DeepSeek 那边跑。
+        payload["tools"] = [dict(SERVER_SEARCH_TOOL)]
+        if level == "off":
+            # thinking=disabled 会把服务端工具一并关掉（真机实测 0.9 秒、
+            # 一次没搜、答「我无法获取实时天气」）。想既关思考又能搜，
+            # 只能显式把 tool_choice 摆回 auto。
+            payload["tool_choice"] = "auto"
     headers = {"Content-Type": "application/json; charset=utf-8",
                "Accept": "application/json"}
     key = key_for(cfg, base)
@@ -424,63 +828,76 @@ def ask(prompt, timeout=None, sys_prompt=None, **_ignored):
                 "接口地址已经不是填密钥时那一台了（%s），已存的 Key 不会带来。"
                 "请在面板「AI 助手」里重新填一次地址和密钥。"
                 % (_host_of(base) or base), {})
-    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    # 免费模型排队会偶发几十秒不回（实测同一句 9 秒 / 84 秒 / 超时三种都遇到过），
-    # 超时或 429 就再打一次：新连接基本能挤进去，比让用户听一句「没回答」强。
+
     started = time.time()
-    raw = None
-    attempts = 2
-    for attempt in range(attempts):
-        req = urllib.request.Request(url, data=body_bytes,
-                                     headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=limit,
-                                        context=ssl.create_default_context()) as resp:
-                raw = resp.read()
-            break
-        except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", "replace")
-            except OSError:
-                pass
-            if exc.code == 429 and attempt + 1 < attempts:
-                time.sleep(1.5)
-                continue
-            return False, _friendly_http_error(exc.code, err_body), {}
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
-            if isinstance(reason, TimeoutError) and attempt + 1 < attempts:
-                continue
-            return False, "连不上接口（%s）。检查地址、DNS、防火墙。" % (reason,), {}
-        except TimeoutError:
-            if attempt + 1 < attempts:
-                continue
-            return False, "接口 %.0f 秒没回，可能模型太慢或地址不通。" % limit, {}
-        except OSError as exc:
-            return False, "请求接口失败：%r" % (exc,), {}
-    if raw is None:
-        return False, "接口没有响应", {}
+    ok, data, err, notes = _post_chat(url, headers, payload, limit)
+    dropped = dict(notes or {})       # 累计：后面还可能再发几次
+    if not ok:
+        return False, err, {}
+    usage = _usage_of(data)
+
+    # 上游不认 tools（大部分中转、Ollama）：退回本机检索，把资料拼进提示词。
+    if notes.get("dropped_tools") and mode == "server":
+        ctx, lmeta = _search_context(cfg, prompt)
+        if ctx:
+            payload["messages"][0]["content"] = sys_prompt + "\n\n" + ctx
+            ok, data, err, _ = _post_chat(url, headers, payload, limit)
+            if not ok:
+                return False, err, {}
+            usage = _usage_add(usage, _usage_of(data))
+            lmeta = dict(lmeta or {})
+            lmeta["mode"] = "local-fallback"
+            smeta = lmeta
+            mode = "local-fallback"   # 已经用本机资料答了，别再触发补问
+        else:
+            smeta = {"mode": "server-unsupported"}
+            mode = "server-unsupported"
+
+    msg = ((data.get("choices") or [{}])[0].get("message") or {})
+    text = _text_of(msg.get("content"))
+    calls = msg.get("server_tool_calls") or []
+    cites = _citations_of(msg)
+
+    # 服务端一次都没搜、问题又要新鲜信息 → 补问一次，明说要联网。
+    # 真机踩过：同一句「成都现在天气」模型连着两次自己判定不用搜。
+    # 补问只在这次真带了联网工具时才做：没带工具，模型就是想搜也搜不了。
+    if (mode == "server" and use_tools and not calls and not cites
+            and not live and _needs_fresh(prompt)):
+        payload["messages"][-1]["content"] = (
+            "先联网搜索确认最新信息，再简短回答（不超过 60 字）：" + str(prompt))
+        ok2, data2, err2, notes2 = _post_chat(url, headers, payload, limit)
+        dropped.update(notes2 or {})
+        if ok2:
+            usage = _usage_add(usage, _usage_of(data2))
+        if ok2:
+            data = data2
+            msg = ((data.get("choices") or [{}])[0].get("message") or {})
+            text = _text_of(msg.get("content"))
+            calls = msg.get("server_tool_calls") or []
+            cites = _citations_of(msg)
+        smeta = dict(smeta)
+        smeta["retried"] = True
+
+    if mode == "server":
+        smeta.update({"searched": bool(calls), "calls": len(calls),
+                      "citations": cites})
 
     seconds = round(time.time() - started, 1)
-    try:
-        data = json.loads(raw.decode("utf-8", "replace") or "{}")
-    except ValueError:
-        return False, "接口返回的不是 JSON（地址可能指向了网页而不是 API）。", {}
-    choices = data.get("choices") or []
-    text = ""
-    if choices:
-        text = _text_of((choices[0].get("message") or {}).get("content"))
-        if not text:
-            text = _text_of(choices[0].get("text"))
     if not text:
         err = data.get("error")
         if isinstance(err, dict):
             err = err.get("message") or json.dumps(err, ensure_ascii=False)
         return False, "接口没有返回内容：%s" % (str(err or "空的 choices")[:200]), \
             {"seconds": seconds}
+    # 情绪标签是给桌面的，不是给人念的：剥掉再往下走，正文照旧给气泡和 TTS。
+    mood, text = parse_mood(text)
+    if use_history:
+        remember(prompt, text)
+    # 上游不认思考参数时我们实际没带档位，日志里如实写 auto，别显示成 low 骗人。
+    level_used = "auto" if dropped.get("dropped_think") else level
     meta = {"seconds": seconds, "chars": len(text), "stopped": "http",
-            "model": model, "search": smeta}
+            "model": model, "reasoning": level_used, "search": smeta,
+            "usage": usage, "mood": mood, "turns": len(hist) // 2}
     return True, text, meta
 
 
@@ -521,7 +938,8 @@ def route(prompt, timeout=None):
 
     返回 (ok, payload, meta)。payload["kind"] 是 command / answer / error。
     """
-    ok, text, meta = ask(prompt, timeout=timeout, sys_prompt=ROUTE_PROMPT)
+    ok, text, meta = ask(prompt, timeout=timeout, sys_prompt=ROUTE_PROMPT,
+                          search=False, use_history=False)
     if not ok:
         return False, {"kind": "error", "text": text}, meta
     payload = _parse_route(text)

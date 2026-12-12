@@ -54,8 +54,12 @@ LAYOUTS = ("custom", "hero", "gauge", "list", "media", "spark")
 # 插件两种形态：tile = 首页一格磁贴；pet = 首页上的宠物挂件（不占格、满屏溜达）。
 # 宠物没有磁贴，所以 tile 可以缺；但有 pet 段，宿主按它决定尺寸/速度。
 KINDS = ("tile", "pet")
+# 宠物的「AI 回答说在哪儿」：气泡 / 底部字幕，二选一（桌面强制互斥）
+PET_SAY_MODES = ("bubble", "subtitle")
 MAX_PET_SIDE = 480
-MAX_PET_FPS = 24
+MAX_PET_FPS = 24          # 帧版宠物：帧率越高体积越大，24 已经够顺
+MAX_PET_FPS_RIG = 60      # 骨骼版：贴图只有几张，帧率只影响 CPU，60 是目标
+PET_ENGINES = ("frames", "rig")
 MAX_PET_SPEED = 900
 BLOCKS = ("text", "value", "image", "bar", "ring", "spark", "list", "panel",
           "icon")
@@ -171,15 +175,39 @@ def _normalize_pet(raw):
     if not (48 <= size <= MAX_PET_SIDE):
         errs.append("pet.size 必须在 48–%d 之间（2160p 基准像素）" % MAX_PET_SIDE)
         size = _clamp(size or 200, 48, MAX_PET_SIDE)
+    # 引擎：frames = 外面喂 base64 整帧（老橘猫），rig = 桌面按骨架实时算。
+    # 两种引擎的 fps 上限不一样：帧版每多一帧都是白白多一份体积，
+    # 骨骼版多几帧只多一点 CPU，所以能到 60。
+    engine = _s(raw.get("engine")).lower() or "frames"
+    if engine not in PET_ENGINES:
+        errs.append('pet.engine 只能是 "frames" 或 "rig"')
+        engine = "frames"
+    fps_max = MAX_PET_FPS_RIG if engine == "rig" else MAX_PET_FPS
     fps = _int(raw.get("fps"), 8)
-    if not (2 <= fps <= MAX_PET_FPS):
-        errs.append("pet.fps 必须在 2–%d 之间" % MAX_PET_FPS)
-        fps = _clamp(fps or 8, 2, MAX_PET_FPS)
+    if not (2 <= fps <= fps_max):
+        errs.append("pet.fps 必须在 2–%d 之间（engine=%s）" % (fps_max, engine))
+        fps = _clamp(fps or 8, 2, fps_max)
     speed = _int(raw.get("speed"), 240)
     if not (40 <= speed <= MAX_PET_SPEED):
         errs.append("pet.speed 必须在 40–%d 之间（2160p 基准 px/s）" % MAX_PET_SPEED)
         speed = _clamp(speed or 240, 40, MAX_PET_SPEED)
-    return {"size": size, "fps": fps, "speed": speed}, errs
+    # AI 回答放在哪儿说：bubble = 宠物头顶的气泡，桌面不再画底部字幕；
+    # subtitle = 桌面底部那排逐段字幕，宠物不参与。两处只能挑一处，
+    # 由桌面按这一项定死——插件不能两边都要（2026-12-11 用户规格）。
+    say = _s(raw.get("say")).lower() or "subtitle"
+    if say not in PET_SAY_MODES:
+        errs.append('pet.say 只能是 "bubble" 或 "subtitle"')
+        say = "subtitle"
+    out = {"size": size, "fps": fps, "speed": speed, "say": say}
+    if engine == "rig":
+        # 贴图目录名：只能是 assets 目录下的一个名字，不许带路径
+        assets = _s(raw.get("assets")).strip()[:32]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", assets or ""):
+            errs.append('pet.assets 只能写贴图目录名（字母数字下划线横杠）')
+            assets = ""
+        out["engine"] = "rig"
+        out["assets"] = assets or "pet_douya"
+    return out, errs
 
 
 def _normalize_pages(raw):

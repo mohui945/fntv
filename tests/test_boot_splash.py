@@ -118,6 +118,7 @@ def test_initramfs_rebuild_is_serialised():
     assert "PLYMOUTH_LOCK" in src
     for fn in ("def ensure_plymouth_theme", "def restore_plymouth_theme"):
         body = src.split(fn, 1)[1].split("\ndef ", 1)[0]
-        assert "plymouth_lock()" in body, fn + " 必须持锁"
+        # 安装路径用 plymouth_lock(timeout=60)，卸载路径用默认值，都要持锁
+        assert "plymouth_lock(" in body, fn + " 必须持锁"
     # 卸载脚本用的是 flock(1)，同一个锁文件
     assert "plymouth.lock" in _read("cmd/uninstall_init")
