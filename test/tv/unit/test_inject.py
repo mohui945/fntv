@@ -137,28 +137,16 @@ def test_tv_inject_js_matches_disk(tvmod):
         assert mark in tvmod.TV_INJECT_JS, "注入模块缺少关键标记：%s" % mark
 
 
-def test_embedded_fallback_scope_matches_disk(tvmod):
-    """内嵌回退副本的作用域判定必须和磁盘版一致。
+def test_no_embedded_inject_copy(tvmod):
+    """注入脚本只能有磁盘一份（契约改写后的现状）。
 
-    为什么要单独测：`TV_INJECT_JS` 在磁盘文件存在时直接被覆盖成磁盘版，所以
-    `test_tv_inject_js_matches_disk` 永远比较的是「磁盘 + 拼接」，内嵌那份
-    （`fnos-tv-launcher.py` 里的 r\"\"\" 字面量，只有老安装包缺 tv_inject.js 时
-    才生效）漂移了也测不出来。而这正是本仓库已知的「TV_INJECT_JS 手工同步」
-    隐患——曾经就因为两份不同步，本地 127.0.0.1 的端口判定只在其中一份修过。
+    以前启动器里还有 800 多行内嵌副本，两份手工同步漂移过（127.0.0.1 的端口
+    判定只修了其中一份）。现在 `inject_js()` 直接读 `tv_inject.js` 等四个文件
+    拼装，所以这里反过来守：launcher 源码里不许再出现内嵌的 r\"\"\" 副本。
     """
     src = LAUNCHER.read_text(encoding="utf8")
-    head = 'TV_INJECT_JS = r"""'
-    start = src.index(head) + len(head)
-    embedded = src[start:src.index('"""', start)]
+    assert 'TV_INJECT_JS = r"""' not in src, "内嵌注入副本又回来了，会和磁盘版漂移"
     disk = INJECT_JS.read_text(encoding="utf8")
-
-    # 作用域判定的关键行，两份都得有
-    needle = 'host === "127.0.0.1:8765"'
-    for name, text in (("内嵌副本", embedded), ("tv_inject.js", disk)):
-        assert needle in text, (
-            "%s 缺少「127.0.0.1 必须连端口一起比」的判定；"
-            "只比 host 前缀会把任意 127.0.0.1:<端口>/index.html 当成直播页注入，"
-            "与相册 8766 / 光鸭 8767 自带的按键处理抢键盘" % name)
-        # 老写法（只比前缀）不许再出现
-        assert 'host.indexOf("127.0.0.1") === 0' not in text, \
-            "%s 仍在用 host 前缀判定，端口没校验" % name
+    # 老写法（只比 host 前缀）不许再出现；站点判定以契约表为准
+    assert 'host.indexOf("127.0.0.1") === 0' not in disk
+    assert "__FNTV_PORTS" in disk

@@ -143,7 +143,7 @@ ssh -o BatchMode=yes "$USER_@$HOST" "
         b=\$(md5sum < \$dst | cut -d' ' -f1)
         [ \"\$a\" = \"\$b\" ] && echo \"  OK  \$dst\" || echo \"  差异 \$dst\" ;
     done
-    grep -c 'host === \"127.0.0.1:8765\"' /usr/local/bin/tv_inject.js | sed 's/^/  端口判定：/'
+    grep -c '__FNTV_PORTS' /usr/local/bin/tv_inject.js | sed 's/^/  端口名单：/'
     grep -c '_field_nav_js' /usr/local/bin/fnos-tv-launcher | sed 's/^/  字段导航：/'"
 
 # 相册/云盘是「两份副本」结构：运行位（LOCAL_BACKENDS 按需拉起）和包目录各一份。
@@ -153,7 +153,7 @@ ssh -o BatchMode=yes "$USER_@$HOST" "
 echo "== 相册双副本一致性（只读）"
 ssh -o BatchMode=yes "$USER_@$HOST" '
     A=/usr/local/bin/fnos-tv-album
-    B=/var/apps/fnos-desktop/target/www/album
+    B=/var/apps/fnos-desktop/target/server
     if [ ! -d "$A" ] || [ ! -d "$B" ]; then
         echo "  跳过（目录不全）：A=$([ -d "$A" ] && echo 有 || echo 无) B=$([ -d "$B" ] && echo 有 || echo 无)"
         exit 0

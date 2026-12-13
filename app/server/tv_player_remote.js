@@ -360,7 +360,11 @@
    * document 上的捕获监听照样能收到，且只收一次。播放器没开则返回 false，
    * 让启动器的焦点导航照常工作（云盘文件列表还要用方向键选）。
    */
-  var OWN_REMOTE_HOST = /^(127\.0\.0\.1|localhost):(8765|8766|8767)$/;
+  // 自带按键处理的本机应用（直播/相册/光鸭）名单由启动器注入，
+  // 这里不再写端口：/^(127\.0\.0\.1|localhost):(8765|8766|8767)$/
+  var __FP = window.__FNTV_PORTS || { ownRemote: [] };
+  var OWN_REMOTE_HOST = new RegExp(
+    "^(127\\.0\\.0\\.1|localhost):(" + (__FP.ownRemote || []).join("|") + ")$");
   var OWN_REMOTE_KEY = {
     up: "ArrowUp", down: "ArrowDown",
     left: "ArrowLeft", right: "ArrowRight",

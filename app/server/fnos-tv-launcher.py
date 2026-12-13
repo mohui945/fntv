@@ -79,6 +79,16 @@ if _DEBUG_CDP:
 
 import threading
 import time
+import sys as _sys
+_REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in _sys.path:
+            _sys.path.insert(0, _cand)
+        break
+else:
+    raise SystemExit("fntv_contracts 缺失：安装不完整（启动器无法确定端口与路径）")
+from fntv_contracts import api as C_API, apps as C_APPS, nav as C_NAV, paths as C_PATHS, ports as C_PORTS
 import tempfile
 
 from PyQt6.QtCore import (QByteArray, QCoreApplication, QDateTime, QEvent, QObject,
@@ -168,19 +178,21 @@ def _rotate_quiet(path, limit=2 * 1024 * 1024, keep=1):
 
 WAKE_SCRIPT = "/usr/local/bin/fnos-tv-wake-word.py"
 WAKE_LOG = "/tmp/fnos-tv-wake.out"
+# 识别服务单元的标准输出（它自己另外写 /tmp/fnos-tv-asr-<uid>.log）。
+ASR_OUT_LOG = "/tmp/fnos-tv-asr.out"
 # 常驻识别服务：语音键每次都要新起识别进程，Vosk 模型（66MB）每次加载约
 # 0.8 秒，短句识别一半时间耗在这。服务在会话里只加载一次，语音输入把 wav
 # 路径发过去拿文字；服务没起来时 voice_input.py 会自动回退本地加载。
 ASR_SERVER = "/usr/local/bin/fnos-tv-asr-server.py"
 ASR_SOCKET = "/tmp/fnos-tv-asr-%d.sock" % os.getuid()
 ASR_PROTOCOL = 4            # 和 voice_asr_server.py 的 PROTOCOL 对齐（4 = Vosk + SenseVoice）
-# 常驻子服务（唤醒词 / 识别服务）的重启熔断参数（FNTV-10）。
-# 一次「快速退出」＝跑不到 10 秒就没了，按崩溃算；连续 5 次就停手，
-# 中间用 5s/10s/20s/40s 退避，别把 CPU 和日志刷爆。
-SERVICE_QUICK_EXIT = 10.0   # 秒
-SERVICE_MAX_FAILS = 5
-SERVICE_BACKOFF_MIN = 5 * 1000      # 毫秒
-SERVICE_BACKOFF_MAX = 5 * 60 * 1000 # 毫秒
+# 常驻子服务（唤醒词 / 识别服务 / 本地后端 / 遥控代理）的重启与退避
+# 2.7.83 起不在启动器里算了：它们都是 systemd 用户单元（fntv-voice@wake、
+# fntv-voice@asr、fntv-side@<name>、fntv-remote），
+#   Restart=on-failure / RestartSec 由 systemd 保证，连续崩溃还有
+#   StartLimitBurst 兜底（见 app/packaging/fntv-voice@.service）。
+# 以前这里是 QProcess + 自建退避 + 熔断 + 重复实例检查四套逻辑，正是
+# 「在错误的抽象层重造进程编排」——PID 1 已经做过的事，又做了一遍。
 # 唤醒后那次录音：无人声 3 秒收尾（面板里「停顿结束」对唤醒同样生效，
 # 这里是唤醒默认，语音键仍按面板值 1.2 秒）
 WAKE_SILENCE_MS = 3000
@@ -348,20 +360,9 @@ WIDESCREEN_MODES = ["1920x1080", "1600x900", "1280x720"]
 # 1.11.28 起不再用 8765 网页版：网页版的声音/画面/菜单分别是 mpv、网页、
 # 启动器三套栈，kiosk 没有合成器，谁盖住谁只能二选一；改成原生内嵌后只有
 # 一个窗口、一套菜单。8765 后端仍保留（原生版自己拉起，用来拉 m3u 频道表）。
-DEFAULT_APPS = [
-    {"name": "影视TV", "type": "native", "cmd": "/usr/local/bin/fnos-tv-media-run",
-     "icon": "media.png", "pos": [0, 2]},
-    # 网页版「影视」（{nas}/v/）1.11.31 起退役：影视TV 原生客户端接管点播。
-    {"name": "直播", "type": "native", "cmd": "/usr/local/bin/fnos-tv-live-native",
-     "icon": "live.png", "pos": [2, 2]},
-    {"name": "音乐", "url": "{nas}/music/", "icon": "music.png"},
-    {"name": "相册", "url": "http://127.0.0.1:8766/", "icon": "photos.png",
-     "pos": [1, 2]},
-    {"name": "光鸭云盘", "url": "http://127.0.0.1:8767/app/guangyapan-tv/",
-     "icon": "guangya.png"},
-    {"name": "文件管理", "url": "http://127.0.0.1:8768/", "icon": "files.png"},
-    {"name": "桌面面板", "url": "http://127.0.0.1:18620/", "icon": "panel.png"},
-]
+# 内置清单只有一份（契约包）：面板与启动器以前各抄一份（审计 #7/#18）。
+# {nas} 保留占位，运行时由 detect_nas_url 的结果填进去。
+DEFAULT_APPS = C_APPS.builtin_apps(with_source=False)
 
 # NAS 应用页面路径 -> fnOS 应用包名。用来判断「这个磁贴指向的应用到底装没装」，
 # 没装就不该出现在电视桌面上（点开只会 502）。
@@ -381,7 +382,7 @@ def nas_app_installed(pkg):
 # 不依赖 NAS 装没装「相册」应用。用户规格：NAS 没装相册，电视桌面上也要有
 # 相册这块磁贴，点进去由相册页给「无法读取相册」的提示。只有真正依赖应用中心
 # 上游包的光鸭(8767) 才登记依赖。
-LOCAL_PROXY_DEPS = {8767: "guangyapan-tv"}
+LOCAL_PROXY_DEPS = dict(C_APPS.LOCAL_PORT_PKGS)
 
 
 _PORT_OWNERS = {}
@@ -885,857 +886,6 @@ def _native_argv(cmd):
     return argv
 
 
-TV_INJECT_JS = r"""/*
- * fnos TV 导航注入模块 — 增强版（L3-B）
- *
- * 三层架构，彼此独立：
- *   TV_THEME_CSS   全局样式重排（字号、侧栏自动隐藏、卡片/剧集网格）
- *   TV_FOCUS_JS    焦点治理（元素过滤、空间导航、滚动跟随、高亮强化）
- *   TV_PLAYER_JS   播放器层（自定义控制条、播放页状态机）
- *
- * 设计原则：
- *   1. 不修改飞牛影视任何原始文件；全部增强运行在当前窗口内存中。
- *   2. 只作用于桌面主动注入的 /v/ 窗口；普通浏览器访问完全不受影响。
- *   3. 窗口关闭 / 离开页面时自毁，不残留任何改动。
- *   4. 各层独立初始化，单层失败不影响其余层。
- */
-(function() {
-  "use strict";
-  // 登录页不跑重型注入：tv_inject/tv_native/tv_player_remote 加起来 66KB，
-  // 在 NAS 的 Vue 登录页上会拖慢首屏（实测表单要 30 多秒才渲染出来），
-  // 登录页只需要 tv_login_helper.js。
-  if (/^\/(login|signin)/.test(location.pathname)) return;
-
-  // 审计 #5：防重入守卫。注入可能被 loadFinished 触发多次（SPA 内部跳转、
-  // 手动重注入），重复注入会装两套 keydown 监听与两条 seek 定时器。
-  if (window.__fnosTVInjected) { return; }
-  window.__fnosTVInjected = true;
-
-    // ---------- 版本与调试 ----------
-    var VERSION = "1.1.0-tv";
-    var DEBUG = !!(window.__fnosTVCfg && window.__fnosTVCfg.debug);
-    function dbg() { if (DEBUG) { try { console.log.apply(console, ["[fnos-tv]"].concat(Array.prototype.slice.call(arguments))); } catch (e) {} } }
-
-    // ---------- 作用域隔离：支持飞牛影视/音乐/相册等应用页面 ----------
-    var loc = window.location || {};
-    var pathname = loc.pathname || "";
-    var host = loc.host || "";
-    // 支持飞牛影视 (/v/)、音乐 (/music/)、相册 (/p/)、直播 (/tv/ 或 /app/www/tv/)、本地 HTTP 服务器 (127.0.0.1:8765/ 任何页面)
-    // 注意最后一条必须**连端口一起比**：早先只比 host 前缀，任何
-    // 127.0.0.1:<任意端口>/index.html 都会被当成直播页注入。后果是它和页面
-    // 自己的按键处理抢键盘（相册 8766、光鸭 8767 都自带网格导航），也害得
-    // e2e 的普通测试页（127.0.0.1:<随机端口>/index.html）被误注入，方向键
-    // 全被 preventDefault、页面既收不到 ArrowDown 也不原生滚动。
-    if (
-      pathname.indexOf("/v/") !== 0
-      && pathname.indexOf("/music/") !== 0
-      && pathname.indexOf("/p/") !== 0
-      && pathname.indexOf("/tv/") !== 0
-      && !pathname.includes("/app/www/tv/")
-      && !(host === "127.0.0.1:8765" && (pathname === "/index.html" || pathname === "/player.html"))
-    ) {
-      window.__fnosTVInjected = false;
-      return;
-    }
-
-    var doc = window.document;
-    var STYLE_ID = "__fnos_tv_style";
-    var HIGHLIGHT_CLASS = "gtv-focused";
-    var ACTIVE_DATA = "__fnos_tv_active";
-    var NAV_THROTTLE_MS = 140;
-
-    var cfg = (window.__fnosTVCfg || {});
-    cfg.highlightColor = cfg.highlightColor || "#4aa3ff";
-    cfg.outlineWidth = cfg.outlineWidth || "5px";
-    cfg.outlineOffset = cfg.outlineOffset || "3px";
-    cfg.boxShadow = cfg.boxShadow || "0 0 14px rgba(74, 163, 255, 0.75)";
-    cfg.navThrottleMs = cfg.navThrottleMs || NAV_THROTTLE_MS;
-    cfg.minFocusSize = cfg.minFocusSize || 44;
-    cfg.allowBoundaryScroll = cfg.allowBoundaryScroll || false;
-
-    // ---------- 工具 ----------
-    function rect(el) {
-      if (!el) return null;
-      var r = el.getBoundingClientRect();
-      return { x: r.left, y: r.top, w: r.width, h: r.height,
-               cx: r.left + r.width / 2, cy: r.top + r.height / 2,
-               right: r.right, bottom: r.bottom, left: r.left, top: r.top };
-    }
-    function isVisible(el) {
-      return el.offsetParent !== null && !el.disabled;
-    }
-    function textOf(el) {
-      return (el.textContent || el.value || el.getAttribute("aria-label") || el.title || "").trim();
-    }
-
-    // ========================================================================
-    // ========================================================================
-    // TV_THEME_CSS：全局样式重排 v2（TV_SHELL + TV_CARDS）
-    // 设计规格见 docs/tv-ui-redesign-proposal.md。所有 token 集中在 CFG。
-    // ========================================================================
-    var themeStyle = null;
-
-    var CFG = {
-      marginY: 72,            // 安全边距（上/下）
-      marginX: 96,            // 安全边距（左右）
-      cardW: 380,             // 竖版海报宽（2:3 -> 高 570）
-      gapX: 40,               // 卡片横向间距
-      gapRow: 64,             // 行间距
-      rowTitleSize: 28,       // 行标题字号
-      focusScale: 1.08,       // 焦点放大
-      focusDim: 0.55,         // 非焦点亮度
-      accent: "#2b7de9",
-      focusColor: "#4aa3ff",
-      bgTransition: "600ms",
-      focusTransition: "120ms"
-    };
-
-    function ensureThemeStyle() {
-      if (themeStyle) return;
-      themeStyle = doc.createElement("style");
-      themeStyle.id = "__fnos_tv_theme";
-      themeStyle.textContent = [
-        /* ---------- TV_SHELL：安全边距与内容区重排 ---------- */
-        "body { font-size: 20px !important; background: #0d0f12 !important; }",
-        /* 侧栏直接移除，flex 布局自然重排（旧方案 translateX 让内容挤在左侧） */
-        "[class*='hidden h-full lg:!block'], [class*='w-\\[260px\\]'] { display: none !important; }",
-        /* 内容区占满并加安全边距 */
-        "[class*='trim-ui__cache-outlet--cache'], [class*='flex h-full flex-1 overflow-hid'] { width: 100% !important; max-width: 100% !important; padding: " + CFG.marginY + "px " + CFG.marginX + "px !important; box-sizing: border-box !important; }",
-
-        /* ---------- 背景氛围：焦点海报模糊放大 ---------- */
-        "#gtv-backdrop { position: fixed; inset: -60px; z-index: -1; width: calc(100% + 120px); height: calc(100% + 120px); object-fit: cover; opacity: 0; transition: opacity " + CFG.bgTransition + " ease; filter: blur(60px) brightness(0.3) saturate(1.2); pointer-events: none; }",
-        "#gtv-backdrop.on { opacity: 1; }",
-        "#gtv-backdrop-fade { position: fixed; inset: 0; z-index: -1; background: linear-gradient(180deg, rgba(13,15,18,0.2) 0%, rgba(13,15,18,0.55) 60%, rgba(13,15,18,0.85) 100%); pointer-events: none; }",
-
-        /* ---------- 字号阶梯（3 米观看） ---------- */
-        "[class*='text-[12px]'], [class*='text-\\[12px\\]'] { font-size: 17px !important; }",
-        "[class*='text-[14px]'], [class*='text-\\[14px\\]'] { font-size: 19px !important; }",
-        "[class*='text-[15px]'], [class*='text-\\[15px\\]'] { font-size: 21px !important; }",
-        "[class*='text-[16px]'], [class*='text-\\[16px\\]'] { font-size: 23px !important; }",
-        "[class*='text-[20px]'], [class*='text-\\[20px\\]'] { font-size: 28px !important; }",
-
-        /* ---------- TV_CARDS v2：站点自带语义类（真机 CDP 实测） ----------
-           .continue-card-root/.continue-poster-box  16:9 继续观看
-           .library-card-root/.library-poster-box    媒体库横卡
-           .card-root/.poster-box                    2:3 竖版海报 */
-        ".card-root, .library-card-root, .continue-card-root { transition: transform " + CFG.focusTransition + " ease, box-shadow " + CFG.focusTransition + " ease, filter .25s ease !important; will-change: transform; border-radius: 14px !important; }",
-        /* 竖版海报：放大到 2 倍（183x274 -> 380x570 视觉规格） */
-        ".card-root { width: 380px !important; margin: 0 " + (CFG.gapX / 2) + "px !important; }",
-        ".card-root .poster-box, .poster-box { width: 380px !important; height: 570px !important; }",
-        ".card-root .poster-box img, .poster-box img { width: 100% !important; height: 100% !important; object-fit: cover !important; border-radius: 12px !important; }",
-        /* 继续观看横卡：1.7 倍（333x187 -> 560x315） */
-        ".continue-card-root { width: 560px !important; margin: 0 " + (CFG.gapX / 2) + "px !important; }",
-        ".continue-poster-box { width: 560px !important; height: 315px !important; }",
-        ".continue-poster-box img { width: 100% !important; height: 100% !important; object-fit: cover !important; border-radius: 12px !important; }",
-        /* 媒体库横卡：2 倍（274x154 -> 560x315） */
-        ".library-card-root { width: 560px !important; margin: 0 " + (CFG.gapX / 2) + "px !important; }",
-        ".library-poster-box { width: 560px !important; height: 315px !important; }",
-        ".library-poster-box img { width: 100% !important; height: 100% !important; object-fit: cover !important; border-radius: 12px !important; }",
-        /* 标题字号随卡片放大 */
-        ".card-root [class*='text-'], .continue-card-root [class*='text-'], .library-card-root [class*='text-'] { font-size: 22px !important; }",
-
-        /* ---------- 详情页剧集：限定选择器 5 列横卡网格（不全局匹配 .grid） ---------- */
-        "[class*='episode-item'], [class*='episode-card'] { display: block !important; width: 100% !important; }",
-        "[class*='season'] [class*='grid'], [class*='episode'] ~ [class*='grid'] { grid-template-columns: repeat(5, 1fr) !important; gap: 28px !important; }",
-        /* 详情页顶部信息区加安全边距 */
-        "[class*='detail'], [class*='detail-header'] { padding-left: 96px !important; padding-right: 96px !important; }",
-
-        /* ---------- 滚动条隐藏 ---------- */
-        "::-webkit-scrollbar { display: none !important; width: 0 !important; }",
-
-        /* ---------- 焦点态：三件套（放大浮起 + 描边 + 投影） ---------- */
-        "." + HIGHLIGHT_CLASS + " { outline: 4px solid " + CFG.focusColor + " !important;" +
-        "outline-offset: 6px !important;" +
-        "border-radius: 14px !important;" +
-        "transform: scale(" + CFG.focusScale + ") translateY(-6px) !important;" +
-        "box-shadow: 0 20px 60px rgba(0,0,0,.6) !important;" +
-        "z-index: 10 !important;" +
-        "transition: transform " + CFG.focusTransition + " ease, box-shadow " + CFG.focusTransition + " ease !important; }",
-        /* 聚光灯：焦点存在时其余卡片压暗 */
-        "body[data-gtv-focus-active] a.no-underline:not(." + HIGHLIGHT_CLASS + ") { filter: brightness(" + CFG.focusDim + ") !important; }",
-        ".xgplayer-controls ." + HIGHLIGHT_CLASS + ", .xg-inner-controls ." + HIGHLIGHT_CLASS + " { transform: scale(1.45) !important; }",
-
-        /* ---------- 顶栏淡入淡出（配合 TV_NAV trap） ---------- */
-        "header { transition: opacity .2s ease !important; }"
-      ].join("\n");
-      (doc.head || doc.documentElement).appendChild(themeStyle);
-
-      /* 背景层：img backdrop + 渐变遮罩（一次性创建） */
-      if (!doc.getElementById("gtv-backdrop")) {
-        var bd = doc.createElement("img");
-        bd.id = "gtv-backdrop";
-        (doc.body || doc.documentElement).appendChild(bd);
-        var fade = doc.createElement("div");
-        fade.id = "gtv-backdrop-fade";
-        (doc.body || doc.documentElement).appendChild(fade);
-      }
-    }
-
-    /* 焦点变化时更新背景（供 setHighlight 调用） */
-    function updateBackdrop(el) {
-      var bd = doc.getElementById("gtv-backdrop");
-      if (!bd) return;
-      var img = el && (el.tagName === "IMG" ? el : el.querySelector("img"));
-      var src = img ? (img.currentSrc || img.src) : "";
-      if (!src) { bd.classList.remove("on"); return; }
-      if (bd.getAttribute("src") !== src) bd.setAttribute("src", src);
-      bd.classList.add("on");
-    }
-
-    function removeThemeStyle() {
-      var el = doc.getElementById("__fnos_tv_theme");
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-      var bd = doc.getElementById("gtv-backdrop");
-      if (bd && bd.parentNode) bd.parentNode.removeChild(bd);
-      var fade = doc.getElementById("gtv-backdrop-fade");
-      if (fade && fade.parentNode) fade.parentNode.removeChild(fade);
-      themeStyle = null;
-    }
-    ensureThemeStyle();
-
-    // ========================================================================
-    // TV_FOCUS_JS：焦点治理（P2）
-    // ========================================================================
-    var styleEl = null;
-    function ensureStyle() {
-      if (styleEl) return;
-      styleEl = doc.createElement("style");
-      styleEl.id = STYLE_ID;
-      styleEl.textContent = "." + HIGHLIGHT_CLASS + "{" +
-        "outline:" + cfg.outlineWidth + " solid " + cfg.highlightColor + "!important;" +
-        "outline-offset:" + cfg.outlineOffset + "!important;" +
-        "box-shadow:" + cfg.boxShadow + "!important;" +
-        "border-radius:8px!important;" +
-        "}";
-      (doc.head || doc.documentElement).appendChild(styleEl);
-    }
-    function removeStyle() {
-      if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
-      styleEl = null;
-    }
-
-    var zones = [], layers = [], activeLayer = null, activeZone = null, activeEl = null, lastNavTime = 0;
-    var observer = null, keyListener = null, keyUpListener = null;
-    var _seekKey = null, _seekTimer = null;
-    var elements = [];
-
-    function canNav() { return Date.now() - lastNavTime >= cfg.navThrottleMs; }
-    function markNav() { lastNavTime = Date.now(); }
-
-    function collectFocusables(container) {
-      var sel = "button, a, input, select, textarea, [tabindex], " +
-                '[role="button"], [role="link"], [role="checkbox"], [role="menuitem"], [role="tab"], [onclick]';
-      var list = [];
-      try {
-        var nodes = container.querySelectorAll(sel);
-        for (var i = 0; i < nodes.length; i++) {
-          var el = nodes[i];
-          if (isVisible(el)) list.push(el);
-        }
-      } catch (e) {}
-      return list;
-    }
-
-    // 元素过滤：视口排除、装饰性排除、父子去重
-    // 有文本/图片的元素不受尺寸限制；无内容的小元素才按 44px 过滤
-    function focusableFilter(el) {
-      var r = rect(el);
-      if (!r) return false;
-      if (r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) return false;
-      var hasContent = textOf(el).length > 0 || el.getAttribute("aria-label") || el.title;
-      var hasImg = el.querySelector("img") ||
-        (el.style && el.style.backgroundImage && el.style.backgroundImage !== "none");
-      if (!hasContent && !hasImg &&
-          el.tagName !== "INPUT" && el.tagName !== "BUTTON" &&
-          el.tagName !== "SELECT" && el.tagName !== "TEXTAREA") {
-        if (r.w < cfg.minFocusSize || r.h < cfg.minFocusSize) return false;
-      }
-      return true;
-    }
-
-    function collect() {
-      var list = [];
-      try {
-        var nodes = doc.querySelectorAll("button, a, input, select, textarea, [tabindex], [role='button'], [role='link'], [role='checkbox'], [role='menuitem'], [role='tab'], [onclick]");
-        for (var i = 0; i < nodes.length; i++) {
-          var el = nodes[i];
-          if (isVisible(el) && focusableFilter(el)) list.push(el);
-        }
-      } catch (e) {}
-      // 父子去重：只保留最外层可聚焦元素
-      var filtered = [];
-      for (var i = 0; i < list.length; i++) {
-        var outer = list[i];
-        var hasFocusableAncestor = false;
-        for (var j = 0; j < list.length; j++) {
-          if (i === j) continue;
-          if (list[j].contains(outer)) { hasFocusableAncestor = true; break; }
-        }
-        if (!hasFocusableAncestor) filtered.push(outer);
-      }
-      elements = filtered;
-      return filtered;
-    }
-
-    function sortByDirection(list, cur, dir) {
-      var cc = rect(cur);
-      var candidates = [];
-      for (var i = 0; i < list.length; i++) {
-        var el = list[i];
-        if (el === cur) continue;
-        var c = rect(el);
-        if (!c) continue;
-        var ok = false;
-        if (dir === "ArrowDown") ok = c.cy > cc.cy + 4;
-        if (dir === "ArrowUp") ok = c.cy < cc.cy - 4;
-        if (dir === "ArrowRight") ok = c.cx > cc.cx + 4;
-        if (dir === "ArrowLeft") ok = c.cx < cc.cx - 4;
-        if (!ok) continue;
-        // 网格导航：优先选同一行/列的最近元素，次选选距离最近的
-        var score;
-        if (dir === "ArrowDown" || dir === "ArrowUp") {
-          // 垂直方向：先按 cy 差距，再按 cx 差距
-          score = Math.abs(c.cy - cc.cy) * 100 + Math.abs(c.cx - cc.cx);
-        } else {
-          // 水平方向：先按 cx 差距，再按 cy 差距
-          score = Math.abs(c.cx - cc.cx) * 100 + Math.abs(c.cy - cc.cy);
-        }
-        candidates.push({ el: el, score: score });
-      }
-      candidates.sort(function (a, b) { return a.score - b.score; });
-      return candidates.length ? candidates[0].el : null;
-    }
-
-    /* ---- TV_NAV v2：行式导航 + header trap + 滚动补偿 ---- */
-    /* header 里的元素（搜索框/头像/设置）只有当焦点已经在 header 内才可达；
-       从内容区按上永远停在第一行，不会跳到搜索框。 */
-    function inHeader(el) {
-      /* 真机实测：飞牛影视顶栏不是 <header>，而是 div.relative.z-[2].h-[80px]；
-         匹配特征类 + 原生 header 双保险。 */
-      var n = el;
-      while (n && n !== doc.body) {
-        var tag = (n.tagName || "").toLowerCase();
-        if (tag === "header") return true;
-        var cls = n.className || "";
-        if (typeof cls === "string" &&
-            (cls.indexOf("top-bar") >= 0 ||
-             (cls.indexOf("h-[80px]") >= 0 && cls.indexOf("z-[2]") >= 0))) return true;
-        n = n.parentElement;
-      }
-      return false;
-    }
-    function rowTop(el) {
-      var r = rect(el);
-      return r ? r.cy : 0;
-    }
-    /* 把候选元素按「逻辑行」分组：cy 相差 < 120px 视为同一行 */
-    function buildRows() {
-      var rows = [];
-      var sorted = elements.slice().sort(function (a, b) { return rowTop(a) - rowTop(b); });
-      var lastCy = -1e9;
-      sorted.forEach(function (el) {
-        var cy = rowTop(el);
-        if (cy - lastCy > 120) { rows.push([]); }
-        rows[rows.length - 1].push(el);
-        lastCy = cy;
-      });
-      return rows;
-    }
-    function navigate(dir) {
-      if (!canNav()) return;
-      markNav();
-      ensureStyle();
-      collect();
-      if (elements.length === 0) return;
-      var cur = doc.activeElement;
-      if (!cur || cur === doc.body || elements.indexOf(cur) < 0) {
-        /* 初始焦点：跳过 header，落在内容区第一个元素 */
-        var skipHeader = elements.filter(function (e) { return !inHeader(e); });
-        cur = (skipHeader[0] || elements[0]);
-      }
-      var curInHeader = inHeader(cur);
-      var pool = elements;
-      if (curInHeader) {
-        /* 焦点在顶栏：任何方向键都直接回内容区 */
-        pool = elements.filter(function (e) { return !inHeader(e); });
-        cur = pool[0];
-        setHighlight(cur);
-        ensureVisible(cur);
-        return;
-      }
-      if (dir === "ArrowUp" || dir === "ArrowDown") {
-        /* 行式导航：上下只在内容元素间切行 */
-        pool = elements.filter(function (e) { return !inHeader(e); });
-      }
-      var next = sortByDirection(pool, cur, dir);
-      if (!next) {
-        /* 边界回绕（行内左右循环；上下到顶不动） */
-        if (dir === "ArrowLeft") next = pool[pool.length - 1];
-        else if (dir === "ArrowRight") next = pool[0];
-        else if (dir === "ArrowDown") next = pool[pool.length - 1];
-        else next = pool[0];
-        if (dir === "ArrowUp" && rowTop(next) > rowTop(cur)) next = null;  /* 第一行按上不动 */
-      }
-      if (next && next !== cur) setHighlight(next);
-      ensureVisible(next || cur);
-    }
-
-    function ensureVisible(el) {
-      if (!el) return;
-      var r = rect(el);
-      if (!r) return;
-      if (r.top < 100 || r.bottom > innerHeight - 100 || r.left < 40 || r.right > innerWidth - 40) {
-        /* 平滑滚动补偿：目标卡滚到「居中偏下 1/3」（tvOS 风格） */
-        try {
-          var scroller = el.scrollParent ? el.scrollParent() : null;
-          el.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
-        } catch (e) {}
-      }
-    }
-
-    function clearHighlight(el) {
-      if (!el) return;
-      el.classList.remove(HIGHLIGHT_CLASS);
-      try { el.style.outline = ""; el.style.outlineOffset = ""; el.style.boxShadow = ""; } catch (e) {}
-      try { el.removeAttribute(ACTIVE_DATA); } catch (e) {}
-    }
-    function setHighlight(el) {
-      if (activeEl && activeEl !== el) clearHighlight(activeEl);
-      activeEl = el;
-      if (!el || el === doc.body) {
-        try { doc.body.removeAttribute("data-gtv-focus-active"); } catch (e) {}
-        return;
-      }
-      el.classList.add(HIGHLIGHT_CLASS);
-      try { el.setAttribute(ACTIVE_DATA, "1"); } catch (e) {}
-      try { doc.body.setAttribute("data-gtv-focus-active", "1"); } catch (e) {}
-      try { updateBackdrop(el); } catch (e) {}
-      try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
-    }
-
-    function onKeyDown(e) {
-      // 直播应用（8765）整体让路：它有自己的电视式按键处理（上下=换台、
-      // 左=频道列表、右=设置、OK=暂停）。注入层的点播按键模型在这里
-      // 会 preventDefault 拦截方向键并抢占焦点，破坏直播的遥控体验。
-      if (/^(127\.0\.0\.1|localhost):(8765|8766|8767|8768)$/.test(location.host)) return;
-      // 焦点在输入框/文本域时：电视式字段导航。
-      // Down/Up = 下一/上一表单字段（登录页 用户名→密码，浏览器原生 Down 在
-      // 单行 input 里不做字段切换，遥控器必须有这个语义）。
-      // Left/Right/字符/Enter/Backspace 放行给浏览器原生行为。
-      var ae0 = doc.activeElement;
-      if (ae0 && (ae0.tagName === "INPUT" || ae0.tagName === "TEXTAREA" ||
-                  ae0.isContentEditable)) {
-        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-          var fields = [].slice.call(document.querySelectorAll(
-            "input,textarea,select")).filter(function(el){
-              return el.offsetWidth > 0 && el.type !== "hidden" &&
-                     el.type !== "checkbox" && el.type !== "radio" &&
-                     !el.disabled && !el.readOnly;});
-          if (fields.length > 1) {
-            var ci = fields.indexOf(ae0);
-            var ni = ci + (e.key === "ArrowDown" ? 1 : -1);
-            if (ni < 0) ni = fields.length - 1;
-            if (ni >= fields.length) ni = 0;
-            try { fields[ni].focus({preventScroll: false}); } catch (err) {}
-            try { fields[ni].scrollIntoView({block: "center"}); } catch (err) {}
-            e.preventDefault();
-          }
-          // 单字段表单：不拦（放行原生）
-        }
-        return;  // 其余按键放行（光标移动、输入、Enter 提交等）
-      }
-      var key = e.key;
-      if (key === "ArrowUp" || key === "ArrowDown" || key === "ArrowLeft" || key === "ArrowRight") {
-        // 播放页：上下键 = 唤出/隐藏控制条
-        var v = getVideo();
-        if (v && (key === "ArrowUp" || key === "ArrowDown")) {
-          togglePlayerControls();
-          e.preventDefault();
-          return;
-        }
-        // 播放页：左右键 = seek ±10秒（短按）；长按 >500ms 后每 200ms 连续 seek ±5秒
-        if (v && (key === "ArrowLeft" || key === "ArrowRight")) {
-          if (e.repeat) {
-            // 键盘自动重复：如果已在长按重复模式，忽略（由定时器处理）
-            e.preventDefault();
-            return;
-          }
-          var v = getVideo();
-          if (v) {
-            var delta = key === "ArrowLeft" ? -10 : 10;
-            v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + delta));
-          }
-          _seekKey = key;
-          // 500ms 后进入长按连续 seek 模式
-          _seekTimer = setTimeout(function () {
-            _seekTimer = setInterval(function () {
-              var vv = getVideo();
-              if (vv) {
-                var d = _seekKey === "ArrowLeft" ? -5 : 5;
-                vv.currentTime = Math.max(0, Math.min(vv.duration, vv.currentTime + d));
-                updatePlayerUI();
-              }
-            }, 200);
-          }, 500);
-          e.preventDefault();
-          return;
-        }
-        navigate(key);
-        e.preventDefault();
-        return;
-      }
-      if (key === "Enter") {
-        // 播放页：OK 键 = 暂停/继续 + 唤出/隐藏控制条
-        var v = getVideo();
-        if (v) {
-          v.paused ? v.play() : v.pause();
-          togglePlayerControls();
-          e.preventDefault();
-          return;
-        }
-        var act = doc.activeElement;
-        if (act && act !== doc.body && typeof act.click === "function") { act.click(); }
-        e.preventDefault();
-        return;
-      }
-      if (key === "Backspace") { e.preventDefault(); return; }
-    }
-    function onKeyUp(e) {
-      var key = e.key;
-      if (key === "ArrowLeft" || key === "ArrowRight") {
-        if (_seekKey === key) {
-          _seekKey = null;
-          if (_seekTimer) {
-            clearTimeout(_seekTimer);
-            clearInterval(_seekTimer);
-            _seekTimer = null;
-          }
-        }
-        e.preventDefault();
-      }
-    }
-    function installKeyListener() { doc.addEventListener("keydown", onKeyDown, true); doc.addEventListener("keyup", onKeyUp, true); }
-    function uninstallKeyListener() { doc.removeEventListener("keydown", onKeyDown, true); doc.removeEventListener("keyup", onKeyUp, true); }
-
-    function installObserver() {
-      observer = new MutationObserver(function (mutations) {
-        var changed = false;
-        for (var i = 0; i < mutations.length; i++) {
-          var m = mutations[i];
-          for (var j = 0; j < m.addedNodes.length; j++) {
-            var n = m.addedNodes[j];
-            if (n.nodeType !== 1) continue;
-            try {
-              if (n.matches && n.matches("button, a, input, [tabindex], [role='button'], [role='link'], [onclick]")) { changed = true; break; }
-              if (n.querySelectorAll && n.querySelectorAll("button, a, input, [tabindex], [role='button'], [role='link'], [onclick]").length > 0) { changed = true; break; }
-            } catch (e) {}
-          }
-          if (changed) break;
-        }
-        if (!changed) return;
-        if (activeEl && !doc.body.contains(activeEl)) {
-          activeEl = null;
-          var first = collect()[0];
-          if (first) setHighlight(first);
-        } else {
-          collect();
-        }
-      });
-      observer.observe(doc.documentElement, { childList: true, subtree: true });
-    }
-    function uninstallObserver() { if (observer) { observer.disconnect(); observer = null; } }
-
-    var _pushState_orig, _replaceState_orig;
-    // 注意：onRouteChange 必须是模块级函数。早期把它写在 installRouteListener
-    // 内部，uninstallRouteListener 在闭包外引用不到它，destroy() 时抛
-    // ReferenceError，导致 style/主题层/控制条全部残留（清理链中断）。
-    function onRouteChange() {
-      clearHighlight(activeEl); activeEl = null; elements = [];
-      setTimeout(function () { collect(); var first = elements[0]; if (first) setHighlight(first); }, 0);
-    }
-    function installRouteListener() {
-      _pushState_orig = window.history.pushState;
-      _replaceState_orig = window.history.replaceState;
-      window.history.pushState = function () { _pushState_orig.apply(window.history, arguments); onRouteChange(); };
-      window.history.replaceState = function () { _replaceState_orig.apply(window.history, arguments); onRouteChange(); };
-      window.addEventListener("popstate", onRouteChange);
-    }
-    function uninstallRouteListener() {
-      if (_pushState_orig) window.history.pushState = _pushState_orig;
-      if (_replaceState_orig) window.history.replaceState = _replaceState_orig;
-      window.removeEventListener("popstate", onRouteChange);
-    }
-
-    function bindZone(container, opts) {
-      opts = opts || {};
-      var z = {
-        id: opts.id || "zone-" + zones.length,
-        container: container,
-        itemSelector: opts.item || 'button, a, input, [tabindex], [role="button"], [role="link"]',
-        strategy: opts.strategy || "geometry",
-        columns: opts.columns || 1,
-        elements: null
-      };
-      zones.push(z);
-      if (!activeZone) activeZone = z;
-      return z;
-    }
-    function openLayer(id, opts) {
-      opts = opts || {};
-      var layer = { id: id, priority: opts.priority || 0, zones: [], saveLastFocused: opts.saveLastFocused !== false };
-      layers.push(layer);
-      layers.sort(function (a, b) { return b.priority - a.priority; });
-      activeLayer = layer;
-      return layer;
-    }
-    function closeLayer(id) {
-      for (var i = 0; i < layers.length; i++) {
-        if (layers[i].id === id) { layers.splice(i, 1); break; }
-      }
-      activeLayer = layers.length ? layers[0] : null;
-    }
-
-    // ========================================================================
-    // TV_PLAYER_JS：播放器层（P4）—— 自定义控制条 + 播放页状态机
-    // ========================================================================
-    var playerCtrl = null;
-    var playerState = "playing"; // playing | controls
-    var playerHideTimer = null;
-    var videoEl = null;
-
-    function getVideo() {
-      if (videoEl) return videoEl;
-      videoEl = doc.querySelector("video");
-      return videoEl;
-    }
-
-    function isPlayingPage() {
-      var v = getVideo();
-      if (!v) return false;
-      var r = rect(v);
-      return r && r.w >= innerWidth * 0.9 && r.h >= innerHeight * 0.9;
-    }
-
-    function createPlayerControls() {
-      if (playerCtrl) return playerCtrl;
-      playerCtrl = doc.createElement("div");
-      playerCtrl.id = "__fnos_tv_player_ctrls";
-      playerCtrl.innerHTML = [
-        '<div class="top">',
-        '  <button class="btn" data-act="back" aria-label="返回">←</button>',
-        '  <span class="title"></span>',
-        '</div>',
-        '<div class="bottom">',
-        '  <button class="btn" data-act="prev" aria-label="上一集">⏮</button>',
-        '  <button class="btn" data-act="toggle" aria-label="暂停/继续">▶</button>',
-        '  <button class="btn" data-act="next" aria-label="下一集">⏭</button>',
-        '  <div class="progress">',
-        '    <div class="bar"><div class="fill"></div></div>',
-        '  </div>',
-        '  <span class="time">00:00 / 00:00</span>',
-        '  <button class="btn" data-act="speed" aria-label="倍速">1.0x</button>',
-        '  <button class="btn" data-act="episodes" aria-label="选集">选集</button>',
-        '  <button class="btn" data-act="volume" aria-label="音量">🔊</button>',
-        '</div>'
-      ].join("");
-      playerCtrl.style.cssText = [
-        "position: fixed; bottom: 0; left: 0; right: 0; height: 80px;",
-        "background: rgba(0,0,0,0.85); color: #fff; z-index: 9999;",
-        "display: flex; flex-direction: column; align-items: center; justify-content: center;",
-        "font-size: 18px; pointer-events: auto; opacity: 1; transition: opacity .3s ease;"
-      ].join(";");
-      var btnStyle = "width:48px;height:48px;margin:0 8px;background:rgba(255,255,255,0.15);border:none;border-radius:8px;color:#fff;font-size:24px;cursor:pointer;";
-      playerCtrl.querySelectorAll("button.btn").forEach(function (b) { b.style.cssText = btnStyle; });
-      playerCtrl.querySelector(".top").style.cssText = "width:100%;display:flex;align-items:center;justify-content:space-between;padding:0 20px;box-sizing:border-box;";
-      playerCtrl.querySelector(".bottom").style.cssText = "width:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 20px;box-sizing:border-box;flex-wrap:wrap;";
-      playerCtrl.querySelector(".progress").style.cssText = "flex:1;height:12px;background:#333;border-radius:6px;margin:0 12px;position:relative;cursor:pointer;overflow:hidden;";
-      playerCtrl.querySelector(".bar").style.cssText = "width:100%;height:8px;background:#666;border-radius:4px;position:absolute;top:2px;left:0;";
-      playerCtrl.querySelector(".fill").style.cssText = "width:0%;height:100%;background:#4aa3ff;border-radius:4px;transition:width .2s;";
-      playerCtrl.querySelector(".time").style.cssText = "margin:0 12px;min-width:110px;text-align:center;";
-      doc.body.appendChild(playerCtrl);
-
-      playerCtrl.querySelectorAll("button.btn").forEach(function (b) {
-        b.addEventListener("click", function () {
-          var act = b.getAttribute("data-act");
-          var v = getVideo();
-          switch (act) {
-            case "back": window.history.back(); break;
-            case "toggle": if (v) { v.paused ? v.play() : v.pause(); } break;
-            case "prev": if (v) { v.currentTime = Math.max(0, v.currentTime - 10); } break;
-            case "next": if (v) { v.currentTime = Math.min(v.duration, v.currentTime + 10); } break;
-            case "speed": break;
-            case "episodes": break;
-            case "volume": if (v) { v.muted = !v.muted; } break;
-          }
-          updatePlayerUI();
-          resetPlayerHideTimer();
-        });
-      });
-      playerCtrl.querySelector(".progress").addEventListener("click", function (ev) {
-        var v = getVideo();
-        if (!v) return;
-        var r = playerCtrl.querySelector(".bar").getBoundingClientRect();
-        var pct = (ev.clientX - r.left) / r.width;
-        v.currentTime = Math.max(0, Math.min(v.duration, v.duration * pct));
-        updatePlayerUI();
-      });
-
-      return playerCtrl;
-    }
-
-    function showPlayerControls() {
-      if (!getVideo()) return;
-      createPlayerControls();
-      playerCtrl.style.opacity = "1";
-      playerState = "controls";
-      updatePlayerUI();
-      resetPlayerHideTimer();
-    }
-    function hidePlayerControls() {
-      if (playerCtrl) { playerCtrl.style.opacity = "0"; }
-      playerState = "playing";
-      if (playerHideTimer) { clearTimeout(playerHideTimer); playerHideTimer = null; }
-    }
-    function togglePlayerControls() {
-      if (playerState === "controls") hidePlayerControls();
-      else showPlayerControls();
-    }
-    function resetPlayerHideTimer() {
-      if (playerHideTimer) clearTimeout(playerHideTimer);
-      playerHideTimer = setTimeout(hidePlayerControls, 5000);
-    }
-    function updatePlayerUI() {
-      var v = getVideo();
-      if (!v || !playerCtrl) return;
-      var tEl = playerCtrl.querySelector(".time");
-      var fill = playerCtrl.querySelector(".fill");
-      var toggle = playerCtrl.querySelector('[data-act="toggle"]');
-      function fmt(t) {
-        t = Math.max(0, t);
-        var m = Math.floor(t / 60), s = Math.floor(t % 60);
-        return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
-      }
-      if (tEl) tEl.textContent = fmt(v.currentTime) + " / " + fmt(v.duration || 0);
-      if (fill && v.duration) fill.style.width = (v.currentTime / v.duration * 100) + "%";
-      if (toggle) toggle.textContent = v.paused ? "▶" : "⏸";
-    }
-
-    function initPlayerLayer() {
-      if (!isPlayingPage()) return;
-      var native = doc.querySelector(".xgplayer-controls, .xg-top-bar");
-      if (native) { native.style.opacity = "0"; native.style.pointerEvents = "none"; }
-      dbg("player layer initialized");
-    }
-
-    function destroyPlayer() {
-      if (playerCtrl && playerCtrl.parentNode) playerCtrl.parentNode.removeChild(playerCtrl);
-      playerCtrl = null; videoEl = null;
-      if (playerHideTimer) { clearTimeout(playerHideTimer); playerHideTimer = null; }
-    }
-
-    // ========================================================================
-    // 自毁
-    // ========================================================================
-    function destroy() {
-      clearHighlight(activeEl); activeEl = null; elements = [];
-      zones = []; layers = []; activeLayer = null; activeZone = null;
-      uninstallKeyListener(); uninstallObserver(); uninstallRouteListener();
-      removeStyle(); removeThemeStyle(); destroyPlayer();
-      try { delete window.__fnosTVInjected; } catch (e) { window.__fnosTVInjected = undefined; }
-      try { delete window.__fnosTV; } catch (e) { window.__fnosTV = undefined; }
-    }
-
-    // ========================================================================
-    // 公开 API
-    // ========================================================================
-    window.__fnosTV = {
-      version: VERSION,
-      focus: setHighlight,
-      refresh: collect,
-      navigate: navigate,
-      bindZone: bindZone,
-      openLayer: openLayer,
-      closeLayer: closeLayer,
-      destroy: destroy,
-      togglePlayer: togglePlayerControls,
-      enabled: true
-    };
-
-    // ========================================================================
-    // 初始化
-    // ========================================================================
-    function init() {
-      // 直播应用（8765）：只应用主题样式，跳过整套网页焦点系统（collect/
-      // keyListener/observer/播放器层）——直播页 player.js 自己管理焦点和按键，
-      // 注入层的点播焦点模型在这里会抢焦点、拦方向键、常驻 OSD。
-      if (/^(127\.0\.0\.1|localhost):8765$/.test(location.host)) {
-        try { ensureThemeStyle(); } catch (e) {}
-        return;
-      }
-      try { ensureThemeStyle(); } catch (e) { dbg("theme style failed", e); }
-      /* TV_NAV：注入瞬间就把站点塞进顶栏的焦点赶出来（不等 600ms） */
-      try {
-        if (document.activeElement && inHeader(document.activeElement)) {
-          document.activeElement.blur();
-        }
-      } catch (e) {}
-      try { collect(); } catch (e) { dbg("collect failed", e); }
-      try { installKeyListener(); } catch (e) { dbg("key listener failed", e); }
-      try { installObserver(); } catch (e) { dbg("observer failed", e); }
-      try { installRouteListener(); } catch (e) { dbg("route listener failed", e); }
-      try { initPlayerLayer(); } catch (e) { dbg("player layer failed", e); }
-
-      setTimeout(function () {
-        collect();
-        var el = doc.activeElement;
-        if (el && el !== doc.body && elements.indexOf(el) >= 0 && !inHeader(el)) {
-          setHighlight(el);
-        } else {
-          /* TV_NAV：初始焦点若被站点放进顶栏，先 blur，再落到内容区第一个卡片 */
-          if (el && inHeader(el)) { try { el.blur(); } catch (e) {} }
-          var content = elements.filter(function (e) { return !inHeader(e); });
-          var first = content[0] || elements[0];
-          if (first) setHighlight(first);
-        }
-      }, 600);
-    }
-
-
-    /* TV_NAV：焦点守卫——站点自己的代码（搜索自动聚焦等）会把焦点抢进 header；
-       只要用户当前高亮在内容卡片上，就把焦点拉回来。
-       直播应用（8765）不启用：它有自己的焦点管理（侧栏频道/设置行聚焦），
-       这里的"拉回高亮卡片"会把侧栏焦点抢走，导致遥控器上下移动几步就断。 */
-    if (/^(127\.0\.0\.1|localhost):(8765|8766|8767|8768)$/.test(location.host)) return;
-    setInterval(function () {
-      if (!activeEl || activeEl === doc.body) return;
-      var activeInHdr = document.activeElement && inHeader(document.activeElement);
-      var highlightInHdr = inHeader(activeEl);
-      if (activeInHdr && !highlightInHdr) {
-        /* 焦点被站点抢进顶栏：拉回高亮卡片 */
-        try { document.activeElement.blur(); } catch (e) {}
-        try { activeEl.focus({ preventScroll: true }); } catch (e) {}
-      } else if (!activeInHdr && !highlightInHdr &&
-                 document.activeElement !== activeEl &&
-                 typeof activeEl.focus === "function") {
-        try { activeEl.focus({ preventScroll: true }); } catch (e) {}
-      }
-    }, 1200);
-    // 页面卸载 / 隐藏时自毁
-    window.addEventListener("beforeunload", destroy);
-    window.addEventListener("pagehide", destroy);
-
-    if (doc.readyState === "loading") {
-      doc.addEventListener("DOMContentLoaded", function(){
-        setTimeout(init, 50);
-      });
-    } else {
-      setTimeout(init, 50);
-    }
-})();
-"""
-# TV 原生焦点层（tv_native.js）：海报+标题一体焦点单元，网格精确移动。
-# 播放器遥控层（tv_player_remote.js）：播放页状态机（Jellyfin/Netflix 交互模型）。
-# 独立文件便于维护；注入时拼在 TV_INJECT_JS 之后。
 def _read_tv_asset(name):
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name),
@@ -1743,17 +893,37 @@ def _read_tv_asset(name):
             return _fh.read()
     except OSError:
         return ""
-# tv_inject.js：磁盘文件优先（改完 cp 到部署目录即生效，无需重生成 py）；
-# 磁盘缺失（如老安装包）时回退到下面内嵌的副本。
-_disk_inject = _read_tv_asset("tv_inject.js")
-if _disk_inject.strip():
-    TV_INJECT_JS = _disk_inject
-TV_NATIVE_JS = _read_tv_asset("tv_native.js")
-TV_PLAYER_REMOTE_JS = _read_tv_asset("tv_player_remote.js")
-TV_LOGIN_HELPER_JS = _read_tv_asset("tv_login_helper.js")
-TV_INJECT_JS = (TV_INJECT_JS + chr(10) + TV_NATIVE_JS + chr(10)
-                + TV_PLAYER_REMOTE_JS + chr(10) + TV_LOGIN_HELPER_JS)
 
+
+# 注入脚本只有磁盘文件一份（app/server/tv_inject.js，随包部署到
+# /usr/local/bin/tv_inject.js）。以前这里内嵌一整份、靠 tools/sync_tv_inject.py
+# 手工同步，抄漏过多次（审计 #9）。现在内嵌副本已删：磁盘上缺文件时
+# 记错误并**不注入**，而不是拿一份可能过期的副本顶上。
+TV_INJECT_JS = ""
+_inject_src = _read_tv_asset("tv_inject.js")
+if _inject_src.strip():
+    TV_INJECT_JS = (_inject_src + chr(10)
+                    + _read_tv_asset("tv_native.js") + chr(10)
+                    + _read_tv_asset("tv_player_remote.js") + chr(10)
+                    + _read_tv_asset("tv_login_helper.js"))
+
+
+def inject_js():
+    """注入文本：先给 JS 一份端口名单，再拼脚本本身。
+
+    JS 里不再写端口字面量（audit 第 2 条）——本机后端、面板的端口都从
+    fntv_contracts.ports 来，这里转成 JSON 交给 window.__FNTV_PORTS。
+    """
+    if not TV_INJECT_JS:
+        return ""
+    # 端口与站点表各一份：端口给「让路」判断，站点表给「要不要注入/接管按键」。
+    # 两者都来自 fntv_contracts，JS 端不再自己写端口或路径名单。
+    cfg = json.dumps({"noInject": list(C_PORTS.NO_INJECT),
+                      "ownRemote": list(C_PORTS.OWN_REMOTE),
+                      "live": C_PORTS.LIVE,
+                      "sites": C_NAV.payload()["sites"]},
+                     ensure_ascii=False)
+    return "window.__FNTV_PORTS = %s;\n%s" % (cfg, TV_INJECT_JS)
 # 光鸭云盘（127.0.0.1:8767）登录页：二维码必须**有人点一下**「获取登录二维码」
 # 才会生成，而电视上光标是隐藏的、遥控器没有指针 —— 于是永远停在
 # 「点击右侧刷新 获取登录二维码」，用户看到的就是「打不开」。
@@ -1788,8 +958,13 @@ GUANGYA_AUTOLOGIN_JS = r"""(function(){
 
 
 def is_guangya_url(url):
-    """这个 URL 是不是光鸭云盘的反代地址（只有它需要自动点「获取登录二维码」）。"""
-    return "127.0.0.1:8767" in (url or "")
+    """这个 URL 是不是光鸭（反代地址或官方站点）。
+
+    判定收在契约包 nav 的站点表里（架构第 5 项：站点特判只留一处），
+    这里只是薄封装，免得改掉全部调用点。
+    """
+    site = C_NAV.choose(url)
+    return bool(site and site.id in ("guangya", "guangya-local"))
 
 
 # 光鸭云盘：登录成功但页面停在二维码界面 —— 应用自身的 busy 竞态。
@@ -1862,7 +1037,8 @@ def _is_legacy_live_url(url):
     u = (url or "").strip()
     if not u:
         return False
-    return ("127.0.0.1:8765" in u) or ("localhost:8765" in u)
+    live = str(C_PORTS.LIVE)
+    return ("127.0.0.1:%s" % live in u) or ("localhost:%s" % live in u)
 
 
 TV_CONF_CANDIDATES = ("/var/apps/fnos-desktop/etc/tv_apps.json",
@@ -2159,22 +1335,20 @@ def detect_nas_url(conf_url="", candidates=None, probe=_probe_tcp):
 # 本地后端（按需启动）：电视桌面空闲时不常驻，省 ~70MB 内存。
 # port -> (目录, 入口文件)
 LOCAL_BACKENDS = {
-    8765: ("/usr/local/bin/fnos-tv-live", "server.py"),
-    8766: ("/usr/local/bin/fnos-tv-album", "server.py"),
-    8767: ("/usr/local/bin/fnos-tv-guangya", "server.py"),
-    8768: ("/usr/local/bin/fnos-tv-files", "server.py"),
+    C_PORTS.LIVE: ("/usr/local/bin/fnos-tv-live", "server.py"),
+    C_PORTS.ALBUM: ("/usr/local/bin/fnos-tv-album", "server.py"),
+    C_PORTS.GUANGYA: ("/usr/local/bin/fnos-tv-guangya", "server.py"),
+    C_PORTS.FILES: ("/usr/local/bin/fnos-tv-files", "server.py"),
 }
 # 壳型后端：端口在听不等于上游活着。光鸭云盘这类应用由应用中心托管、入口走本机
 # 反代，应用被停了以后反代照样 listen，只是回 503 —— 只看 port_open 会以为一切
 # 正常，然后把 503 文本页直接铺给用户（真机 2026-12-08「光鸭启动不了」）。
 # 这里按端口登记「这个壳背后是哪个应用中心的包」，磁贴打开前探一次健康状态，
 # 5xx 就请面板把上游拉起来。以后别的 socket 型应用照这个表加一行即可，不用改逻辑。
-LOCAL_BACKENDS_UPSTREAM = {
-    8767: "guangyapan-tv",
-}
+LOCAL_BACKENDS_UPSTREAM = dict(C_APPS.LOCAL_PORT_PKGS)
 UPSTREAM_PROBE_TIMEOUT = 1.5
 UPSTREAM_START_WAIT = 30
-PANEL_BASE = "http://127.0.0.1:18620"
+PANEL_BASE = C_PORTS.PANEL_URL
 
 BACKEND_IDLE_STOP_SEC = int(os.environ.get("FNOS_TV_BACKEND_IDLE_SEC") or 300)
 
@@ -2187,14 +1361,50 @@ def port_open(port, timeout=0.2):
         return False
 
 
+def _user_systemctl(*args, timeout=15):
+    """在桌面会话里调 `systemctl --user`（会话内的服务都是用户单元）。
+
+    会话里 XDG_RUNTIME_DIR 一般已由 PAM 设好；从面板、遥控代理、手机链路
+    进来时可能没有，这里按 uid 兜一下，免得 systemctl 找不到 user manager
+    直接报 "Failed to connect to bus"。返回 (rc, 输出)。
+    """
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    try:
+        proc = subprocess.run(["systemctl", "--user"] + [str(a) for a in args],
+                              env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=timeout)
+        return proc.returncode, (proc.stdout or b"").decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, repr(exc)
+
+
+def side_unit_name(port):
+    """端口 → 用户单元名。目录名去掉 fnos-tv- 前缀就是单元实例名。"""
+    spec = LOCAL_BACKENDS.get(int(port or 0))
+    if not spec:
+        return ""
+    name = spec[0].rstrip("/").rsplit("/", 1)[-1]
+    return "fntv-side@%s.service" % name.replace("fnos-tv-", "")
+
+
+def _unit_active(unit):
+    rc, _ = _user_systemctl("is-active", "--quiet", unit)
+    return rc == 0
+
+
 def backend_pids_on(port):
-    """反查正在监听 127.0.0.1:port 的进程 pid。
+    """（保留）反查正在监听 127.0.0.1:port 的进程 pid。
+
+    2.7.83 后端的生命周期归 systemd，回收只发 stop，不再需要反查 pid；
+    这个函数留着给诊断脚本用（面板「环境状态」查端口被谁占着时仍有用），
+    业务路径上不要再调它。
 
     为什么不用 `ss -ltnp`：电视桌面以会话用户身份运行，`-p` 只显示自己名下
-    的进程，可一旦后端是 root 或别的用户起的就看不出 pid，而这里恰恰要靠
-    pid 才能回收。所以直接读 /proc/net/tcp{,6} 拿 socket inode，再扫
-    /proc/<pid>/fd 找 socket:[inode]——只需要「能读自己的 /proc」，不依赖
-    任何权限提升。读不到（进程属于别人）就返回空列表，调用方按「没找到」处理。
+    的进程，可一旦后端是 root 或别的用户起的就看不出 pid。所以直接读
+    /proc/net/tcp{,6} 拿 socket inode，再扫 /proc/<pid>/fd 找 socket:[inode]
+    ——只需要「能读自己的 /proc」，不依赖任何权限提升。读不到（进程属于
+    别人）就返回空列表，调用方按「没找到」处理。
     """
     inodes = set()
     for name in ("/proc/net/tcp", "/proc/net/tcp6"):
@@ -2240,35 +1450,6 @@ def backend_pids_on(port):
     return pids
 
 
-def is_own_backend(pid, appdir, script):
-    """pid 是不是这个后端的进程——端口可能被别的程序占着，不能见谁杀谁。
-
-    判据：/proc/<pid>/cmdline 里有一个实参（走 realpath 归一后）等于
-    <appdir>/<script>。用 realpath 是因为软链/相对路径都可能出现在 argv 里。
-    """
-    want = os.path.join(appdir, script)
-    try:
-        want_real = os.path.realpath(want)
-    except OSError:
-        want_real = want
-    try:
-        with open("/proc/%d/cmdline" % int(pid), "rb") as fh:
-            raw = fh.read()
-    except OSError:
-        return False
-    for piece in raw.split(b"\0"):
-        if not piece:
-            continue
-        arg = piece.decode("utf-8", "replace")
-        if arg == want or arg == want_real:
-            return True
-        if script and arg.endswith(os.sep + script):
-            try:
-                if os.path.realpath(arg) == want_real:
-                    return True
-            except OSError:
-                continue
-    return False
 
 
 # ------------------------------------------------------------ 原生应用收尸
@@ -4900,30 +4081,17 @@ class MainWindow(QMainWindow):
                       % self._voice_server.errorString(), flush=True)
         except Exception as exc:
             print("[tv] 语音触发 socket 初始化失败：%r" % (exc,), flush=True)
-        # 唤醒词：常驻子进程，独立麦克风与独立识别器。挂了自动重来，
-        # 面板关掉唤醒词时它自己会空转等待，不需要重启桌面。
-        # 审计 FNTV-10（2026-12-10）：重来要有节流。以前无条件 5 秒一次，
-        # 依赖缺失/模型坏掉时会变成「崩溃→5 秒→再崩」的死循环，每次都要
-        # 起解释器、出日志。现在连续快速退出会指数退避，5 次后熔断停掉，
-        # 等面板改语音配置或按语音键再试。
-        self._wake_proc = None
-        self._wake_fails = 0
-        self._wake_giveup = False
-        self._wake_started_at = 0.0
-        self._wake_restart = QTimer(self)
-        self._wake_restart.setSingleShot(True)
-        self._wake_restart.timeout.connect(self._wake_launch)
+        # 语音的两个常驻服务（唤醒词 / 常驻识别）现在是 systemd 用户单元：
+        #   fntv-voice@wake  —— 唤醒监听，独立麦克风与独立识别器
+        #   fntv-voice@asr   —— 模型常驻，语音键不再等加载
+        # 崩溃重启、连续失败熔断、单实例都在单元里（Restart=on-failure +
+        # StartLimitBurst），启动器只发 start，不再自己守 QProcess 和退避定时器。
+        self._voice_units_ok = self._voice_units_ready()
+        self._voice_launch_note = None
         self._wake_launch()
 
         # 常驻识别服务：桌面起来就预热模型。语音键按下时它已经在监听，
-        # 识别只付解码的钱，不再每次重载 66MB 模型。
-        self._asr_proc = None
-        self._asr_fails = 0
-        self._asr_giveup = False
-        self._asr_started_at = 0.0
-        self._asr_restart = QTimer(self)
-        self._asr_restart.setSingleShot(True)
-        self._asr_restart.timeout.connect(self._asr_launch)
+        # 识别只付解码的钱，不再每次重载模型。
         self._asr_launch()
 
         # 手机遥控器控制口：req 一行 JSON，回一行 JSON。
@@ -7492,7 +6660,7 @@ class MainWindow(QMainWindow):
             headers.update(local_auth.headers())
         except Exception:                              # noqa: BLE001
             pass
-        req = urllib.request.Request(PANEL_BASE + "/api/app-start", data=data,
+        req = urllib.request.Request(PANEL_BASE + C_API.P_APP_START, data=data,
                                      headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
@@ -7526,26 +6694,28 @@ class MainWindow(QMainWindow):
         return False
 
     def _ensure_backend(self, port):
-        """按需拉起本地后端（直播/相册/光鸭反代），已监听就直接复用。"""
-        spec = LOCAL_BACKENDS.get(int(port or 0))
-        if not spec or port_open(port):
+        """按需拉起本地后端（直播/相册/光鸭反代/文件管理）。
+
+        2.7.83 起后端是 systemd 用户单元 fntv-side@<name>：这里只发一条
+        `systemctl --user start`，进程归属、崩溃重启、退出收尸都由 systemd
+        负责；启动器不再 Popen、也不再自持 Popen 句柄去「管内存」。
+        端口就绪仍由自己等——systemd 说「started」不等于 port 已在 listen，
+        调用方（磁贴加载）要的是「能连上」。
+        """
+        unit = side_unit_name(port)
+        if not unit:
             return True
-        if not hasattr(self, "_spawned_backends"):
-            self._spawned_backends = {}
-        directory, entry = spec
-        script = os.path.join(directory, entry)
-        if not os.path.isfile(script):
-            print("[tv] 后端入口缺失：%s" % script, flush=True)
+        if port_open(port):
+            return True
+        spec = LOCAL_BACKENDS[int(port)]
+        if not os.path.isfile(os.path.join(spec[0], spec[1])):
+            print("[tv] 后端入口缺失：%s" % os.path.join(spec[0], spec[1]), flush=True)
             return False
-        try:
-            proc = subprocess.Popen(
-                [sys.executable, script], cwd=directory,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True)
-            self._spawned_backends[int(port)] = proc
-            print("[tv] 按需启动后端 :%d (pid=%d)" % (port, proc.pid), flush=True)
-        except OSError as exc:
-            print("[tv] 启动后端 :%d 失败：%r" % (port, exc), flush=True)
+        # reset-failed：上次崩过留下的 failed 状态会挡住 start 的语义判断，
+        # 但 start 本身仍然可用；这里清一下，日志里就是干净的 active。
+        rc, out = _user_systemctl("start", unit)
+        print("[tv] 按需启动 %s rc=%d %s" % (unit, rc, out[:200]), flush=True)
+        if rc != 0:
             return False
         deadline = time.time() + 6.0
         while time.time() < deadline:
@@ -7559,58 +6729,21 @@ class MainWindow(QMainWindow):
     def _stop_backends(self, force=False):
         """首页闲置时回收按需后端，把内存还给系统。
 
-        两类进程都要收：
-        1. 启动器自己 Popen 的（登记在 _spawned_backends，有 Popen 句柄）；
-        2. **别人拉起的**——原生直播/相册为了「不重等后端启动」会自己
-           `Popen(..., start_new_session=True)` 拉后端（见 live_native.ensure_backend），
-           那种进程不归启动器管、句柄也没有，一旦拉起它的前台进程退出，
-           它就是 ppid=1 的孤儿，能活一整晚（实测 8765 的后端跑了 1h23m / 22MB，
-           而这里一次都没回收过）。所以按端口反查兜底，命令行走 is_own_backend
-           校验，端口被别的程序占着时绝不动手。
+        以前要「杀自己的 Popen + 按端口反查别人的进程」两套逻辑，因为后端
+        可能被原生直播/相册自己 Popen 出来、也可能是上一次会话留下的孤儿。
+        现在所有后端都是单元，`systemctl --user stop` 一次就是全部：
+        SIGTERM → TimeoutStopSec=10 兜底 SIGKILL（见 fntv-side@.service）。
+        反查 pid 的那套（backend_pids_on / is_own_backend）不再是业务路径。
         """
-        procs = getattr(self, "_spawned_backends", {}) or {}
-        ports = list(LOCAL_BACKENDS)
-        for p in list(procs):
-            if p not in ports:
-                ports.append(p)
-        for port in ports:
-            spec = LOCAL_BACKENDS.get(port)
-            proc = procs.get(port)
-            killed_pid = None
-            try:
-                if proc is not None and proc.poll() is None:
-                    killed_pid = proc.pid
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    print("[tv] 回收后端 :%d（启动器拉起）" % port, flush=True)
-            except OSError:
-                pass
-            procs.pop(port, None)
-            if not spec:
+        for port in sorted(LOCAL_BACKENDS):
+            unit = side_unit_name(port)
+            if not unit:
                 continue
-            # 兜底：反查端口监听者，只杀「确实是这个后端」的进程。
-            for pid in backend_pids_on(port):
-                if pid == killed_pid:
-                    continue
-                if not is_own_backend(pid, spec[0], spec[1]):
-                    continue
-                try:
-                    os.kill(pid, 15)                     # SIGTERM
-                    deadline = time.time() + 2.0
-                    while time.time() < deadline:
-                        if not backend_pids_on(port):
-                            break
-                        time.sleep(0.1)
-                    if backend_pids_on(port):
-                        os.kill(pid, 9)                  # SIGKILL 兜底
-                    print("[tv] 回收后端 :%d（按端口找到 pid=%d）" % (port, pid),
-                          flush=True)
-                except OSError:
-                    pass
-        self._spawned_backends = procs
+            if not port_open(port) and not _unit_active(unit):
+                continue                     # 没在跑就别发无意义的 stop
+            rc, out = _user_systemctl("stop", unit)
+            print("[tv] 回收后端 %s rc=%d %s" % (unit, rc, out[:120]), flush=True)
+
 
     def _backend_idle_tick(self):
         """定时器：首页停留超过阈值就回收后端。"""
@@ -8323,12 +7456,12 @@ class MainWindow(QMainWindow):
                 "/app/www/tv/" in path
                 or path.startswith("/tv/")
                 or "/tv/" in path
-                or (host == "127.0.0.1" and port == 8765)
+                or (host == "127.0.0.1" and port == C_PORTS.LIVE)
             )
         except AttributeError:
             return False
 
-    TV_LOCAL_APP_PORTS = (8766, 8767, 8768)   # 8766 相册 / 8767 光鸭 / 8768 文件管理
+    TV_LOCAL_APP_PORTS = (C_PORTS.ALBUM, C_PORTS.GUANGYA, C_PORTS.FILES)  # 相册 / 光鸭 / 文件管理
 
     def _is_tv_album_page(self, url):
         """是否为本地自建应用页（127.0.0.1:8766 / 8767）。
@@ -8347,7 +7480,7 @@ class MainWindow(QMainWindow):
     def _album_url_is_album(self, url):
         """8766 = 相册（返回键要先问页面），8767 = 其它本地应用（直接回主页）。"""
         try:
-            return url.isValid() and url.port() == 8766
+            return url.isValid() and url.port() == C_PORTS.ALBUM
         except AttributeError:
             return False
 
@@ -8389,7 +7522,7 @@ class MainWindow(QMainWindow):
         # 焦点会被悄悄挪走，下一次按方向键就"从第一个磁贴重新开始"（真机 2026-12-04）。
         if self.page_name() == "web":
             self.web.setFocus()
-        self.web.page().runJavaScript(TV_INJECT_JS, 0, lambda res: None)
+        self.web.page().runJavaScript(inject_js(), 0, lambda res: None)
         # 光鸭云盘的登录页只有「点一下」才会出二维码，而电视没有鼠标指针：
         # 这一句就是替用户点那一下（已登录/已有二维码时它自己什么都不做）。
         try:
@@ -8671,115 +7804,108 @@ class MainWindow(QMainWindow):
         self._voice_overlay.show_state(title, detail, hint or
                                        "按 OK 结束 · 按返回取消", tone, level)
 
+    def _voice_units_ready(self):
+        """语音单元装没装：没装就明说（不要在真机上表现成「语音键没反应」）。"""
+        rc, out = _user_systemctl("list-unit-files", "fntv-voice@.service",
+                                  timeout=5)
+        if rc != 0 or "fntv-voice@" not in out:
+            print("[tv] 语音单元 fntv-voice@.service 未安装：%s"
+                  % (out.strip()[:200] or rc), flush=True)
+            return False
+        return True
+
     def _wake_launch(self):
-        """拉起唤醒监听进程；退出后按退避重试，连续崩 5 次就停手。"""
+        """起唤醒监听：交给 fntv-voice@wake 单元。
+
+        systemd 保证「一个实例」和「挂了重来」（Restart=on-failure，
+        连续快速失败由 StartLimitBurst 熔断），启动器这边的重复实例检查、
+        退避定时器、熔断标志随之全部退场。
+        """
         if not os.path.isfile(WAKE_SCRIPT):
             print("[tv] 唤醒词模块未安装：%s" % WAKE_SCRIPT, flush=True)
             return
-        # 审计 FNTV-10：缺了这道重复实例检查，异常路径（面板改配置、定时器
-        # 与手动重启撞在一起）会叠出两个唤醒进程，两个一起抢麦克风。
-        if (self._wake_proc is not None
-                and self._wake_proc.state() != QProcess.ProcessState.NotRunning):
+        if not getattr(self, "_voice_units_ok", True):
             return
-        _rotate_quiet(WAKE_LOG)
-        proc = QProcess(self)
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
-        proc.finished.connect(self._wake_finished)
-        # 输出写文件：启动器自己的通道不读，留着方便排查（也避免管道写满卡死）
-        try:
-            proc.setStandardOutputFile(WAKE_LOG, QProcess.OpenMode.Append)
-            proc.setStandardErrorFile(WAKE_LOG, QProcess.OpenMode.Append)
-        except Exception:
-            pass
-        self._wake_proc = proc
-        self._wake_started_at = time.time()
-        proc.start(sys.executable or "/usr/bin/python3", [WAKE_SCRIPT])
-        print("[tv] 唤醒词监听已启动", flush=True)
-
-    def _wake_finished(self, *_):
-        self._wake_proc = None
-        self._svc_finished("wake")
-
-    def _svc_finished(self, which):
-        """常驻子服务退出后的统一处理：计失败、退避、熔断（FNTV-10）。"""
-        if which == "wake":
-            lived = time.time() - (self._wake_started_at or 0)
-            started = self._wake_started_at
-            fails_attr, giveup_attr = "_wake_fails", "_wake_giveup"
-            timer, name = self._wake_restart, "唤醒词监听"
-        else:
-            lived = time.time() - (self._asr_started_at or 0)
-            started = self._asr_started_at
-            fails_attr, giveup_attr = "_asr_fails", "_asr_giveup"
-            timer, name = self._asr_restart, "识别服务"
-        if not started:
-            return                              # 从没起来过（脚本缺失）就别转了
-        if lived < SERVICE_QUICK_EXIT:
-            fails = getattr(self, fails_attr) + 1
-            setattr(self, fails_attr, fails)
-        else:
-            fails = 0
-            setattr(self, fails_attr, 0)
-            print("[tv] %s 正常退出（跑了 %.1fs），5 秒后重来" % (name, lived),
-                  flush=True)
-        if fails >= SERVICE_MAX_FAILS:
-            if not getattr(self, giveup_attr):
-                setattr(self, giveup_attr, True)
-                print("[tv] !!! %s 连续快速退出 %d 次，已熔断不再重启："
-                      "多半是依赖缺失或模型坏了。改一次面板「语音」配置"
-                      "（或按语音键）会重新尝试。" % (name, fails), flush=True)
+        unit = "fntv-voice@wake.service"
+        if _unit_active(unit):
             return
-        delay = min(SERVICE_BACKOFF_MIN * (2 ** max(0, fails - 1)),
-                    SERVICE_BACKOFF_MAX) if fails else SERVICE_BACKOFF_MIN
-        if not timer.isActive():
-            timer.start(delay)
-        print("[tv] %s 退出（跑了 %.1fs，连续失败 %d 次），%d 秒后重试"
-              % (name, lived, fails, int(delay / 1000)), flush=True)
+        _rotate_quiet(WAKE_LOG)          # 单元的输出 append 到这个文件
+        # 上一次会话可能把单元撞成 failed（StartLimit 熔断）；桌面重启本身
+        # 就是「再来一次」的逃生口，所以先清掉失败计数。
+        _user_systemctl("reset-failed", unit)
+        rc, out = _user_systemctl("start", unit)
+        print("[tv] 唤醒词监听 start %s rc=%d %s" % (unit, rc, out[:160]), flush=True)
 
     def _svc_state(self, which):
-        """给控制口看的子服务状态：跑没跑、失败几次、是不是已经熔断。"""
-        if which == "wake":
-            proc = self._wake_proc
-            return {"running": bool(proc) and proc.state() != QProcess.ProcessState.NotRunning,
-                    "fails": getattr(self, "_wake_fails", 0),
-                    "giveup": getattr(self, "_wake_giveup", False)}
-        proc = self._asr_proc
-        return {"running": bool(proc) and proc.state() != QProcess.ProcessState.NotRunning,
-                "fails": getattr(self, "_asr_fails", 0),
-                "giveup": getattr(self, "_asr_giveup", False)}
+        """给控制口看的子服务状态：由 systemd 报，结果缓存 5 秒。
+
+        控制口是同步应答的，每条请求都去 fork 一个 systemctl 会拖慢遥控器；
+        而语音服务的状态变化以秒计，5 秒的旧值完全够用。
+        """
+        unit = "fntv-voice@%s.service" % which
+        now = time.time()
+        cache = getattr(self, "_svc_state_cache", None)
+        if cache is None:
+            cache = self._svc_state_cache = {}
+        hit = cache.get(which)
+        if hit and now - hit[0] < 5.0:
+            return dict(hit[1])
+        rc, out = _user_systemctl("is-active", unit, timeout=2)
+        state = out.splitlines()[0].strip() if out.strip() else "unknown"
+        info = {"running": rc == 0 and state == "active",
+                "state": state, "unit": unit}
+        cache[which] = (now, info)
+        return dict(info)
 
     def _svc_restart(self, which="all"):
-        """从面板/语音键恢复：清掉熔断计数再起一次（FNTV-10 的逃生口）。"""
-        if which in ("all", "wake"):
-            self._wake_fails = 0
-            self._wake_giveup = False
-            self._wake_restart.stop()
-            self._wake_stop()
-            self._wake_launch()
-        if which in ("all", "asr"):
-            self._asr_fails = 0
-            self._asr_giveup = False
-            self._asr_restart.stop()
-            self._asr_stop()
-            self._asr_launch()
+        """从面板/语音键恢复：restart 单元（systemd 自带状态重置）。"""
+        names = ("wake", "asr") if which in ("all", None) else (which,)
+        for name in names:
+            unit = "fntv-voice@%s.service" % name
+            _user_systemctl("reset-failed", unit)   # 熔断后要 restart 得先清状态
+            rc, out = _user_systemctl("restart", unit, timeout=20)
+            print("[tv] 重启 %s rc=%d %s" % (unit, rc, out[:160]), flush=True)
+        if hasattr(self, "_svc_state_cache"):
+            self._svc_state_cache.clear()
 
     def _wake_stop(self):
-        proc, self._wake_proc = self._wake_proc, None
-        self._wake_restart.stop()
-        if proc is None:
+        if not getattr(self, "_voice_units_ok", True):
             return
-        try:
-            proc.finished.disconnect()
-        except (TypeError, RuntimeError):
-            pass
-        try:
-            proc.terminate()
-            if not proc.waitForFinished(1500):
-                proc.kill()
-        except RuntimeError:
-            pass
+        _user_systemctl("stop", "fntv-voice@wake.service", timeout=5)
 
-    # ---- 常驻识别服务（模型常驻，语音键不再等加载）
+
+    def _asr_launch(self):
+        """起常驻识别服务：交给 fntv-voice@asr 单元（--parent 0，随会话走）。
+
+        单实例与崩溃重启归 systemd；启动器只负责「该在的时候让它起来」。
+        上一版会话可能留着同 socket 的旧进程（那时候还没有单元），先请它退，
+        保证同一时刻只有一个主人。
+        """
+        if not os.path.isfile(ASR_SERVER):
+            print("[tv] 常驻识别服务未安装：%s" % ASR_SERVER, flush=True)
+            return
+        if not getattr(self, "_voice_units_ok", True):
+            return
+        unit = "fntv-voice@asr.service"
+        if _unit_active(unit):
+            return
+        self._asr_evict()
+        _rotate_quiet(ASR_OUT_LOG)       # 单元的输出 append 到这个文件
+        _user_systemctl("reset-failed", unit)
+        rc, out = _user_systemctl("start", unit)
+        print("[tv] 常驻识别服务 start %s rc=%d %s"
+              % (unit, rc, out[:160]), flush=True)
+
+    def _asr_ensure(self):
+        """按语音键时兜底：服务不在就拉起（start 只等单元激活，几十毫秒）。"""
+        unit = "fntv-voice@asr.service"
+        if _unit_active(unit):
+            return
+        if self._asr_live(0.2):
+            return
+        _user_systemctl("reset-failed", unit)   # 用户主动按了语音键 = 逃生口
+        self._asr_launch()
+
     def _asr_ping(self, timeout=0.4):
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -8813,62 +7939,8 @@ class MainWindow(QMainWindow):
                 return
             time.sleep(0.2)
 
-    def _asr_launch(self):
-        if not os.path.isfile(ASR_SERVER):
-            print("[tv] 常驻识别服务未安装：%s" % ASR_SERVER, flush=True)
-            return
-        if self._asr_proc is not None:
-            return
-        if self._asr_live():
-            return
-        self._asr_evict()
-        proc = QProcess(self)
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
-        proc.finished.connect(self._asr_finished)
-        # 输出直接丢 /dev/null：服务自己往 /tmp/fnos-tv-asr-<uid>.log 记。
-        # setStandardOutputFile 在真机上没建出文件（管道没人读，会攒满卡死），
-        # /dev/null 是唯一不会出岔子的去处。
-        try:
-            proc.setStandardOutputFile(os.devnull)
-            proc.setStandardErrorFile(os.devnull)
-        except Exception:
-            pass
-        self._asr_proc = proc
-        self._asr_started_at = time.time()
-        proc.start(sys.executable or "/usr/bin/python3",
-                   [ASR_SERVER, "--socket", ASR_SOCKET, "--parent", str(os.getpid())])
-        print("[tv] 常驻识别服务已启动", flush=True)
-
-    def _asr_finished(self, *_):
-        self._asr_proc = None
-        self._svc_finished("asr")
-
-    def _asr_ensure(self):
-        """按语音键时兜底：服务不在就异步拉起，和录音并行，不让 UI 等它。
-
-        审计 FNTV-10：这里顺带是熔断后的逃生口 —— 用户主动按了语音键，
-        说明他要用这个功能，就把失败计数清掉重试一次。
-        """
-        self._asr_giveup = False
-        self._asr_fails = 0
-        if self._asr_proc is None and not self._asr_live(0.2):
-            self._asr_restart.stop()
-            self._asr_launch()
-
     def _asr_stop(self):
-        self._asr_restart.stop()
-        proc, self._asr_proc = getattr(self, "_asr_proc", None), None
-        if proc is not None:
-            try:
-                proc.finished.disconnect()
-            except (TypeError, RuntimeError):
-                pass
-            try:
-                proc.terminate()
-                if not proc.waitForFinished(1500):
-                    proc.kill()
-            except RuntimeError:
-                pass
+        _user_systemctl("stop", "fntv-voice@asr.service", timeout=5)
         # 被 SIGKILL 或上次异常退出时 socket 文件会残留，确认没人在用再清
         try:
             if not self._asr_live(0.2):
@@ -11630,7 +10702,7 @@ class MainWindow(QMainWindow):
         """让相册后端立刻刷新一次 cookie 缓存。"""
         try:
             req = urllib.request.Request(
-                "http://127.0.0.1:8766/api/refresh_cookies", data=b"{}",
+                "http://127.0.0.1:%d/api/refresh_cookies" % C_PORTS.ALBUM, data=b"{}",
                 headers={"Content-Type": "application/json"}, method="POST")
             urllib.request.urlopen(req, timeout=5).read()
         except Exception:

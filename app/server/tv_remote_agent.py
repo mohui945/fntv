@@ -26,6 +26,7 @@ voice / open 牵涉到"当前页面、焦点、音量 OSD、应用目录"，只�
 所以转发到它的控制 socket（CTL_SOCKET，一行 JSON 进一行 JSON 出）。
 """
 
+
 from __future__ import annotations
 
 import argparse
@@ -38,7 +39,17 @@ import sys
 import tempfile
 import threading
 import time
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+# 端口/接口来自公共契约包（仓库 app/lib，装机 /usr/local/bin）
+_REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
+              os.path.dirname(os.path.abspath(__file__))):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
 
 KEY_MAP = {
     "up": "Up",
@@ -51,7 +62,7 @@ KEY_MAP = {
 }
 
 MAX_HOLD_MS = 3000
-DISCOVER_PORT = 18691
+DISCOVER_PORT = C_PORTS.REMOTE_DISCOVERY
 DISCOVER_MAGIC = "fnos-tv-discover"
 DISCOVER_REPLY = "fnos-tv-here"
 _AGENT_STARTED = time.time()
@@ -578,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=18690)
+    ap.add_argument("--port", type=int, default=C_PORTS.REMOTE)
     ap.add_argument("--host", default="0.0.0.0")
     # 默认落在用户自己的 state 目录：/tmp 是全局可写，别人能抢先建同名文件
     # 或链接（审计 2026-12-09 F-05）。面板按同一路径读。

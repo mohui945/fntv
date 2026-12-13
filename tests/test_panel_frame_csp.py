@@ -1,39 +1,53 @@
-"""面板 CSP 必须允许跨源 iframe：飞牛桌面（5666）嵌面板（18620）是跨源的。
+"""面板 CSP 的 frame-ancestors：既要让飞牛桌面（5666）嵌得进来，又不能全开。
 
-2.7.50 把入口从统一网关（/app/<app> 子路径，同源）改成裸端口，
-`frame-ancestors 'self'` 就把整个页面拦掉了，浏览器只报「拒绝了我们的
-连接请求」，看起来像端口不通——2.7.52 才查出来。
+历史：2.7.50 入口改成裸端口（18620），`'self'` 拦掉桌面 iframe；2.7.52 于是
+放开成 `http: https:`——代价是任何站点都能把面板嵌进自己的页面做点击劫持
+（架构第 6 项：点状、fail-open 的安全机制）。2.7.83 改成按请求 Host 计算
+白名单：'self' + 同机 5666/5667/面板端口，其他源要嵌必须显式配
+FNTV_FRAME_ANCESTORS。
 """
 from __future__ import annotations
 
-import re
+import importlib.util
 from pathlib import Path
 
 PANEL = Path(__file__).resolve().parents[1] / "app" / "server" / "panel.py"
 
 
-def _csp_value() -> str:
-    src = PANEL.read_text(encoding="utf-8")
-    # 取 send_header("Content-Security-Policy", "...") 拼接起来的那几行
-    m = re.search(r'"Content-Security-Policy",\s*(.*?)\)\s*\n\s*self\.end_headers',
-                  src, re.S)
-    assert m, "panel.py 里找不到 Content-Security-Policy 响应头"
-    return " ".join(re.findall(r'"([^"]*)"', m.group(1)))
+def _panel_module():
+    spec = importlib.util.spec_from_file_location("panel_csp", PANEL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def test_frame_ancestors_allows_cross_origin():
-    csp = _csp_value()
-    fa = csp.split("base-uri")[0]
-    assert "frame-ancestors" in fa
-    # 裸端口部署下，父页面与面板端口不同，必须放行 http/https 源
-    assert "http:" in fa, f"frame-ancestors 没有放行 http 源：{fa}"
-    assert "https:" in fa, f"frame-ancestors 没有放行 https 源：{fa}"
-    # 不能只剩 'self'
-    assert fa.strip() != "frame-ancestors 'self'", "frame-ancestors 仍只限同源"
+def test_frame_ancestors_allows_same_host_cross_port(monkeypatch):
+    panel = _panel_module()
+    monkeypatch.delenv("FNTV_FRAME_ANCESTORS", raising=False)
+    val = panel._frame_ancestors("192.168.5.17:18620")
+    # 桌面 5666 与面板 18620 端口不同，必须放行
+    assert "http://192.168.5.17:5666" in val
+    # 但不能是全开
+    assert " http: " not in " %s " % val
+    assert " https: " not in " %s " % val
+
+
+def test_frame_ancestors_only_trusts_requested_host(monkeypatch):
+    panel = _panel_module()
+    monkeypatch.delenv("FNTV_FRAME_ANCESTORS", raising=False)
+    val = panel._frame_ancestors("nas.lan:18620")
+    assert "http://nas.lan:5666" in val
+    assert "192.168.5.17" not in val
+
+
+def test_frame_ancestors_extra_must_be_explicit(monkeypatch):
+    panel = _panel_module()
+    monkeypatch.setenv("FNTV_FRAME_ANCESTORS", "https://tv.example.com")
+    assert "https://tv.example.com" in panel._frame_ancestors("nas.lan:18620")
 
 
 def test_other_hardening_kept():
-    csp = _csp_value()
-    assert "base-uri 'none'" in csp
-    assert "object-src 'none'" in csp
-    assert "form-action 'self'" in csp
+    src = PANEL.read_text(encoding="utf-8")
+    assert "base-uri 'none'" in src
+    assert "object-src 'none'" in src
+    assert "form-action 'self'" in src

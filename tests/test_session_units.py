@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+# coding: utf-8
+"""2.7.83 会话服务编排：桌面会话内的常驻服务交给 systemd 用户单元。
+
+原来三处各管一套：
+  ① 会话脚本 `while :; do tv_remote_agent.py; sleep 3; done` 重启遥控代理；
+  ② 启动器 Popen + QTimer 退避 + 熔断守唤醒/识别服务；
+  ③ 启动器 Popen 本地后端，再用「按端口反查 pid」去杀别人拉起来的孤儿。
+这三套都在重造「进程编排」——PID 1 已经做的事又做了一遍，而且都不完整
+（桌面退出后后端/语音还在跑）。
+
+现在统一为：
+  fntv-session.target（会话组）
+    ├─ fntv-remote.service            遥控代理 18690（常驻）
+    ├─ fntv-side@live|album|guangya|files  本地后端（按需 start，PartOf 随会话停）
+    └─ fntv-voice@wake|asr            语音服务（按需 start，PartOf 随会话停）
+所有单元只执行一个入口 fnos-tv-svc（名字是枚举，不收路径/命令串）。
+
+本文件守住四个「一致性」：
+  * 单元 ↔ 入口：四个单元都有，且 ExecStart 只调 fnos-tv-svc；
+  * 端口表 ↔ 实例名：launcher 的 LOCAL_BACKENDS 与 svc 的 SIDES 必须一一对应，
+    新增一个后端只改这两处就够（缺一处就是「磁贴点了没反应」）；
+  * 会话脚本 ↔ 单元：脚本 start/stop target，且不再 exec（exec 会让 trap 失效）；
+  * 安装器 ↔ 单元：/etc/systemd/user 四个文件都装。
+"""
+import importlib.util
+import os
+import re
+import subprocess
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER = os.path.join(ROOT, "app", "server")
+PACKAGING = os.path.join(ROOT, "app", "packaging")
+CMD = os.path.join(ROOT, "cmd")
+
+
+def _read(*parts):
+    with open(os.path.join(*parts), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _strip_comments(text):
+    return "\n".join(line for line in text.splitlines()
+                     if not line.lstrip().startswith("#"))
+
+
+def _load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_user_units_exist_and_call_single_entry():
+    units = ["fntv-session.target", "fntv-side@.service",
+             "fntv-voice@.service", "fntv-remote.service"]
+    for unit in units:
+        assert os.path.isfile(os.path.join(PACKAGING, unit)), unit
+    side = _read(PACKAGING, "fntv-side@.service")
+    voice = _read(PACKAGING, "fntv-voice@.service")
+    remote = _read(PACKAGING, "fntv-remote.service")
+    # 入口只有一个：路径与参数都在 fnos_tv_svc.py 里，单元文件不写第二份
+    assert "fnos_tv_svc.py side %i" in side
+    assert "fnos_tv_svc.py voice %i" in voice
+    assert "fnos_tv_svc.py remote" in remote
+    for unit in (side, voice, remote):
+        assert "PartOf=fntv-session.target" in unit
+        # 这三类都是「按需 start」，没有 [Install]，不该被 enable
+        assert "[Install]" not in _strip_comments(unit)
+
+
+def test_session_target_pulls_remote_only():
+    target = _read(PACKAGING, "fntv-session.target")
+    assert "Wants=fntv-remote.service" in target
+    # 本地后端/语音不该随会话自动起（省内存），只在用的时候 start
+    assert "fntv-side@" not in target and "fntv-voice@" not in target
+
+
+def test_side_units_match_launcher_ports():
+    """LOCAL_BACKENDS 的目录名 ↔ svc 的 SIDES：一处漏了就点不开磁贴。"""
+    launcher = _read(SERVER, "fnos-tv-launcher.py")
+    svc = _read(SERVER, "fnos_tv_svc.py")
+    ports = re.findall(r'(C_PORTS\.[A-Z]+):\s*\(\s*"(/usr/local/bin/[a-z\-]+)"', launcher)
+    assert len(ports) >= 4
+    for _, directory in ports:
+        name = directory.rsplit("/", 1)[-1].replace("fnos-tv-", "")
+        assert '"%s": "%s"' % (name, directory) in svc, \
+            "svc 的 SIDES 缺 %s（目录 %s）" % (name, directory)
+
+
+def test_svc_refuses_unknown_names():
+    svc = _read(SERVER, "fnos_tv_svc.py")
+    # 名字是枚举，不接受任意路径——否则就又是一个「谁都能让它跑任意命令」的口子
+    assert "_die(" in svc
+    assert "os.execv" in svc
+    assert "shell=True" not in svc
+
+
+def test_launcher_uses_systemctl_not_qprocess_for_backends():
+    src = _read(SERVER, "fnos-tv-launcher.py")
+    assert "def _user_systemctl(" in src
+    assert 'side_unit_name' in src
+    # 后端回收只发 stop；不再「按端口反查 pid 再 kill」
+    stop_fn = src[src.index("def _stop_backends"):]
+    stop_fn = stop_fn[:stop_fn.index("def _backend_idle_tick")]
+    assert "_user_systemctl(\"stop\", unit)" in stop_fn
+    assert "backend_pids_on(" not in stop_fn
+    assert "is_own_backend(" not in src
+
+
+def test_session_script_starts_and_stops_target():
+    panel = _read(SERVER, "panel.py")
+    body = panel[panel.index("TV_SESSION_BODY = "):]
+    body = body[:body.index("\n", body.index("TV_SESSION_BODY"))]
+    assert 'systemctl --user start fntv-session.target' in body
+    assert 'systemctl --user stop fntv-session.target' in body
+    assert "trap" in body
+    # exec 会把 shell 换掉，trap 永远不跑，单元就跨会话留着（Linger=yes）
+    assert "exec openbox" not in body
+    # 遥控代理的 while 循环退场
+    assert "tv_remote_agent.py --port 18690" not in body
+    assert "sleep 3\n    done" not in body
+
+
+def test_installer_ships_user_units():
+    setup = _read(CMD, "privileged_setup.sh")
+    assert 'USER_UNITS_DIR="/etc/systemd/user"' in setup
+    for unit in ("fntv-session.target", "fntv-side@.service",
+                 "fntv-voice@.service", "fntv-remote.service"):
+        assert unit in setup, unit
+    subprocess.run(["bash", "-n", os.path.join(CMD, "privileged_setup.sh")],
+                   check=True)
+
+
+def test_uninstall_stops_user_sessions():
+    panel_src = _read(SERVER, "panel.py")
+    assert "USER_UNITS = [" in panel_src
+    assert "stop_all_fntv_user_sessions()" in panel_src
+    # 卸载走 remove_privileged_integration 时必须先停会话组再删文件
+    fn = panel_src[panel_src.index("def remove_privileged_integration"):]
+    fn = fn[:fn.index("\n\ndef ")]
+    assert "stop_all_fntv_user_sessions()" in fn
+    assert "USER_UNITS" in fn

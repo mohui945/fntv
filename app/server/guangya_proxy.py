@@ -17,8 +17,19 @@ import time
 import traceback
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+# 端口/接口来自公共契约包（仓库 app/lib，装机 /usr/local/bin）
+_REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
+              os.path.dirname(os.path.abspath(__file__))):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
 
-PORT = 8767
+
+
+PORT = C_PORTS.GUANGYA
 HOST = "127.0.0.1"
 
 # 光鸭云盘装在哪个存储卷由用户决定（/vol1、/vol2、/vol3…），**不能写死**。
@@ -63,7 +74,7 @@ def resolve_socket_path():
 # 光鸭云盘本体由应用中心托管，可能是 stopped 状态。电视上只有遥控器，没人会
 # 去网页点「启动」——真机反馈就是「这个光鸭我也启动不了它」。这里让面板
 # （root 权限）代启：面板有同等权限，启动后 socket 几秒内就出来。
-PANEL_START_URL = "http://127.0.0.1:18620/api/app-start"
+PANEL_START_URL = C_PORTS.PANEL_URL + C_API.P_APP_START
 _start_guard = {"t": 0.0}
 
 

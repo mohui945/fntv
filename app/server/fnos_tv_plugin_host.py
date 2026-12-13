@@ -37,6 +37,7 @@ FAIL_LIMIT = 3
 # 插件是第三方代码，所以每条入向消息都要先过尺寸与
 # 归属两道门，不能因为它"看起来像协议"就直接信。
 # （进程侧的隔离见下面的 sandbox_argv：2.7.35 起插件跑在 bwrap 里。）
+# 2.7.83 起拿不到 bwrap 就**拒绝运行**插件（fail-closed），不再退回直跑。
 MAX_LINE_BYTES = 1024 * 1024        # 单行上限：libc 读不出这么长的行一定是坏的
 MAX_INBOX = 256                     # 等待认领的响应上限（正常只有一个在途请求）
 MAX_PAYLOAD_BYTES = 256 * 1024      # 一次磁贴数据的上限，超过整条丢弃
@@ -61,12 +62,18 @@ def _dumps(obj):
 # ~/.git-credentials，还能免密打回环 /api。bwrap 把它关进一个只读系统目录：
 # 家目录、数据卷、/var、/run 全部换成空 tmpfs，/proc 自己一套（既看不到桌面
 # 进程，也就读不到它的 environ），只留插件代码（只读）和自己那份数据目录
-# （可写）。拿不到 bwrap 就退回直跑，并在启动日志里写明，不假装沙箱了。
+# （可写）。2.7.83 起拿不到 bwrap 就拒绝运行插件，见下面的 SANDBOX_UNAVAILABLE_MSG。
 SANDBOX_BIN = "/usr/bin/bwrap"
 SANDBOX_EMPTY = ("/home", "/root", "/tmp", "/run", "/var",
                  "/vol1", "/vol2", "/vol3", "/vol4", "/media", "/mnt",
                  "/opt", "/srv", "/boot")
 _SANDBOX_OK = None
+
+# 2.7.83 起：拿不到沙箱就**不跑**插件（原来退回直跑，等于把 ~/.ssh、
+# WebEngine profile 里的面板 cookie 交给第三方代码）。面板同样按此判断，
+# 在插件页写明原因并拒绝启用。
+SANDBOX_UNAVAILABLE_MSG = ("这台机器不支持插件隔离（bwrap 不可用），"
+                           "插件已拒绝运行")
 
 
 def sandbox_supported():
@@ -289,6 +296,12 @@ class PluginWorker(object):
         if not argv:
             self._set_status("error", "插件目录里没有 main.py")
             return False
+        # 没有沙箱就不跑（fail-closed）。插件是第三方代码，直跑等于把桌面用户
+        # 的家目录、WebEngine profile 和面板登录态交出去。
+        if not sandbox_supported():
+            self._set_status("error", SANDBOX_UNAVAILABLE_MSG)
+            self._log_line("refuse: sandbox unavailable")
+            return False
         env = dict(os.environ)
         # 不把桌面/面板的凭据递给插件：HOME 指到它自己的私有目录
         env["HOME"] = self.cache_dir or env.get("HOME", "/tmp")
@@ -306,8 +319,13 @@ class PluginWorker(object):
         boxed = sandbox_argv(argv, getattr(P, "PLUGINS_ROOT", ""),
                              self.cache_dir or "",
                              os.path.dirname(os.path.abspath(__file__)))
-        if boxed:
-            run_argv = boxed
+        if not boxed:
+            # supported 刚探过是真的，这里为空只可能是参数/目录不成立，
+            # 同样按「无法隔离」处理，不退化成直跑。
+            self._set_status("error", SANDBOX_UNAVAILABLE_MSG)
+            self._log_line("refuse: sandbox_argv returned empty")
+            return False
+        run_argv = boxed
         try:
             self._proc = subprocess.Popen(
                 run_argv, cwd=os.path.dirname(argv[-1]), env=env,

@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """
-fnos-tv-launcher 的 TV 后端服务器 (端口 8765)
-提供：
-1. 静态文件服务 (app/www/tv/*)
-2. /api/channels - 代理 1905 端口 M3U，返回 JSON 格式频道列表
+直播后端（127.0.0.1:8765）：**只提供接口，不再提供网页**。
+
+历史：1.11.27 以前「直播」磁贴打开的是这个后端上的网页版；1.11.28 起直播改成
+原生窗口（`app/server/live_native.py`，mpv --wid 嵌进同一个窗口），网页版没有
+任何调用方，2.7.85 把 UI 资产整体删除。`server.py` 留在这里只因为原生直播还要
+通过它拉频道表（`/api/channels`，代理面板配置的 M3U）。
+
+  GET /api/channels  代理 M3U，返回 JSON 频道列表
+  GET /api/config    返回直播源配置摘要
+
+其它路径 404（含 /、/index.html、/player.html）。这里**不再做静态文件服务**：
+以前 `directory=本文件所在目录` 连 server.py 自己都能被下载走。
 """
+
 
 import http.server
 import socketserver
@@ -15,14 +24,24 @@ import re
 import json
 import os
 import sys
+# 端口/接口来自公共契约包（仓库 app/lib，装机 /usr/local/bin）
+_REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
+              os.path.dirname(os.path.abspath(__file__))):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
 
-PORT = 8765
+PORT = C_PORTS.LIVE
 HOST = "127.0.0.1"
-TV_STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+# 只留目录变量给“是否跑在包目录”的诊断；不再作为静态根
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
 NAS_URL = "http://127.0.0.1:1905"
 
 LIVE_SOURCE_FILE = "/usr/local/share/fnos-tv/live_source.json"
-PANEL_LIVE_API = "http://127.0.0.1:18620/api/live-source"
+PANEL_LIVE_API = C_PORTS.PANEL_URL + C_API.P_LIVE_SOURCE
 
 
 class _NoCrossRedirect(urllib.request.HTTPRedirectHandler):
@@ -152,10 +171,11 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
     timeout = 30
 
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=TV_STATIC_DIR, **kwargs)
+        # 不再传 directory：本服务只回答 API，静态文件由页面所属应用自己负责
+        super().__init__(*args, **kwargs)
 
     def end_headers(self):
-        """html/js 不缓存，避免升级后浏览器继续用旧脚本。"""
+        """接口结果不缓存：频道表随面板配置变化。"""
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
@@ -165,8 +185,12 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_channels()
         elif path == "/api/config":
             self.handle_config()
+        elif path in ("/", "/index.html", "/player.html"):
+            # 旧入口（网页版直播）。给一个能看懂的回包，而不是 404 或错误页
+            self.send_json(410, {"error": "网页版直播已移除",
+                                 "hint": "桌面上点「直播」磁贴，走原生窗口"})
         else:
-            super().do_GET()
+            self.send_json(404, {"error": "not found"})
 
     def handle_config(self):
         """返回面板里保存的直播源。
@@ -176,7 +200,7 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
         """
         data = {}
         try:
-            req = urllib.request.Request("http://127.0.0.1:18620/api/live-source")
+            req = urllib.request.Request(PANEL_LIVE_API)
             with urllib.request.urlopen(req, timeout=5) as resp:
                 got = json.loads(resp.read().decode("utf-8", "replace"))
             if isinstance(got, dict) and got.get("ok"):
@@ -258,7 +282,6 @@ class TVServer(socketserver.ThreadingTCPServer):
 
 
 if __name__ == "__main__":
-    os.chdir(TV_STATIC_DIR)
     with TVServer((HOST, PORT), TVHandler) as httpd:
-        print(f"fnos TV 服务器运行在 http://{HOST}:{PORT}")
+        print(f"直播后端运行在 http://{HOST}:{PORT}（仅接口，无网页）")
         httpd.serve_forever()

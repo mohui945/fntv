@@ -17,12 +17,26 @@ Restart=on-failure
 RestartSec=3
 # 明确不设 NoNewPrivileges：面板需要经 sudo 调特权 helper。
 # 加固项逐条打开、逐条真机验证（见 docs/privileged-separation.md 第 4 节）。
+#
+# 三条**不能开**（真机踩过，表现为面板所有 helper 动作 rc=1、状态页
+# 「特权 helper 未就绪」）：
+#   RestrictSUIDSGID=yes     → 隐式置 NoNewPrivileges=yes
+#   ProtectKernelTunables=yes → 同样隐式置 NoNewPrivileges=yes，
+#                              sudo 报「已设置 no new privileges 标志」
+#   CapabilityBoundingSet=   → 空边界连 swap uid/gid 的能力都收掉，
+#                              sudo 报「无法切换为 root 组 ID」
+# 这三种隐式关系 systemctl show 都看不出来（NoNewPrivileges 仍显示 no），
+# 只有 /proc/<pid>/status 的 NoNewPrivs/CapBnd 能看到。面板要经 sudo 调
+# helper，提权边界由「sudoers 逐条枚举 + helper 枚举参数」承担，不靠内核
+# 层面禁提权；其余加固项（只读根、私有 /tmp、控制组隔离）保留。
 PrivateTmp=yes
-ProtectSystem=strict
-ProtectKernelTunables=yes
+# 只能 full，不能 strict：helper 是面板经 sudo 起的子进程，继承面板的挂载
+# 命名空间。strict 会把 /var 整片只读，于是 helper 侧真正要落的盘（相册
+# 凭据 ~/.cache、helper 日志、插件日志）全被挡住——2.7.80 真机实测
+# user-files rc=1（凭据其实没写进去）、helper 日志静默丢失。full 只把
+# /usr /boot /etc 设只读，正好够用：面板自己不需要改系统文件。
+ProtectSystem=full
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
-CapabilityBoundingSet=
 ReadWritePaths=@@ETC@@ @@VAR@@ /usr/local/share/fnos-tv /usr/local/share/fnos-tv-voice /var/lib/fnos-tv /run/fntv @@HOME@@ @@USERTOKDIR@@
 
 [Install]

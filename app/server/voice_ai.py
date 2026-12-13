@@ -18,10 +18,21 @@ import os
 import sys
 import urllib.error
 import urllib.request
+# 端口/接口来自公共契约包（仓库 app/lib，装机 /usr/local/bin）
+_REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
+              os.path.dirname(os.path.abspath(__file__))):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
+
+
 
 MANIFESTS = ("/var/apps/fnos-desktop/manifest",
              "/usr/local/apps/@appconf/fnos-desktop/manifest")
-DEFAULT_PORT = 18620
+DEFAULT_PORT = C_PORTS.PANEL
 
 
 def panel_port():

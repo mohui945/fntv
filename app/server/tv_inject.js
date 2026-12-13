@@ -33,19 +33,57 @@
     var loc = window.location || {};
     var pathname = loc.pathname || "";
     var host = loc.host || "";
+    // 端口名单由启动器注入（window.__FNTV_PORTS）；这里不再写端口字面量。
+    // 未注入时（单测直接跑这个文件）按空名单处理＝旧行为：不做让路判断。
+    var FNTV = window.__FNTV_PORTS || { noInject: [], live: 0 };
+    var NOINJECT_HOST = new RegExp(
+      "^(127\\.0\\.0\\.1|localhost):(" + (FNTV.noInject || []).join("|") + ")$");
+    function hostPort() { return (host.split(":")[1] || ""); }
+    function isLiveHost() { return !!FNTV.live && hostPort() === String(FNTV.live); }
     // 支持飞牛影视 (/v/)、音乐 (/music/)、相册 (/p/)、直播 (/tv/ 或 /app/www/tv/)、本地 HTTP 服务器 (127.0.0.1:8765/ 任何页面)
     // 注意最后一条必须**连端口一起比**：早先只比 host 前缀，任何
     // 127.0.0.1:<任意端口>/index.html 都会被当成直播页注入。后果是它和页面
     // 自己的按键处理抢键盘（相册 8766、光鸭 8767 都自带网格导航），也害得
     // e2e 的普通测试页（127.0.0.1:<随机端口>/index.html）被误注入，方向键
     // 全被 preventDefault、页面既收不到 ArrowDown 也不原生滚动。
-    if (
+    // 站点表（fntv_contracts/nav.py）由启动器随 __FNTV_PORTS 一起注入：
+    // 「这个地址要不要注入」只在表里判一次，JS 不再自己留一份路径名单。
+    // 表缺失（老安装包 / 单测直接打开这个文件）时才退回下面这套旧判断。
+    var NAVSITES = (FNTV.sites || null);
+    function navSite() {
+      if (!NAVSITES || !NAVSITES.length) { return null; }
+      var hp = (host || "").toLowerCase();
+      var h = hp.split(":")[0], p = hp.split(":")[1] || "";
+      for (var i = 0; i < NAVSITES.length; i++) {
+        var st = NAVSITES[i] || {};
+        if (st.hosts && st.hosts.length && st.hosts.indexOf(h) < 0) { continue; }
+        if (st.ports && st.ports.length) {
+          if (!p || st.ports.indexOf(parseInt(p, 10)) < 0) { continue; }
+        }
+        if (st.paths && st.paths.length) {
+          var hit = false;
+          for (var j = 0; j < st.paths.length; j++) {
+            if (pathname.indexOf(st.paths[j]) === 0) { hit = true; break; }
+          }
+          if (!hit) { continue; }
+        }
+        return st;
+      }
+      return null;
+    }
+    if (NAVSITES) {
+      var site = navSite();
+      if (!site || !site.inject) {
+        window.__fnosTVInjected = false;
+        return;
+      }
+    } else if (
       pathname.indexOf("/v/") !== 0
       && pathname.indexOf("/music/") !== 0
       && pathname.indexOf("/p/") !== 0
       && pathname.indexOf("/tv/") !== 0
       && !pathname.includes("/app/www/tv/")
-      && !(host === "127.0.0.1:8765" && (pathname === "/index.html" || pathname === "/player.html"))
+      && !(isLiveHost() && (pathname === "/index.html" || pathname === "/player.html"))
     ) {
       window.__fnosTVInjected = false;
       return;
@@ -430,7 +468,7 @@
       // 直播应用（8765）整体让路：它有自己的电视式按键处理（上下=换台、
       // 左=频道列表、右=设置、OK=暂停）。注入层的点播按键模型在这里
       // 会 preventDefault 拦截方向键并抢占焦点，破坏直播的遥控体验。
-      if (/^(127\.0\.0\.1|localhost):(8765|8766|8767|8768)$/.test(location.host)) return;
+      if (NOINJECT_HOST.test(location.host)) return;
       // 焦点在输入框/文本域时：电视式字段导航。
       // Down/Up = 下一/上一表单字段（登录页 用户名→密码，浏览器原生 Down 在
       // 单行 input 里不做字段切换，遥控器必须有这个语义）。
@@ -781,7 +819,7 @@
       // 直播应用（8765）：只应用主题样式，跳过整套网页焦点系统（collect/
       // keyListener/observer/播放器层）——直播页 player.js 自己管理焦点和按键，
       // 注入层的点播焦点模型在这里会抢焦点、拦方向键、常驻 OSD。
-      if (/^(127\.0\.0\.1|localhost):8765$/.test(location.host)) {
+      if (isLiveHost()) {
         try { ensureThemeStyle(); } catch (e) {}
         return;
       }
@@ -818,7 +856,7 @@
        只要用户当前高亮在内容卡片上，就把焦点拉回来。
        直播应用（8765）不启用：它有自己的焦点管理（侧栏频道/设置行聚焦），
        这里的"拉回高亮卡片"会把侧栏焦点抢走，导致遥控器上下移动几步就断。 */
-    if (/^(127\.0\.0\.1|localhost):(8765|8766|8767|8768)$/.test(location.host)) return;
+    if (NOINJECT_HOST.test(location.host)) return;
     setInterval(function () {
       if (!activeEl || activeEl === doc.body) return;
       var activeInHdr = document.activeElement && inHeader(document.activeElement);

@@ -73,6 +73,20 @@ cleanup() { rm -rf "$BUILD"; }
 trap cleanup EXIT
 mkdir -p "$BUILD/$APPNAME"
 cp -a --no-preserve=mode "$ROOT/." "$BUILD/$APPNAME/"
+
+# cmd/ 下的 shell 脚本跑在 fnOS 调包前后的阶段，那时契约包还没铺到
+# /usr/local/bin，所以端口在这里（打包时）从契约包生成一份只有一行的 env。
+"${PY:-python3}" - "$BUILD/$APPNAME" <<'PYGEN'
+import os, sys
+root = sys.argv[1]
+sys.path.insert(0, os.path.join(root, "app", "lib"))
+from fntv_contracts import ports
+path = os.path.join(root, "cmd", "fntv-port.env")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write("# 由 tools/build_fpk.sh 从 app/lib/fntv_contracts/ports.py 生成，勿手改\n")
+    fh.write("FNTV_PANEL_PORT=%d\n" % ports.PANEL)
+assert os.path.isfile(path)
+PYGEN
 # 别把上一次的产物也复制进去：fnos-desktop.fpk 有 400MB，复制它既拖慢构建，
 # 又有被 fnpack 一起打进 app.tgz 的风险（那会让包体积翻倍）。
 rm -rf "$BUILD/$APPNAME/.git" "$BUILD/$APPNAME/test" "$BUILD/$APPNAME/tests" \
@@ -185,9 +199,14 @@ with tarfile.open(fpk, "r:gz") as tf:
                  # 音量唯一实现：漏了不会报错，只会表现为「音量键又失灵」，
                  # 而那正是这次要根治的东西 —— 所以必须进必检清单。
                  "server/tv_volume.py",
-                 "server/guangya_proxy.py", "server/fnos_login.py", "www/album/fnos_login.py",
-                 "www/album/album_client.py", "www/album/cdp_cookies.py",
+                 "server/guangya_proxy.py", "server/fnos_login.py",
+                 # 会话模块只有 server 下一份（www/album 的副本已删）
+                 "server/album_client.py", "server/cdp_cookies.py",
                  "www/album/server.py",
+                 # 公共契约包：缺了所有进程启动就 SystemExit
+                 "lib/fntv_contracts/__init__.py", "lib/fntv_contracts/ports.py",
+                 "lib/fntv_contracts/paths.py", "lib/fntv_contracts/api.py",
+                 "lib/fntv_contracts/apps.py", "lib/fntv_contracts/boot.py",
                  "www/album/static/js/app.js",
                  "www/files/server.py",
                  "www/files/static/index.html",
@@ -207,7 +226,19 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "packaging/fntv-desktop@.service",
                  "packaging/fntv-autostart@.service",
                  "packaging/fntv-desktop-apply.service",
-                 "packaging/fnos-desktop.sudoers"):
+                 # 特权 helper 已是独立 root 守护（fntv-privd），不再走 sudoers；
+                 # 少了单元文件装出来就只剩一个 CLI，运维才发现，故必检。
+                 "packaging/fntv-privd.service",
+                 "packaging/fntv-session.target",
+                 "packaging/fntv-side@.service",
+                 "packaging/fntv-voice@.service",
+                 "packaging/fntv-remote.service",
+                 "server/fnos_tv_svc.py",
+                 "lib/fntv_contracts/ports.py",
+                 "lib/fntv_contracts/api.py",
+                 "lib/fntv_contracts/apps.py",
+                 "lib/fntv_contracts/state.py",
+                 "lib/fntv_contracts/nav.py"):
         assert need in inner, "app.tgz 缺少 " + need
 print("   版本:", ver)
 print("   app.tgz 关键文件齐全（panel / launcher / inject / native / guangya_proxy）")

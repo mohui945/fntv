@@ -41,12 +41,21 @@ def remote_src():
 # ---------------------------------------------------------------- 遥控层 JS
 
 def test_own_remote_hosts_still_covered(remote_src):
-    """8765/8766/8767 三个自有遥控应用都要在名单里。"""
-    m = re.search(r"OWN_REMOTE_HOST\s*=\s*(/.+?/);", remote_src)
-    assert m, "缺 OWN_REMOTE_HOST 定义"
-    pattern = m.group(1)
-    for port in ("8765", "8766", "8767"):
-        assert port in pattern, "缺少 %s" % port
+    """自有遥控应用名单只能来自契约包，JS 里不许再写端口字面量。
+
+    2.7.x 把名单从 `tv_player_remote.js` 的 `/(8765|8766|8767)/` 搬进
+    `fntv_contracts/ports.OWN_REMOTE`，由启动器随 `__FNTV_PORTS.ownRemote`
+    下发；这里守两件事：JS 读注入值，契约里三个自有后端都在名单上。
+    """
+    import sys as _sys
+    _sys.path.insert(0, str(REPO / "app" / "lib"))
+    from fntv_contracts import ports as CPORTS
+    assert "OWN_REMOTE_HOST" in remote_src
+    assert "__FNTV_PORTS" in remote_src and "ownRemote" in remote_src
+    tail = remote_src.split("OWN_REMOTE_HOST", 1)[1][:120]
+    for port in (CPORTS.LIVE, CPORTS.ALBUM, CPORTS.GUANGYA):
+        assert str(port) not in tail, "JS 里还在写端口字面量：%s" % port
+        assert port in CPORTS.OWN_REMOTE, port
 
 
 def test_own_remote_key_map(remote_src):

@@ -1,0 +1,481 @@
+{
+ "version": 1,
+ "name": "douya",
+ "canvas": 768,
+ "ref_height": 2160,
+ "note": "0..1 归一化坐标，左上原点、y 向下，脚底 0.926；素材朝右，朝左由渲染器整体翻转",
+ "palette": {
+  "skin": "#FFDEC6",
+  "skin_sh": "#E7BBA1",
+  "hair": "#382D3C",
+  "hair_sh": "#261E2A",
+  "top": "#F7F4EC",
+  "top_sh": "#D0C9BC",
+  "green": "#2E6C5C",
+  "green_sh": "#1E4C40",
+  "shoe": "#483C46",
+  "ink": "#3A281C",
+  "blush": "#F09C86"
+ },
+ "bones": {
+  "torso": {
+   "parent": null,
+   "from": [
+    0.525,
+    0.655
+   ],
+   "to": [
+    0.525,
+    0.445
+   ]
+  },
+  "head": {
+   "parent": "torso",
+   "from": [
+    0.525,
+    0.445
+   ],
+   "to": [
+    0.522,
+    0.24
+   ]
+  },
+  "upperarm_f": {
+   "parent": "torso",
+   "from": [
+    0.416,
+    0.452
+   ],
+   "to": [
+    0.402,
+    0.556
+   ]
+  },
+  "lowerarm_f": {
+   "parent": "upperarm_f",
+   "from": [
+    0.402,
+    0.556
+   ],
+   "to": [
+    0.408,
+    0.652
+   ]
+  },
+  "upperarm_n": {
+   "parent": "torso",
+   "from": [
+    0.636,
+    0.448
+   ],
+   "to": [
+    0.652,
+    0.552
+   ]
+  },
+  "lowerarm_n": {
+   "parent": "upperarm_n",
+   "from": [
+    0.652,
+    0.552
+   ],
+   "to": [
+    0.65,
+    0.648
+   ]
+  },
+  "thigh_f": {
+   "parent": "torso",
+   "from": [
+    0.507,
+    0.655
+   ],
+   "to": [
+    0.494,
+    0.796
+   ]
+  },
+  "shin_f": {
+   "parent": "thigh_f",
+   "from": [
+    0.494,
+    0.796
+   ],
+   "to": [
+    0.482,
+    0.892
+   ]
+  },
+  "thigh_n": {
+   "parent": "torso",
+   "from": [
+    0.543,
+    0.655
+   ],
+   "to": [
+    0.56,
+    0.796
+   ]
+  },
+  "shin_n": {
+   "parent": "thigh_n",
+   "from": [
+    0.56,
+    0.796
+   ],
+   "to": [
+    0.57,
+    0.892
+   ]
+  }
+ },
+ "parts": [
+  {
+   "id": "shadow",
+   "file": "parts23/shadow.png",
+   "bone": null,
+   "z": 5,
+   "size": [
+    207,
+    30
+   ],
+   "pivot": [
+    0.4998,
+    0.5037
+   ]
+  },
+  {
+   "id": "thigh_far",
+   "file": "parts23/thigh_far.png",
+   "bone": "thigh_f",
+   "z": 10,
+   "size": [
+    70,
+    169
+   ],
+   "pivot": [
+    0.5697,
+    0.1807
+   ]
+  },
+  {
+   "id": "shin_far",
+   "file": "parts23/shin_far.png",
+   "bone": "shin_f",
+   "z": 11,
+   "size": [
+    64,
+    128
+   ],
+   "pivot": [
+    0.5764,
+    0.2127
+   ]
+  },
+  {
+   "id": "shoe_far",
+   "file": "parts23/shoe_far.png",
+   "bone": "shin_f",
+   "z": 12,
+   "size": [
+    91,
+    51
+   ],
+   "pivot": [
+    0.4745,
+    0.3638
+   ]
+  },
+  {
+   "id": "thigh_near",
+   "file": "parts23/thigh_near.png",
+   "bone": "thigh_n",
+   "z": 14,
+   "size": [
+    73,
+    169
+   ],
+   "pivot": [
+    0.4153,
+    0.1807
+   ]
+  },
+  {
+   "id": "shin_near",
+   "file": "parts23/shin_near.png",
+   "bone": "shin_n",
+   "z": 15,
+   "size": [
+    62,
+    128
+   ],
+   "pivot": [
+    0.4333,
+    0.2127
+   ]
+  },
+  {
+   "id": "shoe_near",
+   "file": "parts23/shoe_near.png",
+   "bone": "shin_n",
+   "z": 16,
+   "size": [
+    91,
+    51
+   ],
+   "pivot": [
+    0.4754,
+    0.3638
+   ]
+  },
+  {
+   "id": "torso",
+   "file": "parts23/torso.png",
+   "bone": "torso",
+   "z": 30,
+   "size": [
+    210,
+    273
+   ],
+   "pivot": [
+    0.4926,
+    0.7914
+   ]
+  },
+  {
+   "id": "arm_far_upper",
+   "file": "parts23/arm_far_upper.png",
+   "bone": "upperarm_f",
+   "z": 34,
+   "size": [
+    64,
+    148
+   ],
+   "pivot": [
+    0.5812,
+    0.1827
+   ]
+  },
+  {
+   "id": "arm_far_lower",
+   "file": "parts23/arm_far_lower.png",
+   "bone": "lowerarm_f",
+   "z": 35,
+   "size": [
+    54,
+    123
+   ],
+   "pivot": [
+    0.4396,
+    0.1944
+   ]
+  },
+  {
+   "id": "hair_back",
+   "file": "parts23/hair_back.png",
+   "bone": "head",
+   "z": 40,
+   "size": [
+    241,
+    275
+   ],
+   "pivot": [
+    0.5506,
+    1.0482
+   ]
+  },
+  {
+   "id": "head_base",
+   "file": "parts23/head_base.png",
+   "bone": "head",
+   "z": 42,
+   "size": [
+    224,
+    236
+   ],
+   "pivot": [
+    0.483,
+    1.166
+   ]
+  },
+  {
+   "id": "blush",
+   "file": "parts23/blush.png",
+   "bone": "head",
+   "z": 43,
+   "size": [
+    52,
+    29
+   ],
+   "pivot": [
+    -0.0635,
+    4.1814
+   ]
+  },
+  {
+   "id": "eyes_closed",
+   "file": "parts23/eyes_closed.png",
+   "bone": "head",
+   "z": 44,
+   "size": [
+    76,
+    38
+   ],
+   "pivot": [
+    -0.1224,
+    4.6384
+   ]
+  },
+  {
+   "id": "eyes_happy",
+   "file": "parts23/eyes_happy.png",
+   "bone": "head",
+   "z": 44,
+   "size": [
+    77,
+    32
+   ],
+   "pivot": [
+    0.151,
+    5.5237
+   ]
+  },
+  {
+   "id": "eyes_open",
+   "file": "parts23/eyes_open.png",
+   "bone": "head",
+   "z": 44,
+   "size": [
+    87,
+    79
+   ],
+   "pivot": [
+    -0.0034,
+    2.5476
+   ]
+  },
+  {
+   "id": "mouth_closed",
+   "file": "parts23/mouth_closed.png",
+   "bone": "head",
+   "z": 44,
+   "size": [
+    36,
+    23
+   ],
+   "pivot": [
+    -0.9528,
+    4.0323
+   ]
+  },
+  {
+   "id": "mouth_mid",
+   "file": "parts23/mouth_mid.png",
+   "bone": "head",
+   "z": 44,
+   "size": [
+    21,
+    18
+   ],
+   "pivot": [
+    -2.0619,
+    5.0681
+   ]
+  },
+  {
+   "id": "mouth_open",
+   "file": "parts23/mouth_open.png",
+   "bone": "head",
+   "z": 44,
+   "size": [
+    35,
+    35
+   ],
+   "pivot": [
+    -1.0086,
+    2.8503
+   ]
+  },
+  {
+   "id": "brow",
+   "file": "parts23/brow.png",
+   "bone": "head",
+   "z": 45,
+   "size": [
+    64,
+    23
+   ],
+   "pivot": [
+    -0.1519,
+    9.9243
+   ]
+  },
+  {
+   "id": "hair_front",
+   "file": "parts23/hair_front.png",
+   "bone": "head",
+   "z": 46,
+   "size": [
+    232,
+    239
+   ],
+   "pivot": [
+    0.5138,
+    1.356
+   ]
+  },
+  {
+   "id": "arm_near_upper",
+   "file": "parts23/arm_near_upper.png",
+   "bone": "upperarm_n",
+   "z": 50,
+   "size": [
+    66,
+    148
+   ],
+   "pivot": [
+    0.4052,
+    0.1822
+   ]
+  },
+  {
+   "id": "arm_near_lower",
+   "file": "parts23/arm_near_lower.png",
+   "bone": "lowerarm_n",
+   "z": 51,
+   "size": [
+    51,
+    123
+   ],
+   "pivot": [
+    0.5289,
+    0.1938
+   ]
+  }
+ ],
+ "face": {
+  "eyes": {
+   "calm": "eyes_open",
+   "closed": "eyes_closed",
+   "happy": "eyes_happy",
+   "sleep": "eyes_closed",
+   "think": "eyes_open"
+  },
+  "mouth": {
+   "closed": "mouth_closed",
+   "mid": "mouth_mid",
+   "open": "mouth_open"
+  },
+  "optional": [
+   "brow",
+   "blush"
+  ]
+ },
+ "shadow": {
+  "part": "shadow",
+  "anchor": [
+   0.525,
+   0.923
+  ]
+ }
+}

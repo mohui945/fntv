@@ -87,6 +87,30 @@ if [ "${wizard_purge:-keep}" = "purge" ]; then
 fi
 log "自 ship 文件清理完成（purge=${wizard_purge:-keep}）"
 
+# 3) 特权面拆除：**任何**卸载模式都必须做，跟「保留桌面 / 彻底卸载」无关。
+#    应用已经被删了，sudoers 里给 fnos-desktop 的那批 NOPASSWD 白名单、
+#    helper 二进制、面板单元、/run/fntv 投递目录、数据库角色全都失去了归属：
+#    盘上留一条「root 可执行白名单」指向已不存在的程序，既是残渣也是风险。
+#    实测 2.7.81：选「保留」时 uninstall_init 提前 exit 0，特权面一个都没清，
+#    sudoers/单元/helper/角色全留在机器上——所以这里按回调兜底重做一遍。
+log "拆除特权面（面板单元 / helper / sudoers / 数据库角色）"
+systemctl disable --now fnos-desktop-panel.service >/dev/null 2>&1
+rm -f /etc/systemd/system/fnos-desktop-panel.service \
+      /etc/systemd/system/fntv-install.service \
+      /etc/systemd/system/fntv-hw@.service \
+      /etc/systemd/system/fntv-desktop@.service \
+      /etc/systemd/system/fntv-autostart@.service \
+      /etc/systemd/system/fntv-desktop-apply.service \
+      /etc/sudoers.d/fnos-desktop.tmp 2>/dev/null
+[ -f /etc/sudoers.d/fnos-desktop ] && rm -f /etc/sudoers.d/fnos-desktop
+rm -rf /usr/lib/fntv /run/fntv 2>/dev/null
+[ -L /var/log/fntv-privileged.log ] && rm -f /var/log/fntv-privileged.log
+# 凭据类文件跟着角色一起走；插件日志是用户数据，保留模式下不动。
+rm -f /var/lib/fnos-tv/db.pass /var/lib/fnos-tv/local.token 2>/dev/null
+systemctl daemon-reload >/dev/null 2>&1
+su - postgres -c "psql -d postgres -q -c 'DROP ROLE IF EXISTS fntv_gw;'" >/dev/null 2>&1
+log "特权面已拆除（sudoers=$( [ -f /etc/sudoers.d/fnos-desktop ] && echo 残留 || echo 无 )，helper=$( [ -d /usr/lib/fntv ] && echo 残留 || echo 无 )）"
+
 # 本应用只提供 TV 桌面，卸载后没有可回退的其它会话：
 # 直接把 lightdm 停掉，避免停在登录界面/黑屏（下面还会 disable 它）。
 if [ "${wizard_purge:-keep}" != "purge" ]; then

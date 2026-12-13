@@ -4,9 +4,12 @@
 # 做四件事：
 #   1. 把 helper 装到 /usr/lib/fntv/privileged/fntv（root:root 0755），
 #      并写 fntv.conf 告诉它面板和解释器在哪；
-#   2. 渲染并安装五个 systemd 单元到 /etc/systemd/system；
-#   3. 写 /etc/sudoers.d/fnos-desktop（逐条命令、无通配符），visudo 校验；
+#   2. 渲染并安装系统单元到 /etc/systemd/system（面板、安装队列、启停、
+#      特权服务 fntv-privd）；
+#   3. 删掉旧的 sudoers 白名单（2.7.83 起提权只走 fntv-privd 守护进程，
+#      不再「面板用户 sudo 调 helper」）；
 #   4. 修正运行期目录属主（面板用户 fnos-desktop，不是 root）。
+#      桌面会话内的用户单元装到 /etc/systemd/user（见 2b）。
 set -u
 
 APPDEST="${TRIM_APPDEST:-}"
@@ -51,10 +54,17 @@ done
 install -d -m 0755 -o root -g root /usr/lib/fntv /usr/lib/fntv/privileged
 install -m 0755 -o root -g root "${SRC_PRIV}" /usr/lib/fntv/privileged/fntv || {
     plog "helper 安装失败"; exit 1; }
+# 守护进程靠 PANEL_USER/PANEL_GROUP 认面板（不按文件属主认，见 helper 里的注释）。
+# 直接从面板单元里取，避免两处写死同一个用户名。
+PANEL_UNIT_SRC="${SRC_UNITS}/fnos-desktop-panel.service"
+PANEL_USER=$(sed -n 's/^User=//p' "${PANEL_UNIT_SRC}" 2>/dev/null | head -1)
+PANEL_GROUP=$(sed -n 's/^Group=//p' "${PANEL_UNIT_SRC}" 2>/dev/null | head -1)
 cat > /usr/lib/fntv/fntv.conf <<EOF
 # 由 fnos-desktop 安装写入，勿手工改
 PANEL=${PANEL}
 PYTHON=${PYBIN}
+PANEL_USER=${PANEL_USER}
+PANEL_GROUP=${PANEL_GROUP}
 EOF
 chmod 0644 /usr/lib/fntv/fntv.conf
 chown root:root /usr/lib/fntv/fntv.conf
@@ -67,6 +77,8 @@ fi
 DESKTOP_HOME=$(getent passwd "${DESKTOP_USER}" 2>/dev/null | cut -d: -f6)
 [ -n "${DESKTOP_HOME}" ] || DESKTOP_HOME="/home/${DESKTOP_USER}"
 USERTOKDIR="${DESKTOP_HOME}/.config/fnos-tv"
+DESKTOP_GROUP=$(id -gn "${DESKTOP_USER}" 2>/dev/null || echo Users)
+USER_UNITS_DIR="/etc/systemd/user"
 
 render() {
     sed -e "s|@@PY@@|${PYBIN}|g" \
@@ -79,7 +91,8 @@ render() {
 }
 
 for u in fnos-desktop-panel.service fntv-install.service fntv-hw@.service \
-         fntv-desktop@.service fntv-autostart@.service fntv-desktop-apply.service; do
+         fntv-desktop@.service fntv-autostart@.service fntv-desktop-apply.service \
+         fntv-privd.service; do
     [ -f "${SRC_UNITS}/${u}" ] || { plog "缺少单元模板 ${u}"; exit 1; }
     render "${SRC_UNITS}/${u}" > "/etc/systemd/system/${u}.tmp" || exit 1
     chmod 0644 "/etc/systemd/system/${u}.tmp"
@@ -88,19 +101,43 @@ done
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >> "${LOG}" 2>&1
     systemctl enable fnos-desktop-panel.service >> "${LOG}" 2>&1
+    # 特权服务先起来：面板一启动就会问它要状态，没起来面板会按 fail-closed
+    # 报「特权服务未就绪」，而不是悄悄退回 sudo。
+    systemctl enable fntv-privd.service >> "${LOG}" 2>&1
+    systemctl restart fntv-privd.service >> "${LOG}" 2>&1 \
+        || plog "特权服务启动失败（面板的特权功能会不可用）"
 fi
 
-# ---------------------------------------------------------------- 3. sudoers
-install -m 0440 -o root -g root "${SRC_UNITS}/fnos-desktop.sudoers" \
-    /etc/sudoers.d/fnos-desktop.tmp || { plog "sudoers 写入失败"; exit 1; }
-if visudo -cf /etc/sudoers.d/fnos-desktop.tmp >> "${LOG}" 2>&1; then
-    mv /etc/sudoers.d/fnos-desktop.tmp /etc/sudoers.d/fnos-desktop
-    chmod 0440 /etc/sudoers.d/fnos-desktop
-else
-    rm -f /etc/sudoers.d/fnos-desktop.tmp
-    plog "sudoers 校验失败，已放弃写入（面板仍以旧方式运行）"
-    exit 1
+# ------------------------------------- 2b. 桌面会话的用户单元（/etc/systemd/user）
+# 会话内的服务（遥控代理 18690、本地后端 8765-8768、语音 wake/asr）属于
+# 「桌面用户」而不是系统，所以用 user 单元；装到 /etc/systemd/user（系统级
+# 共享，换桌面用户也不用重装）。
+# 四个单元都没有 [Install]：fntv-session.target 用 Wants 带遥控代理，本地
+# 后端与语音由启动器按需 start、靠 PartOf 随会话停 —— 所以这里不 enable。
+install -d -m 0755 -o root -g root "${USER_UNITS_DIR}"
+for u in fntv-session.target fntv-side@.service fntv-voice@.service \
+         fntv-remote.service; do
+    [ -f "${SRC_UNITS}/${u}" ] || { plog "缺少用户单元模板 ${u}"; exit 1; }
+    render "${SRC_UNITS}/${u}" > "${USER_UNITS_DIR}/${u}.tmp" || exit 1
+    chmod 0644 "${USER_UNITS_DIR}/${u}.tmp"
+    mv "${USER_UNITS_DIR}/${u}.tmp" "${USER_UNITS_DIR}/${u}"
+done
+if command -v systemctl >/dev/null 2>&1; then
+    # 让桌面用户的 user manager 立刻认识新单元；用户没登录时会失败，
+    # 无所谓——会话脚本每次启动都会 daemon-reload 一次。
+    systemctl --user -M "${DESKTOP_USER}@" daemon-reload >> "${LOG}" 2>&1 \
+        || plog "用户单元 daemon-reload 未执行（下次会话会重扫）"
 fi
+
+# ---------------------------------------------------------------- 3. sudoers（撤）
+# 2.7.83：提权不再经过 sudo。旧版把「面板用户 sudo 调 helper」逐条写进
+# /etc/sudoers.d/fnos-desktop，面板进程被攻破就等于拿到那张名单上的 root
+# 动作；现在只剩 fntv-privd 一个 root 守护进程，socket 权限 + SO_PEERCRED
+# 双重复核。升级时把旧文件删掉——留着就是第二条提权路径。
+if [ -f /etc/sudoers.d/fnos-desktop ]; then
+    rm -f /etc/sudoers.d/fnos-desktop && plog "已移除旧的 sudoers 白名单"
+fi
+rm -f /etc/sudoers.d/fnos-desktop.tmp 2>/dev/null || true
 
 # ---------------------------------------------------------------- 4. 目录属主
 install -d -m 0750 -o root -g root /var/lib/fnos-desktop
@@ -123,6 +160,34 @@ install -d -m 0775 /var/lib/fnos-tv/plugin-logs 2>/dev/null
 if [ -d /var/lib/fnos-tv/plugin-logs ]; then
     chown "${DESKTOP_USER}:AppUsers" /var/lib/fnos-tv/plugin-logs 2>/dev/null
     chmod 0775 /var/lib/fnos-tv/plugin-logs 2>/dev/null
+fi
+# 特权 helper 日志：真实文件放 /var/lib/fnos-tv（面板单元的 ReadWritePaths 内），
+# /var/log 下只留软链给人看。原因见 app/privileged/fntv 顶部 LOG_PATH 注释：
+# helper 继承面板的只读 /var，写 /var/log 会静默丢日志。
+install -d -m 0755 -o root -g root /var/lib/fnos-tv 2>/dev/null
+[ -f /var/lib/fnos-tv/privileged.log ] || : > /var/lib/fnos-tv/privileged.log
+chmod 0644 /var/lib/fnos-tv/privileged.log 2>/dev/null
+ln -sfn /var/lib/fnos-tv/privileged.log /var/log/fntv-privileged.log 2>/dev/null
+# 本机口令（架构第 6 项的唯一副本）：安装脚本以 root 建好，
+# 属主给面板用户，属组给桌面用户读得到的组，0640。
+# 以前只处理了旧路径 /var/lib/fnos-tv/local.token，shared/ 这份由面板（非 root）
+# 自己创建——chown 0 静默失败，最后是 fnos-desktop:AppUsers 0640；而桌面用户
+# 不在 AppUsers 组，桌面侧的本机调用（app-start / ai）全 401。
+SHARED_DIR="/var/lib/fnos-tv/shared"
+SHARED_TOKEN="${SHARED_DIR}/local.token"
+# 目录可能已被更早一步（root 跑 panel.py apply）创建成 root:root：
+# install -d 对已存在目录不改属主，必须显式 chown，否则面板后面写 tmp 时
+# 只能继承错误属组，chgrp 又没权限 —— 口令最终还是桌面用户读不到。
+install -d -m 0755 "${SHARED_DIR}" 2>/dev/null
+chown -R "${BUNDLE_USER}:${DESKTOP_GROUP}" "${SHARED_DIR}" 2>/dev/null
+chmod 0755 "${SHARED_DIR}" 2>/dev/null
+if [ ! -s "${SHARED_TOKEN}" ]; then
+    "${PYBIN}" -c 'import secrets; print(secrets.token_hex(24))' > "${SHARED_TOKEN}" 2>/dev/null || :
+fi
+if [ -s "${SHARED_TOKEN}" ]; then
+    chown "${BUNDLE_USER}:${DESKTOP_GROUP}" "${SHARED_TOKEN}" 2>/dev/null
+    chmod 0640 "${SHARED_TOKEN}" 2>/dev/null
+    plog "本机口令已就绪：${BUNDLE_USER}:${DESKTOP_GROUP} 0640"
 fi
 # 两个口令文件必须 0600：本机口令、数据库口令
 for f in /var/lib/fnos-tv/local.token /var/lib/fnos-tv/db.pass; do

@@ -1,0 +1,20 @@
+[Unit]
+Description=飞牛TV桌面 本地后端（%i：live / album / guangya / files）
+PartOf=fntv-session.target
+# 按需启动：点开对应磁贴时由启动器 `systemctl --user start fntv-side@%i`，
+# 空闲 5 分钟后由启动器 stop。所以这里没有 [Install]，不随会话自动拉起；
+# 但声明 PartOf 之后，会话结束（停 fntv-session.target）会一起停掉，
+# 不会再留一个 ppid=1 的后端跑一整晚。
+
+[Service]
+Type=simple
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=@@PY@@ @@DEST@@/server/fnos_tv_svc.py side %i
+WorkingDirectory=/usr/local/bin/fnos-tv-%i
+Restart=on-failure
+RestartSec=2
+# 空闲回收是「主动 stop」：SIGTERM 后 10 秒还没退就整组杀掉，
+# 不能让一个卡住的后端把下一次 start 顶成「已经在跑」。
+TimeoutStopSec=10
+KillMode=mixed
+SyslogIdentifier=fntv-side-%i

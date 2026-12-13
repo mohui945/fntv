@@ -182,7 +182,7 @@ def test_files_do_get_guards_and_nosniff():
 # ---------------------------------------------------------------- FNTV-04
 
 def test_tls_verify_refuses_missing_cert():
-    tp = _load(os.path.join(WWW, "album", "tls_pin.py"), "tls_pin_v3")
+    tp = _load(os.path.join(SERVER, "tls_pin.py"), "tls_pin_v3")
     os.environ.pop("FNOS_TLS_INSECURE", None)
     tp._pin_path = lambda: os.path.join(tempfile.mkdtemp(), "pins.json")
     try:
@@ -194,7 +194,7 @@ def test_tls_verify_refuses_missing_cert():
 
 
 def test_login_refuses_without_tls_pin_module():
-    fl = _load(os.path.join(WWW, "album", "fnos_login.py"), "fnos_login_v3")
+    fl = _load(os.path.join(SERVER, "fnos_login.py"), "fnos_login_v3")
     old = fl.tls_pin
     fl.tls_pin = None
     try:
@@ -269,16 +269,32 @@ def test_all_backend_handlers_have_inbound_timeout():
 # ---------------------------------------------------------------- FNTV-10
 
 def test_wake_and_asr_have_breaker():
+    """FNTV-10：唤醒/识别的「重来」必须有节流，且不能自己造进程编排。
+
+    2.7.83 起这条保证搬到了 systemd 用户单元上：Restart=on-failure +
+    RestartSec 负责重来，StartLimitIntervalSec/StartLimitBurst 负责熔断。
+    启动器这边只要还留着一对 QProcess + 退避定时器，就是两套编排在抢同一
+    个麦克风/模型——所以这里既断言单元参数，也断言启动器不再自己数。
+    """
+    units = os.path.join(ROOT, "app", "packaging")
+    with open(os.path.join(units, "fntv-voice@.service"), encoding="utf-8") as fh:
+        unit = fh.read()
+    assert "Restart=on-failure" in unit
+    assert "RestartSec=" in unit
+    assert "StartLimitBurst=5" in unit and "StartLimitIntervalSec=120" in unit
+    assert "PartOf=fntv-session.target" in unit
+    assert "fnos_tv_svc.py voice %i" in unit
+
     with open(os.path.join(SERVER, "fnos-tv-launcher.py"), encoding="utf-8") as fh:
         src = fh.read()
-    assert "SERVICE_MAX_FAILS" in src and "SERVICE_QUICK_EXIT" in src
-    assert "self._svc_finished(\"wake\")" in src
-    assert "self._svc_finished(\"asr\")" in src
-    # 熔断后不再无条件 5 秒重启
-    assert "self._wake_restart.start(5000)" not in src
-    assert "self._asr_restart.start(5000)" not in src
-    # 重复实例保护
-    assert "self._wake_proc.state() != QProcess.ProcessState.NotRunning" in src
+    # 启动器只发 systemctl，自己数失败/退避/熔断的那套必须彻底消失
+    assert "SERVICE_MAX_FAILS" not in src
+    assert "SERVICE_QUICK_EXIT" not in src
+    assert "self._wake_restart" not in src and "self._asr_restart" not in src
+    assert "_svc_finished" not in src
+    assert "fntv-voice@wake.service" in src and "fntv-voice@asr.service" in src
+    # 熔断后的逃生口：reset-failed 再 start/restart
+    assert "reset-failed" in src
 
 
 # ---------------------------------------------------------------- FNTV-11

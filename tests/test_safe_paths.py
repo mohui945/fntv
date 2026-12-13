@@ -222,6 +222,8 @@ def test_ai_config_not_loopback_exempt():
     la.desktop_home = lambda: ""
 
     class Fake(panel.Handler):
+        command = "POST"
+
         def __init__(self, token=""):
             self.client_address = ("127.0.0.1", 1)
             self.headers = {"Host": "127.0.0.1:18620"}
@@ -230,10 +232,11 @@ def test_ai_config_not_loopback_exempt():
 
     # 改 AI 上游地址任何时候都不免密
     assert Fake()._local_api_ok("/api/ai/config") is False
-    # 口令刚生成的那一次放行（老客户端还没开始带头），之后一律要口令
-    assert Fake()._local_api_ok("/api/ai/chat") is True
+    # 2.7.83 起没有「刚生成就放行」：没带口令一律拒绝
     assert Fake()._local_api_ok("/api/ai/chat") is False
-    tok = la.current()
+    # 2.7.83：口令不再由「第一次调用」顺手生成（那等于刚生成就放行），
+    # 安装脚本/服务启动时显式 ensure()。测试里也显式来一次。
+    tok, _created = la.ensure()
     assert tok, "口令应该已经落盘"
     assert Fake(tok)._local_api_ok("/api/ai/chat") is True
     assert Fake("f" * 48)._local_api_ok("/api/ai/chat") is False

@@ -23,7 +23,12 @@ PLAYBACK_MODE = "1920x1080"
 PLAYBACK_RATE = 60.0
 
 # 面板「显示」卡片写这里（0644，桌面用户读得到；和 tv_apps.json 的镜像同目录）
-DISPLAY_CONF = "/usr/local/share/fnos-tv/display.json"
+# 路径单源在 fntv_contracts/state.py（架构第 3 项：状态只有一个权威副本）
+try:
+    from fntv_contracts import state as _state
+    DISPLAY_CONF = _state.DISPLAY.canonical
+except ImportError:                       # 没部署契约包时退回原路径
+    DISPLAY_CONF = "/usr/local/share/fnos-tv/display.json"
 
 _MODE_RE = re.compile(r"^(\d+)x(\d+)$")
 _RATE_RE = re.compile(r"^(\d+(?:\.\d+)?)([*+]{0,2})$")

@@ -26,7 +26,8 @@ if [ "${avail_kb:-0}" -lt 3145728 ]; then
 fi
 
 # 端口占用
-port="${TRIM_SERVICE_PORT:-18620}"
+. "$(dirname "$0")/fntv-port.env"
+port="${TRIM_SERVICE_PORT:-${FNTV_PANEL_PORT:?缺少 cmd/fntv-port.env：打包不完整}}"
 if ss -ltn 2>/dev/null | grep -q ":${port}[[:space:]]"; then
     fail "端口 ${port} 已被占用，请更换面板端口后再安装。"
 fi

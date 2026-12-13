@@ -1,4 +1,5 @@
 #!/bin/bash
+. "$(dirname "$0")/fntv-port.env" 2>/dev/null || true
 # 安装后：写配置 + 后台启动安装任务（幂等）
 set -u
 
@@ -71,7 +72,7 @@ panel.start_install_async()
 # shellcheck source=gateway_fix.sh
 . "$(dirname "$0")/gateway_fix.sh"
 if fix_gateway; then
-    echo "[install_callback] 入口已写为明文端口 http://<host>:18620/" \
+    echo "[install_callback] 入口已写为明文端口 http://<host>:${FNTV_PANEL_PORT}/" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 else
     echo "[install_callback] 网关改写失败（不影响局域网使用）" \

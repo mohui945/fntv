@@ -39,9 +39,14 @@ def _launcher_dict(name):
 
 
 def test_launcher_album_not_dep_on_nas_package():
-    deps = _launcher_dict("LOCAL_PROXY_DEPS")
-    assert 8766 not in deps, "相册 8766 不能依赖 NAS 装 trim.photos"
-    assert deps.get(8767) == "guangyapan-tv"
+    # 依赖表只有一份（契约包）；启动器只允许引用，不许自己再写一份
+    sys.path.insert(0, os.path.join(ROOT, "app", "lib"))
+    from fntv_contracts import apps as C_APPS, ports as C_PORTS
+    deps = C_APPS.LOCAL_PORT_PKGS
+    assert C_PORTS.ALBUM not in deps, "相册不能依赖 NAS 装 trim.photos"
+    assert deps.get(C_PORTS.GUANGYA) == "guangyapan-tv"
+    src = open(LAUNCHER, encoding="utf-8").read()
+    assert "LOCAL_PROXY_DEPS = dict(C_APPS.LOCAL_PORT_PKGS)" in src
 
 
 def test_panel_album_port_not_dep():
@@ -82,7 +87,7 @@ def test_frontend_layout_error_visible():
     assert "tries<MAX" in js and "(st.items||[]).length" in js, "空数据没重试"
 
 
-def test_layout_state_bootstraps_missing_conf():
+def test_layout_state_bootstraps_missing_conf(monkeypatch, tmp_path):
     """清单不存在时 /api/tv-layout 不能回空，必须按需补默认清单（2.7.55）。
 
     真机：干净机首装，面板早于第 16 步「生成 TV 应用清单」就被打开了，
@@ -90,7 +95,11 @@ def test_layout_state_bootstraps_missing_conf():
     用户以为「首页布局卡住了」。
     """
     panel = _load_panel()
-    conf = panel.TV_APPS_CONF
+    # 非 root 测试机上 /var/apps 不可写：把权威副本与镜像都指到临时目录，
+    # 测的是「补清单」这条逻辑，不是文件权限。
+    conf = str(tmp_path / "tv_apps.json")
+    monkeypatch.setattr(panel, "TV_APPS_CONF", conf)
+    monkeypatch.setattr(panel, "TV_CONF_MIRROR", str(tmp_path / "mirror.json"))
     if os.path.exists(conf):
         os.remove(conf)
     st = panel._layout_state()

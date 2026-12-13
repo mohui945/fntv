@@ -481,6 +481,55 @@ SHIM_JS = r"""
     try { v.dispatchEvent(new Event('loadedmetadata')); v.dispatchEvent(new Event('playing')); } catch (e) {}
   }
 
+  // 0) 站点契约声明「视频统一走原生」（sites[].nativeVideo，随
+  //    window.__FNTV_PORTS 下发）：直链视频一开播就交给 mpv 硬解，页面 UI、
+  //    焦点、切集都保留。这样飞牛影视/相册/文件不再分「网页软解」和
+  //    「出错才转 mpv」两条渲染路径。表缺失（老包/单测）时退回原来的
+  //    「出错才接管」，行为不变。
+  function nativeFirstSite() {
+    try {
+      var ports = window.__FNTV_PORTS || {};
+      var sites = ports.sites || [];
+      if (!sites.length) return false;
+      var hp = (location.host || '').toLowerCase();
+      var h = hp.split(':')[0] || '', p = hp.split(':')[1] || '';
+      var path = location.pathname || '';
+      for (var i = 0; i < sites.length; i++) {
+        var st = sites[i] || {};
+        if (!st.nativeVideo) continue;
+        if (st.hosts && st.hosts.length && st.hosts.indexOf(h) < 0) continue;
+        if (st.ports && st.ports.length) {
+          if (!p || st.ports.indexOf(parseInt(p, 10)) < 0) continue;
+        }
+        if (st.paths && st.paths.length) {
+          var hit = false;
+          for (var j = 0; j < st.paths.length; j++) {
+            if (path.indexOf(st.paths[j]) === 0) { hit = true; break; }
+          }
+          if (!hit) continue;
+        }
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  document.addEventListener('play', function(ev){
+    try {
+      var v = ev.target;
+      if (!v || v.tagName !== 'VIDEO') return;
+      if (S.active && S.el === v) return;
+      var src = v.currentSrc || v.src || '';
+      if (!/^https?:/i.test(src)) return;            // blob: 交给 MSE 嗅探
+      if (!nativeFirstSite()) return;
+      var r = v.getBoundingClientRect();
+      var vw = window.innerWidth, vh = window.innerHeight;
+      // 只接管「真在播画面」的元素：缩略图/预览小窗放过
+      if (r.width < vw * 0.2 || r.height < vh * 0.12) return;
+      takeOver(v, src, v.currentTime || 0);
+    } catch (e) {}
+  }, true);
+
   // 1) 浏览器解不了 → 接管（元素保持原位，mpv 盖在上面）
   document.addEventListener('error', function(ev){
     var v = ev.target;

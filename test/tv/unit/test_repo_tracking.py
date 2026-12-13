@@ -22,18 +22,20 @@ ROOT = Path(__file__).resolve().parents[3]
 # 以及启动器运行期 import / 注入时必须找到的那几个模块（缺了就是启动即崩，
 # 而工作区里文件都在，本地跑得好好的，只有克隆出来才炸）。
 REQUIRED = [
+    # 直播后端只留接口（2.7.85 删了网页版 UI，页面由原生窗口负责）
     "app/www/tv/server.py",
-    "app/www/tv/index.html",
-    "app/www/tv/player.html",
-    "app/www/tv/js/app.js",
-    "app/www/tv/js/player.js",
     "app/www/album/server.py",
-    "app/www/album/album_client.py",
     "app/www/album/static/index.html",
     # 启动器 import 的（缺一个 import 就失败）
     "app/server/native_player.py",
     "app/server/live_native.py",
     "app/server/tv_volume.py",
+    # 公共契约包（所有进程都 import 它）
+    "app/lib/fntv_contracts/__init__.py",
+    "app/lib/fntv_contracts/ports.py",
+    "app/lib/fntv_contracts/paths.py",
+    "app/lib/fntv_contracts/api.py",
+    "app/lib/fntv_contracts/apps.py",
     "app/server/tvuser.py",
     # 运行期按名字读出来注入页面的（check_static.sh 会校验这四份的拼接）
     "app/server/tv_inject.js",

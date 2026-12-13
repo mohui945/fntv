@@ -1,4 +1,5 @@
 #!/bin/bash
+. "$(dirname "$0")/fntv-port.env" 2>/dev/null || true
 # 升级/恢复后：补齐目录与配置（幂等），并后台重跑一次安装流程，
 # 让新版本的系统集成（默认 locale、.xsessionrc、默认浏览器等）落到已有安装上。
 set -u
@@ -57,7 +58,7 @@ fi
 # shellcheck source=gateway_fix.sh
 . "$(dirname "$0")/gateway_fix.sh"
 if fix_gateway; then
-    echo "[upgrade_callback] 入口已写为明文端口 http://<host>:18620/" \
+    echo "[upgrade_callback] 入口已写为明文端口 http://<host>:${FNTV_PANEL_PORT}/" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 else
     echo "[upgrade_callback] 网关改写失败（不影响局域网使用）" \

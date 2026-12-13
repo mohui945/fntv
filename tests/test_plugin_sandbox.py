@@ -135,15 +135,16 @@ def test_spawn_wraps_command(tmp_path, monkeypatch):
     assert w.status == "error"
 
 
-def test_spawn_plain_without_sandbox(tmp_path, monkeypatch):
+def test_spawn_refuses_without_sandbox(tmp_path, monkeypatch):
+    """2.7.83 起：没有 bwrap 就拒绝运行，不退回直跑。"""
     monkeypatch.setattr(H, "sandbox_supported", lambda: False)
     root, main = _tmproot(tmp_path)
     monkeypatch.setattr(H.P, "PLUGINS_ROOT", str(root))
-    seen = {}
+    called = {"n": 0}
 
     def fake_popen(argv, **kw):
-        seen["argv"] = list(argv)
-        raise OSError("test-stop")
+        called["n"] += 1
+        raise OSError("must not be called")
 
     monkeypatch.setattr(H.subprocess, "Popen", fake_popen)
     w = H.PluginWorker({"id": "probe", "version": "1.0.0",
@@ -151,5 +152,6 @@ def test_spawn_plain_without_sandbox(tmp_path, monkeypatch):
                         "manifest": {"name": "probe", "tile": {}}},
                        cache_dir=str(tmp_path / "data"))
     assert w._spawn() is False
-    assert seen["argv"][0] != H.SANDBOX_BIN
-    assert seen["argv"][-1] == main
+    assert called["n"] == 0, "没有沙箱时不该起进程"
+    assert w.status == "error"
+    assert "bwrap" in (w.error or "")

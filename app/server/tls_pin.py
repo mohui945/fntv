@@ -31,10 +31,12 @@ def _pin_path():
     if override:
         return override
     home = os.path.expanduser("~")
+    # 不放 /tmp：/tmp 谁都能先建同名文件（含 .part），先把指纹写进去就等于
+    # 让本地任意用户替我们「首次信任」——TOFU 从此失效。宁可没有位置，
+    # 由 verify() 直接拒绝连接（fail-closed），也不退到公共目录。
     candidates = [
         os.path.join(home, ".cache", "fnos-tv-album", _PIN_NAME),
         "/var/lib/fnos-desktop/" + _PIN_NAME,
-        "/tmp/fnos-tv-" + _PIN_NAME,
     ]
     for path in candidates:
         directory = os.path.dirname(path)
@@ -47,10 +49,7 @@ def _pin_path():
     return ""
 
 
-def _load():
-    path = _pin_path()
-    if not path:
-        return {}
+def _load(path):
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -59,18 +58,17 @@ def _load():
         return {}
 
 
-def _save(pins):
-    path = _pin_path()
-    if not path:
-        return
+def _save(pins, path):
+    """落盘失败必须抛：写不进去而假装记住了，下次连接就成了「永远首次」。"""
+    tmp = path + ".part"
     try:
-        tmp = path + ".part"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(pins, fh)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
-    except OSError:
-        pass
+    except OSError as exc:
+        raise ssl.SSLError("TLS 指纹无法保存到 %s（%s）：拒绝在无法固定的连接上继续"
+                           % (path, exc))
 
 
 def insecure():
@@ -109,20 +107,23 @@ def verify(host, der_cert, strict=True):
     if insecure():
         return
     if not der_cert:
-        if strict:
-            raise ssl.SSLError("拿不到对端证书，拒绝在未校验的连接上继续（%s）"
-                               % (host or "?"))
-        print("[tls] 取不到对端证书，无法校验指纹：%s" % (host or "?",),
-              flush=True)
-        return
+        # 2.7.83：strict=False 也拒了。取不到证书时「仅告警继续」等于给中间人
+        # 留了一条固定可用的降级路径；websockets 正常都能拿到 ssl_object，
+        # 拿不到属于异常环境，应该显式失败而不是静默放行。
+        raise ssl.SSLError("拿不到对端证书，拒绝在未校验的连接上继续（%s）"
+                           % (host or "?"))
     fingerprint = hashlib.sha256(der_cert).hexdigest()
     key = (host or "").lower()
     with _LOCK:
-        pins = _load()
+        path = _pin_path()
+        if not path:
+            raise ssl.SSLError("没有可写的指纹目录（%s）：无法固定证书，拒绝连接"
+                               % (key,))
+        pins = _load(path)
         recorded = pins.get(key)
         if not recorded:
             pins[key] = fingerprint
-            _save(pins)
+            _save(pins, path)
             return
         if hmac.compare_digest(recorded, fingerprint):
             return
@@ -132,14 +133,15 @@ def verify(host, der_cert, strict=True):
 
 
 def verify_websocket(ws, host):
-    """websockets 连接建立后校验对端证书；取不到证书只告警（保持兼容）。"""
+    """websockets 连接建立后校验对端证书；取不到证书即失败（不再只告警）。"""
+    der = None
     try:
         transport = getattr(ws, "transport", None)
         sslobj = transport.get_extra_info("ssl_object") if transport else None
         der = sslobj.getpeercert(binary_form=True) if sslobj else None
     except Exception:
         der = None
-    verify(host, der, strict=False)
+    verify(host, der)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):

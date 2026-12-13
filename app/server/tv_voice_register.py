@@ -24,8 +24,19 @@ import os
 import sys
 import tempfile
 import urllib.request
+# 端口/接口来自公共契约包（仓库 app/lib，装机 /usr/local/bin）
+_REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
+              os.path.dirname(os.path.abspath(__file__))):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
 
-PANEL = os.environ.get("FNOS_TV_PANEL") or "http://127.0.0.1:18620"
+
+
+PANEL = os.environ.get("FNOS_TV_PANEL") or C_PORTS.PANEL_URL
 CONF_CANDIDATES = ("/var/apps/fnos-desktop/etc/tv_apps.json",
                    "/usr/local/share/fnos-tv/tv_apps.json")
 MIRROR = "/usr/local/share/fnos-tv/tv_apps.json"

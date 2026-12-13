@@ -9,6 +9,20 @@
 - 安装任务在后台执行并写状态文件，避免安装向导长时间阻塞
 """
 
+import os, sys
+# 公共契约包（端口/路径/接口名/内置应用清单只在这里定义一次）。
+# 仓库布局从 ../lib 找，装机布局从 /usr/local/bin 找，两条都不需要 PYTHONPATH。
+_REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+else:                                            # 契约包缺失就不启动，不猜默认值
+    raise SystemExit("fntv_contracts 缺失：安装不完整（面板无法确定端口与路径）")
+from fntv_contracts import api as C_API, apps as C_APPS, paths as C_PATHS, ports as C_PORTS
+from fntv_contracts import state as C_STATE
+
 import argparse
 import glob
 import grp
@@ -38,6 +52,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import UnixStreamServer, ThreadingMixIn
 from urllib.parse import urlparse, parse_qs
+
 
 # 视频/音频驱动体检模块（同目录 hw_driver.py）。这里用 try 包住是刻意的：
 # 驱动模块缺失或导入失败时，面板必须照常启动——否则用户连「修驱动」的入口
@@ -154,12 +169,13 @@ APP = "fnos-desktop"
 # 面板在这里做一层薄转发：把 /api/remote/cmd 的 JSON 原样交给代理，把代理的
 # JSON 原样回给手机。代理不可达就明确回 agent_unreachable，让手机端去提示，
 # 而不是抛 500。
-REMOTE_AGENT_URL = os.environ.get("FNOS_TV_REMOTE_AGENT_URL", "http://127.0.0.1:18690/cmd")
+REMOTE_AGENT_URL = os.environ.get("FNOS_TV_REMOTE_AGENT_URL") or (
+    "http://127.0.0.1:%d/cmd" % C_PORTS.REMOTE)
 # 语音走同一条线，只是端点不同：手机把 WAV 交给这里，这里原样丢给代理识别。
 REMOTE_VOICE_URL = os.environ.get(
     "FNOS_TV_REMOTE_VOICE_URL",
     REMOTE_AGENT_URL[:-4] + "/voice" if REMOTE_AGENT_URL.endswith("/cmd") else
-    "http://127.0.0.1:18690/voice")
+    "http://127.0.0.1:%d/voice" % C_PORTS.REMOTE)
 # WAV 最大 4MB（代理侧同样限制）。JSON 的 64KB 上限对音频不够用。
 MAX_VOICE_BODY = 4 * 1024 * 1024
 def _path_prefix():
@@ -448,6 +464,22 @@ def _const_eq(a, b):
         return False
 
 
+_DESKTOP_PORTS = {"5666": "http", "5667": "https"}
+
+
+def _frame_ancestors(host_header):
+    """CSP frame-ancestors 白名单：'self' + 同机飞牛桌面端口（fail-closed）。"""
+    extra = (os.environ.get("FNTV_FRAME_ANCESTORS") or "").split()
+    host = _host_port(host_header)[0]
+    parts = ["'self'"] + list(extra)
+    if host and host.replace(".", "").replace("-", "").isalnum():
+        allowed = dict(_DESKTOP_PORTS)
+        allowed[str(C_PORTS.PANEL)] = "http"
+        for port, scheme in sorted(allowed.items()):
+            parts.append("%s://%s:%s" % (scheme, host, port))
+    return " ".join(parts)
+
+
 def _host_port(value, scheme="http"):
     """把 `host:port` 或带协议的 Origin 归一成 (hostname, port)。"""
     raw = str(value or "").strip()
@@ -628,6 +660,9 @@ LOCK_PATH = os.path.join(PKGVAR, "install.lock")
 # 面板以包用户 fnos-desktop 运行，一切需要 root 的动作都经这个固定路径的
 # helper（sudoers 逐条白名单），详见 docs/privileged-separation.md。
 HELPER = "/usr/lib/fntv/privileged/fntv"
+# 特权服务客户端模块句柄（见 _privd_client）。None=还没加载；"_ERR" 表示加载失败。
+_PRIVD_MOD = None
+_PRIVD_MOD_ERR = ""
 SPOOL_DIR = "/run/fntv"                    # 归 fnos-desktop 所有，root 只读不写
 MEDIATV_SPOOL = os.path.join(SPOOL_DIR, "mediatv.json")
 DB_PASS_FILE = "/var/lib/fnos-tv/db.pass"  # 数据库专用角色口令（0600）
@@ -651,7 +686,7 @@ TV_LAUNCHER = "/usr/local/bin/fnos-tv-launcher"
 TV_ASSETS_DIR = "/usr/local/share/fnos-tv/assets"
 # tv_apps.json 的只读镜像：@appconf 目录在某些机器上带 ACL，桌面用户读不到，
 # 启动器优先读 /var/apps 下的原件，读不到时退回这份镜像。
-TV_CONF_MIRROR = "/usr/local/share/fnos-tv/tv_apps.json"
+TV_CONF_MIRROR = C_STATE.TV_APPS.mirrors[0]
 # 直播源（聚合 M3U 地址）：面板里填，电视上「直播」应用直接读。
 # 存两份：@appconf 下给面板自己读；/usr/local/share 下是 0644 镜像，
 # 给桌面用户的直播后端读（@appconf 目录在某些机器上带 ACL，普通用户读不到）。
@@ -705,8 +740,8 @@ cd "$APP_DIR" 2>/dev/null || true
 exec python3 "$ENTRY" "$@" >> "$LOG" 2>&1
 """
 
-LIVE_SOURCE_CONF = "/usr/local/apps/@appconf/fnos-desktop/live_source.json"
-LIVE_SOURCE_MIRROR = "/usr/local/share/fnos-tv/live_source.json"
+LIVE_SOURCE_CONF = C_STATE.LIVE_SOURCE.canonical
+LIVE_SOURCE_MIRROR = C_STATE.LIVE_SOURCE.mirrors[0]
 MAX_M3U_BYTES = 8 * 1024 * 1024   # 8 MB；正常聚合源远小于这个量级
 M3U_FETCH_DEADLINE = 30           # 秒；拉取总时限（BUG-5），防慢速响应无限占线程
 
@@ -749,18 +784,18 @@ def sync_live_source_mirror():
             data = json.load(fh)
         if not isinstance(data, dict) or not (data.get("m3u") or "").strip():
             return False
-        body = json.dumps(data, ensure_ascii=False, indent=2)
         try:
             with open(LIVE_SOURCE_MIRROR, encoding="utf-8") as fh:
-                old = fh.read()
-        except OSError:
-            old = ""
-        if old == body:
+                old = json.load(fh)
+        except (OSError, ValueError):
+            old = None
+        if old == data:
             return True
-        os.makedirs(os.path.dirname(LIVE_SOURCE_MIRROR), exist_ok=True)
-        atomic_write(LIVE_SOURCE_MIRROR, body, mode=0o644)
-        log("直播源镜像已同步：%s" % LIVE_SOURCE_MIRROR)
-        return True
+        # 镜像统一走契约包（唯一写镜像的入口，原子写 + 持锁）
+        if C_STATE.publish_mirrors("live_source", data):
+            log("直播源镜像已同步：%s" % LIVE_SOURCE_MIRROR)
+            return True
+        return False
     except (OSError, ValueError) as exc:
         log("同步直播源镜像失败：%r" % (exc,))
         return False
@@ -1626,7 +1661,7 @@ def count_live_channels(src):
     return -1
 TV_SESSION = "/usr/local/bin/fnos-tv-session"
 TV_XSESSIONS = "/usr/share/xsessions/fnos-tv.desktop"
-TV_APPS_CONF = os.path.join(PKGETC, "tv_apps.json")
+TV_APPS_CONF = C_STATE.TV_APPS.canonical
 # BUG-3 修复：tv_apps.json 有三条读改写路径（60s sync 循环、GET 补图标、
 # POST 保存），此前全程无锁，atomic_write 只防撕裂读不防丢失更新——
 # sync 用旧快照覆盖用户刚保存的清单。所有读改写统一持这把锁。
@@ -2081,7 +2116,7 @@ def atomic_write(path, text, mode=0o644):
 # （里面还有面板口令），而读这个值的启动器跑在桌面用户下，读 conf 会被权限挡回来
 # ——第一版就写进了 conf，面板显示保存成功、桌面照旧 10 分钟关屏，日志里才看出
 # 读到的是默认值。这里跟 display.json 一样：单独一个小 json，0644，谁都能读。
-SCREEN_CONF = os.environ.get("FNOS_TV_SCREEN_CONF") or "/usr/local/share/fnos-tv/screen.json"
+SCREEN_CONF = os.environ.get("FNOS_TV_SCREEN_CONF") or C_STATE.SCREEN.canonical
 SCREEN_IDLE_DEFAULT = 600     # 10 分钟，跟改造前写死的值一致
 SCREEN_IDLE_MAX = 7200        # 2 小时，再长就等于关不掉了，真不想关请选 0
 
@@ -2191,18 +2226,51 @@ def am_root():
     return os.geteuid() == 0
 
 
-def helper(*args, timeout=60):
-    """经 sudo 调特权 helper。参数只能是 helper 表里的枚举值。
+def _privd_client():
+    """特权服务客户端（把 /usr/lib/fntv/privileged/fntv 当模块加载）。
 
-    面板正常以包用户运行；以 root 运行时不再经 helper（安装期直接调实现）。
+    只有这一个实现：动词表、参数校验、socket 协议都在 helper 源码里，面板不
+    复制一份——以前「契约靠复制粘贴」正是两边校验慢慢长歪的根源。
+    """
+    global _PRIVD_MOD, _PRIVD_MOD_ERR
+    if _PRIVD_MOD is not None or _PRIVD_MOD_ERR:
+        return _PRIVD_MOD
+    try:
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        # helper 没有 .py 后缀：spec_from_file_location() 对无扩展名文件返回
+        # None（真机 2.7.83 装机即因此加载失败，面板所有特权动作全部 127）。
+        # 必须显式给 loader。
+        spec = importlib.util.spec_from_loader(
+            "fntv_privd_client", SourceFileLoader("fntv_privd_client", HELPER))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PRIVD_MOD = mod
+    except Exception as exc:                       # noqa: BLE001
+        _PRIVD_MOD_ERR = repr(exc)
+        log("特权服务客户端加载失败：%r" % (exc,))
+    return _PRIVD_MOD
+
+
+def helper(*args, timeout=60):
+    """调特权服务。参数只能是 helper 表里的枚举值。
+
+    2.7.83 起不再 `sudo -n /usr/lib/fntv/privileged/fntv ...`：那套「sudoers
+    逐条白名单 + 每次 fork 一个 root 进程」把提权边界做成了点状，而且面板用户
+    自己就能按名单调，等于把 root 动作摊在用户会话里。现在只有一个 root 常驻
+    守护（fntv-privd.service），面板走 unix socket；socket 不在就直接失败，
+    不退回 sudo（fail-closed）。
     """
     if am_root():
-        return 3, "面板以 root 运行，拒绝经 helper 提权"
+        return 3, "面板以 root 运行，拒绝经特权服务提权"
+    mod = _privd_client()
+    if mod is None:
+        return 127, "特权服务客户端不可用：%s" % (_PRIVD_MOD_ERR or "未知")
     try:
-        rc, out = run(["sudo", "-n", HELPER] + [str(a) for a in args],
-                      timeout=timeout)
+        rc, out = mod.privd_call(str(args[0]), [str(a) for a in args[1:]],
+                                 timeout=timeout)
     except Exception as exc:                       # noqa: BLE001
-        return 3, "[helper] %r" % (exc,)
+        return 3, "[privd] %r" % (exc,)
     if rc != 0:
         log("特权动作 %r 失败 rc=%s %s"
             % (args, rc, (out or "").strip()[:200]))
@@ -2798,10 +2866,29 @@ def get_state():
         try:
             with open(pid_file, encoding="utf-8") as fh:
                 pid = int(fh.read().strip())
-            os.kill(pid, 0)
+        except PermissionError:
+            # 面板用户读不到 root 写的锁：不能据此判死（保守当活着，
+            # 由安装自己写 done/failed 收尾）。
+            pid = 0
             alive = True
         except (OSError, ValueError):
-            alive = False
+            pid = 0
+        if pid:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                # 2.7.91：安装进程是 root（fntv-privd 里跑），面板用户
+                # os.kill 必然 EPERM。以前这里一并当「已退出」，于是全新
+                # 安装时进度条永远停 0%、「安装进程已退出」（真机复现）。
+                alive = True
+            except OSError:
+                alive = False
+        if not alive and not pid and time.time() - float(st.get("ts") or 0) < 180:
+            # 刚排队、锁还没写上的窗口，别急着判失败
+            alive = True
         if not alive:
             return {"state": "failed", "step": "安装进程已退出",
                     "progress": 0, "error": "请查看安装日志", "ts": int(time.time())}
@@ -3348,8 +3435,8 @@ def ensure_gateway_upstream(settle=12, tries=2):
     if state == "registered":
         log("统一网关已注册 %s" % GATEWAY_PREFIX)
         return True
-    log("统一网关仍未注册 %s，手机 App 里点开会是 Not Found；局域网 http://<NAS>:18620/ 仍可用"
-        % GATEWAY_PREFIX)
+    log("统一网关仍未注册 %s，手机 App 里点开会是 Not Found；"
+        "局域网 http://<NAS>:%d/ 仍可用" % (GATEWAY_PREFIX, C_PORTS.PANEL))
     _schedule_app_rekick()
     return True
 
@@ -3753,11 +3840,11 @@ def ensure_user_files(user):
     home = user_home(user)
     if not home or not os.path.isdir(home):
         log("用户主目录不存在，跳过：%s" % user)
-        return
+        return False
     try:
         owner = pwd.getpwnam(user).pw_uid
     except KeyError:
-        return
+        return False
     xsessionrc = os.path.join(home, ".xsessionrc")
     atomic_write(xsessionrc, TV_XSESSIONRC, mode=0o644)
     try:
@@ -3776,6 +3863,9 @@ def ensure_user_files(user):
     except OSError:
         pass
     log("已写入用户桌面环境变量：%s" % user)
+    # 必须显式返回：cmd_user_files 用它的返回值拼 {"ok": ...}，早先这里漏了
+    # return，None 恒为假 → helper 每次都 rc=1「失败」，而其实文件已写好。
+    return True
 
 
 def ensure_root_audio_quiet():
@@ -4184,7 +4274,7 @@ Icon=video-display
 # 多屏/分辨率变化没人兜底；也不能 Exec=openbox-session——openbox 只会跑
 # XDG autostart，启动器不在其中（真机实测：登录后只有 openbox 没有 UI）。
 # 所以由本脚本把两者串起来：后台起启动器，exec openbox 管窗口。
-TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC=/usr/local/apps/@appcenter/fnos-desktop/www/album\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in server.py album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 清掉上次残留的后端进程：手动/异常退出时它们会继续占着端口，\n# 新会话启动再拉就会 bind: Address already in use。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\nsleep 1\n# 遥控代理：手机的按键/触控板/音量/语音/打开应用全走它（18690）。\n# 以前会话里根本没有这一步 —— 装完桌面看着正常，手机遥控却是死的，\n# 得手工 setsid 起，一重启又没了。跟桌面同生共死才对。\n# token 落在桌面用户 ~/.local/state/fnos-tv/remote-token，面板每次转发前现读。\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n(\n    while :; do\n        /usr/bin/python3 /usr/local/apps/@appcenter/fnos-desktop/server/tv_remote_agent.py --port 18690\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        # 临时文件不能写死 /tmp：以前是 /tmp/fnos-tv-picom.conf，某次用 root 跑会话\n        # 留下 644 的 root 文件，之后桌面用户每个会话都写不进去 —— picom 一次都没\n        # 起来过（日志里三条 Permission denied），没有合成器，半透明浮层只能退回\n        # 抓屏、脏帧更容易留在屏上。改放 $XDG_RUNTIME_DIR（每用户 0700，logout 自清）。\n        PICOM_DIR=\"${XDG_RUNTIME_DIR:-/tmp}/fnos-tv\"\n        mkdir -p \"$PICOM_DIR\" 2>/dev/null || PICOM_DIR=/tmp\n        PICOM_CONF=\"$PICOM_DIR/picom.conf\"\n        PICOM_LOG=\"$PICOM_DIR/picom.log\"\n        rm -f \"$PICOM_CONF\" \"$PICOM_LOG\" 2>/dev/null\n        cat > \"$PICOM_CONF\" <<\'PICOM\'\n# xrender 是 CPU 合成：4K 一帧要搬整屏，桌面每秒重绘 15 次（宠物走动）时\n# 实测 GPU 有 21~27% 的采样卡在 100%、启动器吃 9~12% 单核；glx 同一场景\n# 只有 6.8% / 4.6%。老机器起不来 glx 会自动退 xrender（见下）。\nvsync = true;\n# 全屏 kiosk 窗口本来就没什么可合成的：不加这一句，宠物每走一帧 picom 都要\n# 重做一遍整屏 4K，实测 24fps 走动时 GPU 均值 35%；加上之后同一场景 11.6%。\n# 有 ARGB 浮层（语音/音量）时它会自动回到合成状态，浮层的真透明不受影响。\nunredir-if-possible = true;\nuse-damage = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config \"$PICOM_CONF\" --backend glx >>\"$PICOM_LOG\" 2>&1 &\n        sleep 0.8\n        # glx 起不来（没 EGL 的老机器）退一档 xrender，再不行交给下面的 xcompmgr。\n        if ! pgrep -x picom >/dev/null 2>&1; then\n            setsid picom --config \"$PICOM_CONF\" --backend xrender >>\"$PICOM_LOG\" 2>&1 &\n            sleep 0.6\n        fi\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\nif [ -f "$RC" ]; then\n    exec openbox --config-file "$RC"\nfi\nexec openbox-session\n'
+TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC=/usr/local/apps/@appcenter/fnos-desktop/server\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 会话服务组：遥控代理（fntv-remote）、本地后端（fntv-side@）、语音\n# （fntv-voice@）都是 systemd 用户单元，不再由这个脚本 pkill / while 循环\n# 各管一套。脚本只负责两件事：会话开始时 start，会话结束时 stop。\n#\n# 为什么要显式 stop：这台机器 logind 开了 Linger（loginctl show-user 显示\n# Linger=yes），注销后 user manager 和它的单元照样活着；不 stop 就会留下\n# 一整组服务占着端口和内存，下一个会话直接撞端口。\nXDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"\nexport XDG_RUNTIME_DIR\nsystemctl --user stop fntv-session.target 2>/dev/null\n# 旧版本（<2.7.83）的后端/遥控代理是会话脚本 Popen、while 循环拉起来的，\n# 不归 systemd 管。单元刚停干净，此刻还活着的只能是旧代码留下的孤儿，\n# 清一次免得撞端口；新版本里这几条永远打不到东西（进程都在单元的 cgroup\n# 里，已随上一条一起停掉）。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n# 单元文件装在 /etc/systemd/user（随包安装），用户管理器要重扫一次才认得\n# 新版本；第一次会话尤其需要。\nsystemctl --user daemon-reload 2>/dev/null\nsystemctl --user import-environment DISPLAY XAUTHORITY LANG LC_ALL 2>/dev/null\nif systemctl --user start fntv-session.target 2>/dev/null; then\n    echo "[fnos-tv-session] 会话服务组已启动（fntv-session.target）"\nelse\n    echo "[fnos-tv-session] 会话服务组启动失败：单元没装？语音/遥控/本地后端将不可用"\nfi\nstop_group() {\n    systemctl --user stop fntv-session.target 2>/dev/null\n}\n# EXIT / TERM / INT 都要收：面板「停止桌面」发的是 TERM，正常退出走 EXIT。\n# 不靠「会话结束自动清理」——Linger=yes 的机器上那条路根本不存在。\ntrap \'stop_group\' EXIT\ntrap \'stop_group; exit 0\' TERM INT HUP\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        # 临时文件不能写死 /tmp：以前是 /tmp/fnos-tv-picom.conf，某次用 root 跑会话\n        # 留下 644 的 root 文件，之后桌面用户每个会话都写不进去 —— picom 一次都没\n        # 起来过（日志里三条 Permission denied），没有合成器，半透明浮层只能退回\n        # 抓屏、脏帧更容易留在屏上。改放 $XDG_RUNTIME_DIR（每用户 0700，logout 自清）。\n        PICOM_DIR=\"${XDG_RUNTIME_DIR:-/tmp}/fnos-tv\"\n        mkdir -p \"$PICOM_DIR\" 2>/dev/null || PICOM_DIR=/tmp\n        PICOM_CONF=\"$PICOM_DIR/picom.conf\"\n        PICOM_LOG=\"$PICOM_DIR/picom.log\"\n        rm -f \"$PICOM_CONF\" \"$PICOM_LOG\" 2>/dev/null\n        cat > \"$PICOM_CONF\" <<\'PICOM\'\n# xrender 是 CPU 合成：4K 一帧要搬整屏，桌面每秒重绘 15 次（宠物走动）时\n# 实测 GPU 有 21~27% 的采样卡在 100%、启动器吃 9~12% 单核；glx 同一场景\n# 只有 6.8% / 4.6%。老机器起不来 glx 会自动退 xrender（见下）。\nvsync = true;\n# 全屏 kiosk 窗口本来就没什么可合成的：不加这一句，宠物每走一帧 picom 都要\n# 重做一遍整屏 4K，实测 24fps 走动时 GPU 均值 35%；加上之后同一场景 11.6%。\n# 有 ARGB 浮层（语音/音量）时它会自动回到合成状态，浮层的真透明不受影响。\nunredir-if-possible = true;\nuse-damage = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config \"$PICOM_CONF\" --backend glx >>\"$PICOM_LOG\" 2>&1 &\n        sleep 0.8\n        # glx 起不来（没 EGL 的老机器）退一档 xrender，再不行交给下面的 xcompmgr。\n        if ! pgrep -x picom >/dev/null 2>&1; then\n            setsid picom --config \"$PICOM_CONF\" --backend xrender >>\"$PICOM_LOG\" 2>&1 &\n            sleep 0.6\n        fi\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\n# 不能 exec：exec 把 shell 换掉之后 trap 就永远不会跑，fntv-session.target\n# 会跨会话活下去（Linger=yes）。这里前台跑 openbox，回来再收尾。\nif [ -f "$RC" ]; then\n    openbox --config-file "$RC"\nelse\n    openbox-session\nfi\ncode=$?\necho "[fnos-tv-session] openbox 退出（code=$code），结束会话"\n# 启动器看门狗在后台子 shell 里，openbox 走了它不会自己退：先收它，\n# 再由 stop_group / EXIT trap 收掉整组服务。\npkill -f \'/usr/local/bin/fnos-tv-launcher\' 2>/dev/null\nstop_group\nexit 0\n'
 
 def ensure_tv_assets():
     """把随包发布的 TV 素材（背景图 / 入口图标）部署到 /usr/local/share。
@@ -4705,6 +4795,8 @@ SHIP_PATHS = [
     "/usr/local/bin/tv_home_grid.py",
     "/usr/local/bin/fntv_plugin.py",
     "/usr/local/bin/fnos-tv-plugin",
+    # 公共契约包（装到 /usr/local/bin，与各入口脚本同目录）
+    "/usr/local/bin/fntv_contracts",
     # 三个本地后端（直播 / 相册 / 光鸭反代）
     "/usr/local/bin/fnos-tv-live",
     "/usr/local/bin/fnos-tv-album",
@@ -4939,9 +5031,12 @@ def ensure_tv_session():
             if os.path.isdir(album_dst):
                 _sh.rmtree(album_dst)
             _sh.copytree(album_src, album_dst)
-            client_src = os.path.join(APPDEST, "server", "album_client.py")
-            if os.path.isfile(client_src):
-                _sh.copyfile(client_src, os.path.join(album_dst, "album_client.py"))
+            # 会话模块只有 app/server 下一份；www/album 不再自带副本
+            for mod in ("album_client.py", "cdp_cookies.py", "fnos_login.py",
+                        "tls_pin.py", "tvuser.py"):
+                mod_src = os.path.join(APPDEST, "server", mod)
+                if os.path.isfile(mod_src):
+                    _sh.copyfile(mod_src, os.path.join(album_dst, mod))
             for root, _dirs, files in os.walk(album_dst):
                 for f in files:
                     os.chmod(os.path.join(root, f), 0o644)
@@ -4960,10 +5055,9 @@ def ensure_tv_session():
             if os.path.isdir(files_dst):
                 _sh.rmtree(files_dst)
             _sh.copytree(files_src, files_dst)
-            album_dir = os.path.join(APPDEST, "www", "album")
             for mod in ("album_client.py", "cdp_cookies.py", "fnos_login.py",
                         "tls_pin.py", "tvuser.py"):
-                src_mod = os.path.join(album_dir, mod)
+                src_mod = os.path.join(APPDEST, "server", mod)
                 if os.path.isfile(src_mod):
                     _sh.copyfile(src_mod, os.path.join(files_dst, mod))
             for root, _dirs, files in os.walk(files_dst):
@@ -5043,6 +5137,27 @@ def ensure_tv_session():
         ("fntv_plugin.py", "fntv_plugin.py", 0o644),
         ("tv_plugin_register.py", "fnos-tv-plugin", 0o755),
     )
+    # 公共契约包：所有进程都 import 它，整目录铺到 /usr/local/bin
+    # （入口脚本同目录，import 直接能找到）并留一份在 /usr/lib/fntv/python。
+    contracts_src = os.path.join(APPDEST, "lib", "fntv_contracts")
+    if os.path.isdir(contracts_src):
+        for dst_dir in ("/usr/local/bin/fntv_contracts",
+                        "/usr/lib/fntv/python/fntv_contracts"):
+            try:
+                if os.path.isdir(dst_dir):
+                    _sh.rmtree(dst_dir)
+                _sh.copytree(contracts_src, dst_dir,
+                             ignore=_sh.ignore_patterns("__pycache__", "*.pyc"))
+                for root, _dirs, files in os.walk(dst_dir):
+                    os.chmod(root, 0o755)
+                    for f in files:
+                        os.chmod(os.path.join(root, f), 0o644)
+                log("契约包已部署：" + dst_dir)
+            except Exception as e:                 # noqa: BLE001
+                log("契约包部署失败（%s）：%r" % (dst_dir, e))
+    else:
+        log("契约包源缺失：%s（所有进程将无法启动）" % contracts_src)
+
     for src_name, dst_name, mode in voice_files:
         src_path = os.path.join(APPDEST, "server", src_name)
         dst_path = os.path.join("/usr/local/bin", dst_name)
@@ -5248,8 +5363,8 @@ def default_tv_app_entries():
          "icon": "live.png", "added_by": TV_ENTRY_DEFAULT,
          "pos": list(DEFAULT_TV_APP_POS["直播"]),
          "voice": default_voice_decl("直播")},
-        {"name": "相册", "url": "http://127.0.0.1:8766/", "icon": "photos.png",
-         "added_by": TV_ENTRY_DEFAULT,
+        {"name": "相册", "url": "http://127.0.0.1:%d/" % C_PORTS.ALBUM,
+         "icon": "photos.png", "added_by": TV_ENTRY_DEFAULT,
          "pos": list(DEFAULT_TV_APP_POS["相册"])},
     ]
 
@@ -5552,48 +5667,40 @@ def ensure_tv_apps_conf():
 
 
 def sync_tv_conf_mirror():
-    """把 tv_apps.json 复制一份到 /usr/local/share（0644），供桌面用户读取。"""
+    """把权威副本派生到 /usr/local/share（0644），供桌面用户读取。"""
     try:
         with open(TV_APPS_CONF, "r", encoding="utf-8") as fh:
-            body = fh.read()
-        os.makedirs(os.path.dirname(TV_CONF_MIRROR), exist_ok=True)
+            data = json.load(fh)
         try:
             os.chmod("/usr/local/share/fnos-tv", 0o755)
         except OSError:
             pass
-        atomic_write(TV_CONF_MIRROR, body, mode=0o644)
-        return True
-    except OSError as exc:
+        # 镜像只能由权威副本派生（state.publish_mirrors 是唯一写镜像的入口）
+        return bool(C_STATE.publish_mirrors("tv_apps", data))
+    except (OSError, ValueError) as exc:
         log("TV 应用清单镜像写入失败：%r" % (exc,))
         return False
 
 
 # 已知的自建 / 内置入口（这些不会出现在 /var/apps 里）
-BUILTIN_TV_APPS = [
-    {"name": "影视TV", "type": "native", "cmd": MEDIA_TV_RUN,
-     "icon": "media.png", "source": "自建"},
-    {"name": "直播", "type": "native", "cmd": LIVE_NATIVE_RUN,
-     "icon": "live.png", "source": "自建"},
-    {"name": "音乐", "url": "{nas}/music/", "icon": "music.png", "source": "内置"},
-    {"name": "相册", "url": "http://127.0.0.1:8766/", "icon": "photos.png", "source": "自建"},
-    {"name": "光鸭云盘", "url": "http://127.0.0.1:8767/app/guangyapan-tv/",
-     "icon": "guangya.png", "source": "自建"},
-    {"name": "文件管理", "url": "http://127.0.0.1:8768/", "icon": "files.png", "source": "自建"},
-    {"name": "桌面面板", "url": "http://127.0.0.1:18620/", "icon": "panel.png", "source": "自建"},
-]
+# 内置清单只有一份（契约包）：启动器与面板以前各抄一份，图标/位置/命令
+# 全靠手工对齐。这里保留变量名，内容由契约包渲染，pos 由面板自己补。
+BUILTIN_TV_APPS = C_APPS.builtin_apps(with_source=True)
+for _app in BUILTIN_TV_APPS:
+    if _app["name"] in DEFAULT_TV_APP_POS:
+        _app.setdefault("pos", list(DEFAULT_TV_APP_POS[_app["name"]]))
 # 这些包已经用自建入口接管（不用网关 URL），扫描时跳过。
 # trim.media：1.11.31 起网页版「影视」退役，影视TV 原生客户端接管点播；
 # 不跳过的话 discover_installed_apps 每次都会把 /v/ 重新扫回「全部应用」。
-TV_APPS_SKIP_PKGS = {"guangyapan-tv", "trim.media"}
+TV_APPS_SKIP_PKGS = set(C_APPS.SKIP_PKGS)
 
 # 电视入口是否真的可用：NAS 页面按包名查安装目录；本地代理查上游应用。
 # 面板里「电视桌面应用」此前是写死清单，装了没有的应用也照列（用户反馈
 # 「管理后台的应用和桌面上的对不上」）。这里统一成和启动器一致的可用性判断。
-TV_PATH_PKGS = (("/v/", "trim.media"), ("/music/", "trim.music"),
-                ("/p/", "trim.photos"))
+TV_PATH_PKGS = C_APPS.PATH_PKGS
 # 同理（见 launcher 的 LOCAL_PROXY_DEPS）：相册 8766 是自带后端，不按 NAS
 # 有没有装 trim.photos 判可用性，否则干净机器上相册磁贴会整块消失。
-TV_LOCAL_PORT_PKGS = {8767: "guangyapan-tv"}
+TV_LOCAL_PORT_PKGS = dict(C_APPS.LOCAL_PORT_PKGS)
 
 BUILTIN_BY_NAME = {b["name"]: b for b in BUILTIN_TV_APPS}
 
@@ -6710,8 +6817,6 @@ PLYMOUTH_LOCK = "/var/lib/fnos-desktop/plymouth.lock"
 # DRM，splash 就没了，而此时桌面还没画出来。让它排在 lightdm 之后、再多顶
 # 两秒，衔接处就不会出现「先黑一下、再亮」。
 PLYMOUTH_QUIT_DROPIN = "/etc/systemd/system/plymouth-quit.service.d/fnos-tv.conf"
-PLYMOUTH_QUIT_BODY = ("[Unit]\nAfter=lightdm.service\n\n"
-                      "[Service]\nExecStartPre=/bin/sleep 2\n")
 
 # 重建 initramfs 的产物落地：真机第一次装主题时 update-initramfs -u -k all
 # 跑了 3 分 18 秒，全挡在「步骤 16」里。后台安装队列因此一直占着，用户紧接着
@@ -7204,13 +7309,24 @@ def ensure_plymouth_theme():
     # 主题归位只是「有画面」的一半：命令行不带 splash，plymouth 全程文字模式。
     ensure_kernel_splash()
 
+    # 2.7.92：这里以前写 After=lightdm.service，但 lightdm.service 本身有
+    # After=plymouth-quit.service 和 OnFailure=plymouth-quit.service，两边
+    # 一合就是 systemd ordering cycle：`systemctl restart lightdm` 直接被拒
+    # （Found ordering cycle on plymouth-quit.service/stop），干净 VM 首装后
+    # 桌面永远起不来，面板上只看到「无图形会话」。lightdm 启动时会自己
+    # quit plymouth（单元注释写明了），所以这个 drop-in 本来就不需要；
+    # 这里顺手把老版本写下的清掉。
     try:
-        os.makedirs(os.path.dirname(PLYMOUTH_QUIT_DROPIN), exist_ok=True)
-        atomic_write(PLYMOUTH_QUIT_DROPIN, PLYMOUTH_QUIT_BODY, mode=0o644)
-        run(["systemctl", "daemon-reload"], timeout=60)
-        log("plymouth 退出时机已改为 lightdm 之后")
+        if os.path.exists(PLYMOUTH_QUIT_DROPIN):
+            os.unlink(PLYMOUTH_QUIT_DROPIN)
+            try:
+                os.rmdir(os.path.dirname(PLYMOUTH_QUIT_DROPIN))
+            except OSError:
+                pass
+            run(["systemctl", "daemon-reload"], timeout=60)
+            log("已移除 plymouth-quit 的 After=lightdm 依赖（ordering cycle）")
     except OSError as exc:
-        log("写入 plymouth-quit 依赖失败：%r" % (exc,))
+        log("清理 plymouth-quit 依赖失败：%r" % (exc,))
     return True
 
 
@@ -7667,10 +7783,16 @@ def fix_runtime_ownership():
     dirs = [PKGETC, PKGVAR, "/usr/local/share/fnos-tv",
             "/usr/local/share/fnos-tv-voice", "/var/lib/fnos-tv"]
     changed = 0
+    # /var/lib/fnos-tv/shared 归本机口令专用：属组必须是「桌面用户真能读」的组，
+    # 不能跟着包用户主组（AppUsers 在真机上是空组）。下面单独修，walk 跳过它。
+    shared_dir = "/var/lib/fnos-tv/shared"
     for base in dirs:
         if not base or not os.path.isdir(base):
             continue
         for dirpath, _dirnames, filenames in os.walk(base):
+            if dirpath == shared_dir or dirpath.startswith(shared_dir + os.sep):
+                _dirnames[:] = []
+                continue
             try:
                 os.chown(dirpath, uid, gid)
                 changed += 1
@@ -7684,6 +7806,26 @@ def fix_runtime_ownership():
                         changed += 1
                 except OSError:
                     pass
+    # 本机口令（唯一权威那份）：属主＝包用户（它自己读得到），属组＝桌面用户
+    # 读得到的组（2.7.83 起换成 shared/，旧路径只留兼容），0640 不放大权限。
+    try:
+        sgid = local_auth._shared_gid() if local_auth is not None else ent.pw_gid
+    except Exception:                              # noqa: BLE001
+        sgid = ent.pw_gid
+    if os.path.isdir(shared_dir):
+        try:
+            os.chown(shared_dir, uid, sgid)
+            os.chmod(shared_dir, 0o755)
+        except OSError:
+            pass
+        fp = os.path.join(shared_dir, "local.token")
+        if os.path.isfile(fp):
+            try:
+                os.chown(fp, uid, sgid)
+                os.chmod(fp, 0o640)
+            except OSError:
+                pass
+
     # 本机口令 / 数据库口令：内容敏感，保持 0600
     for rel in ("local.token", "db.pass"):
         fp = os.path.join("/var/lib/fnos-tv", rel)
@@ -7856,7 +7998,7 @@ def get_ops():
     else:
         # 老版本写下的状态文件没有 pid：按时间兜底，systemctl stop 最坏 2 分钟
         age = time.time() - float(st.get("ts") or 0)
-        if age < 600:
+        if age < 300:
             return st
         reason = "上一次桌面操作超时未结束（后台进程已丢失）"
     stale = dict(st)
@@ -7870,17 +8012,19 @@ def get_ops():
 
 
 def _spawn_priv_task(root_args, helper_args, raw_log_path):
-    """后台执行特权任务：root 直接跑面板子命令，非 root 经 sudo helper。
+    """后台执行特权任务：root 直接跑面板子命令，非 root 让 helper 当客户端。
 
-    helper 只负责「启动固定单元」，真正的长任务在单元里以 root 跑，
-    面板被应用中心停掉也不会把它带走。
+    2.7.83 起非 root 那一路不再 `sudo -n HELPER ...`，而是直接跑 HELPER：
+    它以普通身份运行时会自己转发给特权服务（fntv-privd），进程很快退出，
+    真正的长任务仍在单元里以 root 跑——面板被应用中心停掉也不会带走它。
+    pid 语义也因此变干净了：以前记下来的是 sudo 的 pid，会误判「任务已退出」。
     """
     _rotate_if_big(raw_log_path, 16 * 1024 * 1024, 1)
     raw = open(raw_log_path, "a", encoding="utf-8", buffering=1)
     if am_root():
         cmd = [_python_exe(), os.path.abspath(__file__)] + list(root_args)
     else:
-        cmd = ["sudo", "-n", HELPER] + list(helper_args)
+        cmd = [HELPER] + list(helper_args)
     return subprocess.Popen(cmd, stdout=raw, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, start_new_session=True)
 
@@ -8164,7 +8308,7 @@ def install_now():
         # 证书拦下、点开只有拒绝连接」的源头，现在整条链路改成端口式。
         try:
             if _apply_port_entry():
-                log("入口已设为明文端口 http://<host>:18620/")
+                log("入口已设为明文端口 http://<host>:%d/" % C_PORTS.PANEL)
             else:
                 log("入口改写失败：应用中心里的地址可能仍是网关式")
         except Exception as exc:                   # noqa: BLE001
@@ -8208,19 +8352,64 @@ PRIV_FILE_PATHS = [
 ]
 PRIV_UNITS = ["fnos-desktop-panel.service", "fntv-install.service",
               "fntv-desktop@.service", "fntv-hw@.service",
-              "fntv-autostart@.service", "fntv-desktop-apply.service"]
+              "fntv-autostart@.service", "fntv-desktop-apply.service",
+              "fntv-privd.service"]
+# 桌面会话内的服务（2.7.83）：装在 /etc/systemd/user，由 fntv-session.target
+# 分组启停。卸载时要先把各用户的会话组停下再删文件——它们没有 [Install]，
+# 删了文件不等于停掉正在跑的进程。
+USER_UNITS = ["fntv-session.target", "fntv-side@.service",
+              "fntv-voice@.service", "fntv-remote.service"]
+USER_UNITS_DIR = "/etc/systemd/user"
+
+
+def stop_all_fntv_user_sessions():
+    """把所有登录用户的 fntv-session.target 停掉（卸载/升级时用，尽力而为）。
+
+    用 `systemctl --user -M <user>@`：root 面前没有「自己的 user manager」，
+    只能借每个 runtime 目录对应的用户去停。用户没登录（没有 /run/user/<uid>）
+    就不用管——没有会话也就没有服务。
+    """
+    try:
+        uids = [d for d in os.listdir("/run/user") if d.isdigit()]
+    except OSError:
+        uids = []
+    for uid in uids:
+        name = ""
+        try:
+            with open("/etc/passwd", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split(":")
+                    if len(parts) > 3 and parts[2] == uid:
+                        name = parts[0]
+                        break
+        except OSError:
+            continue
+        if not name:
+            continue
+        run(["systemctl", "--user", "-M", "%s@" % name, "stop",
+             "fntv-session.target"], timeout=30)
+        run(["systemctl", "--user", "-M", "%s@" % name, "daemon-reload"],
+            timeout=30)
 
 
 def remove_privileged_integration():
     """卸载时撤掉特权分离留下的系统文件（幂等，只删本应用自己的东西）。"""
     if not am_root():
         return
+    stop_all_fntv_user_sessions()
     for unit in PRIV_UNITS:
         if "@" in unit:
             continue
         systemctl("disable", "--now", unit, timeout=120)
     for unit in PRIV_UNITS:
         path = os.path.join("/etc/systemd/system", unit)
+        if os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    for unit in USER_UNITS:
+        path = os.path.join(USER_UNITS_DIR, unit)
         if os.path.exists(path):
             try:
                 os.unlink(path)
@@ -9173,6 +9362,8 @@ function refresh(){
     else $('btnInstall').disabled=false;
     if(ins.state==='running'&&!ops.running&&!panelOffline&&!$('msg').textContent)
       msg('msg','正在安装：桌面会在安装完成后自动启动',true);
+    if(ins.state==='done'&&$('msg').textContent.indexOf('正在启动安装任务')>=0)
+      msg('msg','安装完成（100%），桌面正在接管显示器',true);
     }catch(err){
       console.error('refresh:',err);
       setIfChanged($('warn'),'<div class="warn">页面渲染报错（面板本身是好的）：'+esc(err&&err.message||err)+'</div>',false);
@@ -9660,11 +9851,19 @@ function plState(st){
     return;
   }
   var ps=st.plugins||[];
+  // 2.7.83：没有插件隔离（bwrap）就不允许启用/安装。这里把原因写在页面上，
+  // 否则用户只会看到「已启用」的插件在电视上永远不出现。
+  var warn='';
+  if(st.sandbox && st.sandbox.ok===false){
+    warn='<div class="warn">这台机器不支持插件隔离（'+
+      esc(st.sandbox.reason||'bwrap 不可用')+
+      '），插件已停用：启用和上传都会被拒绝。需要系统允许非特权用户命名空间（bwrap）。</div>';
+  }
   if(!ps.length){
-    box.innerHTML='<div class="hint">还没装插件。上传一个 .py（单文件插件）试试，或者先用官方示例「天气」。</div>';
+    box.innerHTML=warn+'<div class="hint">还没装插件。上传一个 .py（单文件插件）试试，或者先用官方示例「天气」。</div>';
     return;
   }
-  var html='<table style="width:100%;border-collapse:collapse">'+
+  var html=warn+'<table style="width:100%;border-collapse:collapse">'+
     '<tr><th align="left">插件</th><th align="left">版本</th><th align="left">磁贴</th><th align="left">状态</th><th align="left">操作</th></tr>';
   ps.forEach(function(p){
     var sz=(p.size&&p.size.length===2)?(p.size[0]+'×'+p.size[1]):'1×1';
@@ -10686,6 +10885,23 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return _const_eq(got, tok)
 
+    def _route_gate(self, method, path):
+        """接口权限表的第一道闸（架构第 6 项）。
+
+        只对 /api/ 与页面入口生效，静态资源照旧走后面的分支。判定：
+          * 没登记 → 404（新增接口必须先在 fntv_contracts/api.py 登记）
+          * public → 放行；其余类别交给后面的既有判定（登录/口令/管理员）
+        这样「这个接口要什么权限」在表里一眼能看出来，不再散在 2500 行 if 里。
+        """
+        if not (path == "/" or path in ("/login", "/set-password")
+                or path.startswith("/api/")):
+            return True                      # 静态资源，不进权限表
+        cls = C_API.route_class(method, path)
+        if cls is None:
+            self._json({"ok": False, "error": "接口不存在"}, 404)
+            return False
+        return True
+
     # 本机回环直连放行 /api/ai/*：电视上说话问 AI 这条链路，AI 配置（接口
     # 地址、密钥）在面板进程（root）手里，TV 启动器跑在 mohui945 拿不到，
     # 也不该为了它给用户会话写专条 sudoers 提权。最省事的做法是让启动器
@@ -10704,36 +10920,24 @@ class Handler(BaseHTTPRequestHandler):
         # 同理：改回答语音的音色也得管理员认证，不然内网谁都能把电视声音换掉
         if path.rstrip("/") == "/api/tts/config":
             return False
-        if not (path.startswith(LOCAL_API_PREFIX) or path == LOCAL_APP_PREFIX
-                or path == LOCAL_VOICE_PREFIX):
-            return False
-        try:
-            peer = (self.client_address or ("",))[0]
-        except (IndexError, TypeError):
-            return False
-        host = _host_port(self.headers.get("Host") or "")[0]
-        if peer not in ("127.0.0.1", "::1"):
-            return False
-        if host not in ("127.0.0.1", "localhost", "::1"):
+        # 「哪些接口能用本机口令」不在代码里按前缀猜，由契约包的权限表声明：
+        # 只有 session_or_local / local 这两类才走本机通道，没登记的一律不放行。
+        method = getattr(self, "command", "GET")
+        if not C_API.local_allowed(method, path):
             return False
         for h in ("X-Forwarded-For", "X-Forwarded-Host",
                   "X-Forwarded-Uri", "X-Real-IP"):
             if self.headers.get(h):
                 return False
-        # 审计 FNTV-17（2026-12-11）：只看「来源是回环」不够——插件也是本机
-        # 进程、同一个用户，它能白打 /api/ai/chat 烧付费 Key，也能借 /api/
-        # app-start 让 root 面板起应用。再要一个随机口令：权威副本在
-        # /var/lib/fnos-tv/local.token，桌面用户读的是自家 home 里那份；
-        # 插件被 bwrap 关起来之后两处都是空 tmpfs，拿不到。
+        # 判定收在 local_auth.trusted_local() 一处（对端回环 + Host 回环 +
+        # 无转发头 + 口令正确），别的服务调同一个函数。
+        #
+        # 2.7.83 起这里不再有任何「出错就放行」：local_auth 导入失败直接
+        # 拒绝（面板启动时也会因此拒绝启动，见 serve 开头），口令刚生成也
+        # 不放行（安装/升级脚本在启面板之前先跑 local_auth.py 生成口令）。
         if local_auth is None:
-            return True
-        got = (self.headers.get(local_auth.HEADER) or "").strip()
-        tok, created = local_auth.ensure()
-        if created and not got:
-            # 刚生成口令的这一次：还在跑的旧客户端还没开始带头，放行一次并
-            # 落盘，之后一律校验。不这么做，升级后的第一条电视语音会哑掉。
-            return True
-        return bool(got) and secrets.compare_digest(got, tok)
+            return False
+        return local_auth.trusted_local(self)
 
     def _secret_ok(self):
         """能不能碰「密钥 / root 动作」这一类接口（FNTV-01 2026-12-10）。
@@ -10778,17 +10982,16 @@ class Handler(BaseHTTPRequestHandler):
             # 的那几条：禁 base 改写、禁插件、表单限同源。script-src 不动，
             # 面板本身就靠内联脚本，收紧会直接打不开。
             #
-            # frame-ancestors 必须放开（2.7.52）：F-19D 当时是按「走飞牛统一
-            # 网关、面板挂在 /app/<app> 子路径」写的 'self'——那种情况下应用
-            # 中心的 iframe 是同源。但 2.7.50 起入口改成裸端口
-            # http://<host>:18620/，飞牛桌面从 5666 嵌过来就是跨源（端口不同），
-            # 'self' 会把整个页面拦掉，浏览器只报「<host> 拒绝了我们的连接
-            # 请求」，看起来像端口不通，查半天其实是 CSP 不让渲染。
-            # 这里放开到任意 http/https 源，其余三条保持不变。
+            # frame-ancestors 不再放开到「任意 http/https 源」（架构第 6 项）：
+            # 那样等于任何站点都能把面板嵌进自己的页面做点击劫持。现在按请求
+            # 的 Host 算出白名单：'self' + 同一台机器上的飞牛桌面/网关端口
+            # （5666 桌面、5667 HTTPS、18620 自己）。别的源要嵌必须显式写
+            # FNTV_FRAME_ANCESTORS（空格分隔），不再有隐式全开。
             self.send_header(
                 "Content-Security-Policy",
-                "frame-ancestors 'self' http: https:; base-uri 'none'; "
-                "object-src 'none'; form-action 'self'")
+                "frame-ancestors %s; base-uri 'none'; "
+                "object-src 'none'; form-action 'self'"
+                % _frame_ancestors(self.headers.get("Host") or ""))
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -10862,6 +11065,10 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         path = self._strip_prefix(path)
         query = parse_qs(parsed.query)
+        # 权限表在这里过第一道：/api/ 下的路径没登记就是 404，不再落到下面的
+        # if/elif 链里碰运气（架构第 6 项：宁可 404，也不「默认放行」）。
+        if not self._route_gate("GET", path):
+            return
 
         if path == "/login":
             # 审计 #9：登录页本身只渲染表单；校验移到 do_POST（密码不再进
@@ -11099,6 +11306,10 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         path = self._strip_prefix(path)
+        # 与 do_GET 同一道闸：没登记的接口直接 404（不回落到后面的判断链）
+        if not self._route_gate("POST", path):
+            return
+
         query = parse_qs(parsed.query)
 
         # 审计补漏：CSRF。原先 POST 只要 body 是 JSON 就执行，既不查 Origin 也不
@@ -11260,6 +11471,14 @@ class Handler(BaseHTTPRequestHandler):
             # 请求体整个吞掉（现象就是「没收到文件」）。
             if tv_plugin is None:
                 self._json({"ok": False, "error": "插件模块未加载"}, 503)
+                return
+            sandbox = plugin_sandbox_status()
+            if not sandbox["ok"]:
+                # 装完默认是启用状态，而宿主不会直跑，等于装了个永远不会出现的
+                # 磁贴。直接拒绝，并把原因说清楚。
+                self._json({"ok": False, "sandbox": False,
+                            "error": "这台机器不支持插件隔离，插件无法安装：%s"
+                                     % sandbox["reason"]}, 409)
                 return
             raw = self._raw_body(PLUGIN_UPLOAD_MAX)
             if not raw:
@@ -11453,6 +11672,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"{}")
+            return
+
+        if path == "/api/display":
+            # 面板「显示/分辨率」保存按钮就是 POST 到这里（前端见 loadDisplay
+            # 下方 dpSave）。2.7.79 之前只有 GET /api/display，POST 落空返回
+            # {"error": "not found"}，于是界面上「保存档位」永远失败——真机
+            # 点一次就暴露。这里补上独立分支：档位走 display_apply，非 root
+            # 时内部会写 /run/fntv/display.mode 并 sudo 调 helper display-set。
+            mode = str(data.get("mode") or "auto")
+            try:
+                st = display_apply(mode)
+            except Exception as exc:                   # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            st = dict(st or {})
+            st.setdefault("ok", True)
+            self._json(st)
             return
 
         if path == "/api/desktop":
@@ -11866,6 +12102,15 @@ class Handler(BaseHTTPRequestHandler):
                 # 这里再挡一道，免得写脚本的人自己撞上「删不掉」的怪现象。
                 self._json({"ok": False, "error": "%s 是内置插件，只能停用，不能卸载" % pid}, 400)
                 return
+            if action == "enable":
+                # 2.7.83：没有沙箱就不许启用。启用了也起不来（宿主拒绝直跑），
+                # 只会在电视上留一个「已启用但永远不出现」的磁贴。
+                sandbox = plugin_sandbox_status()
+                if not sandbox["ok"]:
+                    self._json({"ok": False, "sandbox": False,
+                                "error": "这台机器不支持插件隔离，插件无法启用：%s"
+                                         % sandbox["reason"]}, 409)
+                    return
             rc, out = _plugin_cli(action, pid)
             log("插件 %s %s：rc=%s %s" % (action, pid, rc, out[-200:]))
             if rc != 0:
@@ -12440,6 +12685,41 @@ def ensure_builtin_plugins():
     return added
 
 
+_PLUGIN_SANDBOX_CACHE = {"at": 0.0, "ok": None, "reason": ""}
+
+
+def plugin_sandbox_status(max_age=300):
+    """插件隔离能力：这台机器能不能真的起 bwrap。
+
+    2.7.83 起没有沙箱就不允许启用/安装插件（fail-closed）。启动器那边的
+    宿主进程会再探一次并拒绝直跑，这里的结果决定面板是否放行、以及插件页
+    上显示什么原因。探测带缓存，避免每次刷新页面都跑一次子进程。
+    """
+    now = time.time()
+    cache = _PLUGIN_SANDBOX_CACHE
+    if cache["ok"] is not None and now - float(cache["at"] or 0) < max_age:
+        return {"ok": bool(cache["ok"]), "reason": cache["reason"]}
+    bin_path = "/usr/bin/bwrap"
+    ok = False
+    reason = ""
+    if not (os.path.isfile(bin_path) and os.access(bin_path, os.X_OK)):
+        reason = "没有找到 bwrap（%s）" % bin_path
+    else:
+        true_bin = "/usr/bin/true" if os.path.isfile("/usr/bin/true") else "/bin/true"
+        rc, out = run([bin_path, "--ro-bind", "/usr", "/usr",
+                       "--ro-bind-try", "/lib", "/lib",
+                       "--ro-bind-try", "/lib64", "/lib64",
+                       "--ro-bind-try", "/bin", "/bin",
+                       true_bin], timeout=5)
+        ok = rc == 0
+        if not ok:
+            reason = "bwrap 起不来：%s" % (out or "").strip()[:160]
+    cache.update({"at": now, "ok": ok, "reason": reason})
+    if not ok:
+        log("插件隔离不可用：%s" % reason)
+    return {"ok": ok, "reason": reason}
+
+
 def _plugins_state():
     """插件列表。只用注册表里已有的信息，不启动任何插件进程。"""
     if tv_plugin is None:
@@ -12479,6 +12759,7 @@ def _plugins_state():
     out.sort(key=lambda x: (not x["enabled"], x["name"]))
     return {"ok": True, "available": True, "plugins": out,
             "enabled_count": len(ents), "max_span": tv_plugin.MAX_SPAN,
+            "sandbox": plugin_sandbox_status(),
             "root": tv_plugin.PLUGINS_ROOT}
 
 
@@ -12868,6 +13149,15 @@ def cmd_serve(args):
 
     threading.Thread(target=_token_sync, name="local-token", daemon=True).start()
 
+    # 没有 local_auth 就没有本机口令这道闸：宁可起不来，也不裸奔。
+    if local_auth is None:
+        raise SystemExit("local_auth 模块缺失：安装不完整，面板拒绝启动")
+    _tok, _created = local_auth.ensure()
+    if not _tok:
+        raise SystemExit("本机口令写不进去（%s）：面板拒绝启动" % local_auth.AUTH_PATH)
+    log("本机口令就绪：%s（%s）" % (local_auth.AUTH_PATH,
+                                  "新建" if _created else "已有"))
+
     server = _PanelHTTPServer(("0.0.0.0", args.port), Handler)
     server.daemon_threads = True
     server.tls_context = _panel_tls_context()
@@ -12953,17 +13243,34 @@ def cmd_mediatv_login(_args):
 
 
 def cmd_local_token_sync(_args):
+    """装/升级时生成唯一那份口令，并清掉旧副本（root 动作）。
+
+    以前这里做的是「面板写权威副本 + 再往桌面用户家目录抄一份」，两份任一
+    次写失败就静默分叉（面板认、桌面读不到 → 语音/AI 一律 401）。现在只有
+    一份，抄写这件事不存在了，旧副本顺手删掉。
+    """
     if local_auth is None:
         print(json.dumps({"ok": False, "error": "local_auth 模块缺失"},
                          ensure_ascii=False))
         return 1
-    try:
-        tok, _created = local_auth.ensure()
-    except Exception as exc:                       # noqa: BLE001
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-        return 1
-    print(json.dumps({"ok": bool(tok)}, ensure_ascii=False))
-    return 0
+    tok, created = local_auth.ensure()
+    removed = local_auth.cleanup_legacy()
+    ok = bool(tok)
+    # 以 root 身份把属组/权限再钉一次：面板进程自己（非 root）chgrp 到桌面
+    # 用户主组会 EPERM，只能靠目录继承；而安装早期目录属组还是 AppUsers，
+    # 结果就是 fnos-desktop:AppUsers 0640 —— 桌面用户不在这个组，本机调用全 401。
+    repaired = False
+    if ok:
+        try:
+            os.chown(local_auth.AUTH_PATH, -1, local_auth._shared_gid())
+            os.chmod(local_auth.AUTH_PATH, 0o640)
+            repaired = True
+        except OSError:
+            pass
+    print(json.dumps({"ok": ok, "created": created, "path": local_auth.AUTH_PATH,
+                      "removed": removed, "repaired": repaired},
+                     ensure_ascii=False))
+    return 0 if ok else 1
 
 
 def cmd_status_root(_args):
@@ -13075,7 +13382,7 @@ def build_parser():
 
     p = sub.add_parser("serve")
     p.add_argument("--port", type=int,
-                   default=int(os.environ.get("TRIM_SERVICE_PORT") or 18620))
+                   default=int(os.environ.get("TRIM_SERVICE_PORT") or C_PORTS.PANEL))
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("setup")
@@ -13184,21 +13491,24 @@ def build_parser():
     return ap
 
 
+_ENTRY_PORT = C_PORTS.PANEL
+# ${host} 是 psql 里的变量，不在 Python 里替换；端口只在这一处拼进 SQL。
 PORT_ENTRY_SQL = (
     ("appcenter",
-     "UPDATE app_service SET url='http://${host}:18620/',"
-     " default_url='http://${host}:18620/',"
-     " gateway_socket='', gateway_prefix=''"
-     " WHERE service_name='fnos-desktop.Application';"),
+     ("UPDATE app_service SET url='http://${host}:%d/',"
+      " default_url='http://${host}:%d/',"
+      " gateway_socket='', gateway_prefix=''"
+      " WHERE service_name='fnos-desktop.Application';")
+     % (_ENTRY_PORT, _ENTRY_PORT)),
     # entry.url 是 varchar(1024)，不是 jsonb：2.7.50 这里带了 ::jsonb 强转，
     # 整条 UPDATE 直接被 PostgreSQL 拒（column "url" is of type character
     # varying but expression is of type jsonb）——app_service 那条改了，
     # entry 这条没改，于是全新安装的机器点桌面图标还走网关式入口，只有
     # 等到 app-center 自己重启应用、按 app_service 重写 entry 才自愈。
     ("trim_sac",
-     "UPDATE entry SET state='running', gateway_socket='', gateway_prefix='',"
-     " url='{\"protocol\":\"http\",\"port\":\"18620\",\"path\":\"/\"}'"
-     " WHERE service_name='fnos-desktop.Application';"),
+     ("UPDATE entry SET state='running', gateway_socket='', gateway_prefix='',"
+      ' url=\'{"protocol":"http","port":"%d","path":"/"}\''
+      " WHERE service_name='fnos-desktop.Application';") % _ENTRY_PORT),
 )
 
 # 读回用（诊断）：把两个库里这条应用的实际入口原样取出来。
@@ -13332,7 +13642,7 @@ def _gateway_selfheal(delay=15):
     def run():
         time.sleep(delay)
         if _apply_port_entry():
-            log("入口已修正为明文端口 http://<host>:18620/")
+            log("入口已修正为明文端口 http://<host>:%d/" % C_PORTS.PANEL)
         else:
             log("入口修正失败：应用中心里的地址可能仍是网关式")
 

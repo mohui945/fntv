@@ -17,13 +17,33 @@
 
 import json
 import os
+import grp
+import pwd
 import re
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 
 CONF_PATH = "/usr/lib/fntv/fntv.conf"
-LOG_PATH = "/var/log/fntv-privileged.log"
+# 特权服务的 unix socket（2.7.83）。目录 /run/fntv-privd 由 systemd 单元用
+# RuntimeDirectory 建（root:root 0755），socket 本身由守护进程 chown 给
+# 面板用户、chmod 0600：只有面板那个 uid 连得上。
+# 为什么不用「0660 + 属组」：面板单元的 Group=fnos-desktop，但安装出来的
+# panel.py 属于 root:root，按文件属组取会得到 root 组，0610 直接挡住面板自己；
+# 而按用户主组取又可能落到 AppUsers（一堆应用用户同组）。0600 + uid 最干净。
+PRIVD_SOCK = "/run/fntv-privd/privd.sock"
+PRIVD_MAX_REQ = 4096          # 请求很小（动词 + 一个枚举参数）
+PRIVD_MAX_RESP = 262144       # 响应上限；状态类动作最多几十 KB
+PRIVD_MAX_THREADS = 6
+# 日志落在 /var/lib/fnos-tv（面板单元的 ReadWritePaths 里），不放 /var/log：
+# helper 是面板经 sudo 起的子进程，**继承面板的挂载命名空间**，而面板单元
+# 是 ProtectSystem=full → /var/log 只读，helper 写日志会静默失败（2.7.80
+# 真机实测：面板触发的 display-set / mediatv-apply 全都没留下日志）。
+# /var/log/fntv-privileged.log 由安装脚本建成指向这里的软链，运维视角不变。
+LOG_PATH = "/var/lib/fnos-tv/privileged.log"
 SPOOL_DIR = "/run/fntv"
 APPCTL = "/usr/bin/appcenter-cli"
 APP_ROOT = "/var/apps"
@@ -158,8 +178,7 @@ def act_display_state(conf, args):
     if args:
         raise UsageError("display-state 不接受参数")
     rc, out = run(panel_cmd(conf, "display-state"), timeout=40)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_display_set(conf, args):
@@ -168,16 +187,14 @@ def act_display_set(conf, args):
     if len(mode) > MAX_ARG_LEN or not MODE_RE.match(mode):
         raise UsageError("显示档位不合法：%r" % (mode,))
     rc, out = run(panel_cmd(conf, "display-apply", mode), timeout=60)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_mediatv_state(conf, args):
     if args:
         raise UsageError("mediatv-state 不接受参数")
     rc, out = run(panel_cmd(conf, "mediatv-state"), timeout=60)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_mediatv_login(conf, args):
@@ -185,48 +202,42 @@ def act_mediatv_login(conf, args):
         raise UsageError("mediatv-login 不接受参数")
     # 账号/口令只从 /run/fntv/mediatv.login 读（面板写的 0600 投递文件）
     rc, out = run(panel_cmd(conf, "mediatv-login"), timeout=90)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_user_files(conf, args):
     if args:
         raise UsageError("user-files 不接受参数")
     rc, out = run(panel_cmd(conf, "user-files"), timeout=60)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_mediatv_apply(conf, args):
     if args:
         raise UsageError("mediatv-apply 不接受参数")
     rc, out = run(panel_cmd(conf, "mediatv-apply"), timeout=60)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_local_token(conf, args):
     if args:
         raise UsageError("local-token 不接受参数")
     rc, out = run(panel_cmd(conf, "local-token-sync"), timeout=30)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_status(conf, args):
     if args:
         raise UsageError("status 不接受参数")
     rc, out = run(panel_cmd(conf, "status-root"), timeout=40)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_mic_boost(conf, args):
     if args:
         raise UsageError("mic-boost 不接受参数")
     rc, out = run(panel_cmd(conf, "mic-boost"), timeout=40)
-    sys.stdout.write(out.decode("utf-8", "replace"))
-    return rc, ""
+    return rc, out.decode("utf-8", "replace")
 
 
 def act_app_start(conf, args):
@@ -240,11 +251,10 @@ def act_app_start(conf, args):
     rc, out = run([APPCTL, "start", pkg], timeout=180)
     src, _ = run([APPCTL, "status", pkg], timeout=30)
     state = (src.decode("utf-8", "replace").strip().splitlines() or [""])[-1]
-    sys.stdout.write(json.dumps(
+    return rc if rc == 0 else 1, json.dumps(
         {"ok": rc == 0, "pkg": pkg, "state": state,
          "rc": rc, "out": out.decode("utf-8", "replace")[-600:]},
-        ensure_ascii=False))
-    return rc if rc == 0 else 1, ""
+        ensure_ascii=False)
 
 
 def act_rekick(conf, args):
@@ -291,44 +301,216 @@ ACTIONS = {
 }
 
 
+def validate_verb(verb, args):
+    """动词与参数的唯一校验处：CLI、守护进程、客户端共用，不许各写一套。"""
+    if not isinstance(verb, str) or not verb:
+        return "没有动词"
+    if not isinstance(args, list):
+        return "参数不是列表"
+    if len(args) > 1:
+        return "参数过多 %r" % (args,)
+    for a in args:
+        if not isinstance(a, str):
+            return "参数类型不对 %r" % (a,)
+        if len(a) > MAX_ARG_LEN:
+            return "参数过长 %r" % (verb,)
+        if any(ch in a for ch in " \t\r\n;|&$`<>()'\"\\*?[]{}~"):
+            return "参数含特殊字符 %r" % (a,)
+    if verb not in ACTIONS:
+        return "未知动词 %r" % (verb,)
+    return ""
+
+
+def dispatch(verb, args):
+    """执行一个动词，返回 (rc, 文本输出)。rc 只有 0/2/3 三种对外含义。"""
+    err = validate_verb(verb, args)
+    if err:
+        log("拒绝：%s" % err)
+        return 2, ""
+    if os.geteuid() != 0:
+        log("拒绝：不是以 root 运行 %r" % (verb,))
+        return 2, ""
+    conf = read_conf()
+    try:
+        rc, out = ACTIONS[verb](conf, args)
+    except UsageError as exc:
+        log("拒绝：%s %r（%s）" % (verb, args, exc))
+        return 2, ""
+    except subprocess.TimeoutExpired:
+        log("%s %r 超时" % (verb, args))
+        return 3, ""
+    except Exception as exc:                       # noqa: BLE001
+        log("%s %r 异常：%r" % (verb, args, exc))
+        return 3, ""
+    if isinstance(out, (bytes, bytearray)):
+        text = out.decode("utf-8", "replace")
+    else:
+        text = str(out or "")
+    log("%s %r rc=%s %s" % (verb, args, rc, text.strip()[:200]))
+    return (0 if rc == 0 else 3), text[:PRIVD_MAX_RESP]
+
+
+def privd_call(verb, args, timeout=120):
+    """把一条请求转给特权服务（非 root 客户端用）。返回 (rc, 文本)。"""
+    req = json.dumps({"verb": verb, "args": list(args)}).encode("utf-8") + b"\n"
+    data = b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(PRIVD_SOCK)
+            sock.sendall(req)
+            while len(data) < PRIVD_MAX_RESP:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+                if data.endswith(b"\n"):
+                    break
+    except OSError as exc:
+        # fail-closed：服务不在就直接失败。不再退回「用户自己 sudo 调 helper」
+        # 那条老路——那才是把提权边界做成点状、还 fail-open 的根源。
+        return 127, "特权服务不可用（%s）：%r" % (PRIVD_SOCK, exc)
+    try:
+        reply = json.loads(data.decode("utf-8", "replace") or "{}")
+        return int(reply.get("rc") or 0), str(reply.get("out") or "")
+    except (ValueError, TypeError):
+        return 127, "特权服务回了非 JSON：%r" % data[:160]
+
+
+def _reply(conn, rc, out):
+    body = json.dumps({"rc": int(rc), "out": str(out or "")[:PRIVD_MAX_RESP]},
+                      ensure_ascii=False).encode("utf-8") + b"\n"
+    try:
+        conn.sendall(body)
+    except OSError:
+        pass
+
+
+def _serve_conn(conn, panel_uid, sem):
+    try:
+        conn.settimeout(10)
+        uid = -1
+        try:
+            raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                  struct.calcsize("3i"))
+            _pid, uid, _gid = struct.unpack("3i", raw[:12])
+        except OSError:
+            uid = -1
+        # 只认面板用户。socket 权限 + 这里复核 uid，两层，任何一层写错都还是关着的。
+        if uid != panel_uid:
+            log("privd 拒绝：对端 uid=%d（只允许 %d）" % (uid, panel_uid))
+            _reply(conn, 2, "只有面板用户可以使用特权服务")
+            return
+        line = conn.makefile("rb").readline(PRIVD_MAX_REQ)
+        try:
+            req = json.loads((line or b"").decode("utf-8", "replace") or "{}")
+        except ValueError:
+            _reply(conn, 2, "请求不是 JSON")
+            return
+        verb = req.get("verb")
+        args = req.get("args") or []
+        conn.settimeout(None)          # 动作可能要几十秒，收完请求就不再催
+        rc, out = dispatch(verb, args)
+        _reply(conn, rc, out)
+    except (OSError, ValueError) as exc:
+        log("privd 连接异常：%r" % (exc,))
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        sem.release()
+
+
+def panel_identity(conf):
+    """算出「谁算面板」。返回 (uid, gid, 名字) 或抛 UsageError。
+
+    不能按面板文件的属主算：fnOS 应用中心装出来的文件一律 root:root，
+    照那样算出来的 socket 只有 root 能连，面板自己反被挡在门外。
+    认人的唯一依据是面板单元的 User=/Group=（安装期写进 fntv.conf），
+    认不出来就拒绝启动——不猜、不退化成「谁都能连」。
+    """
+    name = (conf.get("PANEL_USER") or "").strip()
+    if not name:
+        raise UsageError("privd: fntv.conf 没写 PANEL_USER，认不出面板用户")
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        raise UsageError("privd: 面板用户 %r 在本机不存在" % (name,))
+    if pw.pw_uid == 0:
+        raise UsageError("privd: PANEL_USER=%r 是 root，面板必须是普通用户" % (name,))
+    gname = (conf.get("PANEL_GROUP") or "").strip()
+    gid = pw.pw_gid
+    if gname:
+        try:
+            gid = grp.getgrnam(gname).gr_gid
+        except KeyError:
+            raise UsageError("privd: 面板组 %r 在本机不存在" % (gname,))
+    return pw.pw_uid, gid, name
+
+
+def privd_main():
+    """守护进程：面板唯一能用到的提权入口（root 常驻，不再每次 sudo）。"""
+    if os.geteuid() != 0:
+        log("privd 拒绝：不是以 root 运行")
+        return 2
+    conf = read_conf()
+    panel = conf.get("PANEL") or ""
+    if not os.path.isfile(panel):
+        log("privd 拒绝启动：面板程序不存在（%s）" % panel)
+        return 2                     # fail-closed：认不出面板就不开这个口子
+    try:
+        panel_uid, panel_gid, panel_user = panel_identity(conf)
+    except UsageError as exc:
+        log("privd 拒绝启动：%s" % exc)
+        return 2
+    os.makedirs(os.path.dirname(PRIVD_SOCK), exist_ok=True)
+    try:
+        os.unlink(PRIVD_SOCK)        # 上次异常退出留下的死 socket
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(PRIVD_SOCK)
+    os.chmod(PRIVD_SOCK, 0o600)
+    try:
+        os.chown(PRIVD_SOCK, panel_uid, panel_gid)
+    except OSError as exc:
+        log("privd 设 socket 属主失败：%r" % (exc,))
+    srv.listen(16)
+    log("privd 就绪：%s（允许 uid=%d %s）" % (PRIVD_SOCK, panel_uid, panel_user))
+    sem = threading.BoundedSemaphore(PRIVD_MAX_THREADS)
+    while True:
+        try:
+            conn, _addr = srv.accept()
+        except OSError as exc:
+            log("privd accept 失败：%r" % (exc,))
+            time.sleep(1)
+            continue
+        sem.acquire()
+        threading.Thread(target=_serve_conn, args=(conn, panel_uid, sem),
+                         daemon=True).start()
+
+
 def main(argv):
+    # 单元入口：fntv-privd.service 跑 `fntv privd`
+    if len(argv) >= 2 and argv[1] == "privd":
+        return privd_main()
     if len(argv) < 2:
         log("拒绝：没有动词")
         return 2
     verb = argv[1]
     args = argv[2:]
-    if len(args) > 1:
-        log("拒绝：参数过多 %r" % (argv[1:],))
-        return 2
-    for a in args:
-        if len(a) > MAX_ARG_LEN:
-            log("拒绝：参数过长 %r" % (verb,))
-            return 2
-        if any(ch in a for ch in " \t\r\n;|&$`<>()'\"\\*?[]{}~"):
-            log("拒绝：参数含特殊字符 %r" % (a,))
-            return 2
-    fn = ACTIONS.get(verb)
-    if fn is None:
-        log("拒绝：未知动词 %r" % (verb,))
-        return 2
     if os.geteuid() != 0:
-        log("拒绝：不是以 root 运行 %r" % (verb,))
-        return 2
-    conf = read_conf()
-    try:
-        rc, out = fn(conf, args)
-    except UsageError as exc:
-        log("拒绝：%s %r（%s）" % (verb, args, exc))
-        return 2
-    except subprocess.TimeoutExpired:
-        log("%s %r 超时" % (verb, args))
-        return 3
-    except Exception as exc:                       # noqa: BLE001
-        log("%s %r 异常：%r" % (verb, args, exc))
-        return 3
-    log("%s %r rc=%s %s" % (verb, args, rc,
-                            (out or "").strip()[:200]))
-    return 0 if rc == 0 else 3
+        # 非 root 不再「试着执行然后被拒」，而是转给特权服务：调用方（面板）
+        # 不再需要 sudoers 逐条白名单，提权面只剩一个 root 守护进程。
+        rc, out = privd_call(verb, args)
+        if out:
+            print(out.strip()[:PRIVD_MAX_RESP])
+        return 0 if rc == 0 else 3
+    rc, out = dispatch(verb, args)
+    if out and out.strip():
+        print(out.strip()[:PRIVD_MAX_RESP])
+    return rc
 
 
 if __name__ == "__main__":

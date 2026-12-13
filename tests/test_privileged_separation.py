@@ -5,9 +5,9 @@
 对着「真机上会出问题的那一步」写，不测实现细节：
   1. helper 只认枚举动词：未知动词 / 多余参数 / 特殊字符一律 rc=2 且不执行；
   2. 变参只从 /run/fntv 固定投递文件读：非法档位、非法包名必须先被拒；
-  3. helper 里没有 shell=True / os.system / eval，sudoers 没有通配符；
+  3. helper 里没有 shell=True / os.system / eval，提权不再经 sudo；
   4. 面板拒绝以 root 启动；
-  5. 面板非 root 时，特权动作走 helper 而不是自己动手；
+  5. 面板非 root 时，特权动作走特权服务（socket）而不是自己动手；
   6. 数据库读写用专用角色 fntv_gw，不用 su postgres；
   7. systemd 单元渲染后不留占位符、面板单元是 User=fnos-desktop。
 
@@ -129,23 +129,19 @@ def test_helper_has_no_shell_sink():
         assert bad not in src, "helper 出现危险调用：%s" % bad
 
 
-def test_sudoers_has_no_wildcards_and_visudo_ok():
-    path = os.path.join(PKG_DIR, "fnos-desktop.sudoers")
-    lines = [ln.strip() for ln in open(path, encoding="utf-8")
-             if ln.strip() and not ln.strip().startswith("#")]
-    cmds = [ln for ln in lines if ln.startswith("fnos-desktop ALL=")]
-    assert cmds, "sudoers 没有任何授权行"
-    for ln in cmds:
-        assert "*" not in ln and "?" not in ln, "sudoers 有通配符：%s" % ln
-        assert ln.endswith(tuple(
-            ["fntv " + v for v in (
-                "desktop start", "desktop stop", "install", "hw install",
-                "hw rollback", "hw check", "desktop-apply", "autostart on",
-                "autostart off", "display-state", "display-set saved",
-                "user-files", "mediatv-apply", "mediatv-state",
-                "mediatv-login", "local-token", "status", "mic-boost",
-                "app-start saved", "rekick", "gateway-restart")])), ln
-    assert len(cmds) == len(set(cmds)), "sudoers 有重复行"
+def test_no_sudoers_whitelist_remains():
+    """2.7.83：提权只走 fntv-privd 守护进程，仓库里不再有 sudoers 白名单。
+
+    旧版把面板用户能调的 root 动作逐条写进 /etc/sudoers.d/fnos-desktop。那份
+    名单本身就是「点状提权」：面板进程被攻破，等于拿到名单上的全部 root 动作。
+    现在安装器只保留一个动作——把旧文件删掉。
+    """
+    assert not os.path.exists(os.path.join(PKG_DIR, "fnos-desktop.sudoers"))
+    setup = open(os.path.join(ROOT, "cmd", "privileged_setup.sh"),
+                 encoding="utf-8").read()
+    assert "rm -f /etc/sudoers.d/fnos-desktop" in setup
+    # 安装器不该再往 sudoers 里写任何授权行
+    assert "ALL=(root) NOPASSWD" not in setup
 
 
 # ---------------------------------------------------------------- 4. 单元文件
@@ -176,8 +172,15 @@ def test_panel_unit_is_unprivileged():
     text = open(os.path.join(PKG_DIR, "fnos-desktop-panel.service"),
                 encoding="utf-8").read()
     assert "User=fnos-desktop" in text and "Group=fnos-desktop" in text
-    assert "NoNewPrivileges=yes" not in text, "设了 NoNewPrivileges 面板就调不了 sudo"
-    assert "CapabilityBoundingSet=" in text
+    # 只看真配置行：注释里写着「为什么不能开」，那不叫开了
+    body = "\n".join(ln for ln in text.splitlines()
+                     if not ln.lstrip().startswith("#"))
+    # 这三项都会隐式置 NoNewPrivileges 或收掉换 uid 的能力，面板要经特权服务
+    # 干活，一条都不能开（见单元文件里的逐条说明）
+    assert "NoNewPrivileges=yes" not in body
+    assert "RestrictSUIDSGID=yes" not in body
+    assert "ProtectKernelTunables=yes" not in body
+    assert "CapabilityBoundingSet=" not in body
 
 
 # ---------------------------------------------------------------- 5. 面板行为

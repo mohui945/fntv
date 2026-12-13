@@ -1,0 +1,29 @@
+[Unit]
+Description=飞牛TV桌面 语音服务（%i：wake / asr）
+PartOf=fntv-session.target
+# 连续快速崩溃的熔断：120 秒内失败 5 次就停在 failed，不再无限重来。
+# 这就是原来 FNTV-10 里那套「指数退避 + 连续 5 次熔断」的等价物——只是由
+# systemd 算，不是启动器自己数。逃生口仍是启动器那三条（桌面重启、按语音键、
+# 面板改语音配置），它们会先 reset-failed 再 start/restart。
+StartLimitIntervalSec=120
+StartLimitBurst=5
+# 两个服务都由启动器按需 `start`（桌面起来先起 wake，按语音键兜底起 asr），
+# 所以没有 [Install]。PartOf 保证会话结束时一起收掉——尤其 asr 常驻要占
+# 一百多 MB，注销后留着没有意义。
+
+[Service]
+Type=simple
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=@@PY@@ @@DEST@@/server/fnos_tv_svc.py voice %i
+# 输出不再进启动器管道（那条管道没人读，写满就把服务卡死）：wake 仍落
+# /tmp/fnos-tv-wake.out（启动器每次 start 前 rotate 到 2MB），asr 落
+# /tmp/fnos-tv-asr.out，两者同时进 journal。
+StandardOutput=append:/tmp/fnos-tv-%i.out
+StandardError=inherit
+Restart=on-failure
+RestartSec=5
+# asr 空闲（--idle-exit）会以 0 退出，Restart=on-failure 不会把它拉回来，
+# 下次按语音键由启动器再 start 一次——这正是想要的「用完就退」。
+TimeoutStopSec=10
+KillMode=mixed
+SyslogIdentifier=fntv-voice-%i

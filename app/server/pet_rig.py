@@ -54,6 +54,28 @@ class DouyaRig:
         self.joints = {k: QPointF(v[0] * self.canvas, v[1] * self.canvas)
                        for k, v in self.rig["joints"].items()}
         self.slots = {k: QPointF(v[0], v[1]) for k, v in self.rig.get("slots", {}).items()}
+        # 挂件（围巾/耳机/杯子…）：每件都是独立 PNG，按挂点贴。
+        # anchor 决定"跟着谁动"：neck/head 用关节，slot:* 用 slots 里的归一化点。
+        # layer 决定画在哪一层：body = 身体之后、头之前；head = 头之后。
+        self.wears = {}
+        for wid, w in (self.rig.get("wears") or {}).items():
+            img = w.get("img") or (wid + ".png")
+            pm = QImage(os.path.join(asset_dir, img))
+            if pm.isNull():
+                continue
+            self.wears[wid] = {
+                "pm": pm.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied),
+                "offset": QPointF(*w.get("offset", [0, 0])),
+                "anchor": str(w.get("anchor") or "neck"),
+                "layer": str(w.get("layer") or "body"),
+                "poses": tuple(w.get("poses") or ("stand", "sit", "sleep")),
+                # 姿态微调：{姿态: [dx, dy]}，和 offset 一样是画布单位
+                "poses_off": dict(w.get("poses_off") or {}),
+                # 按姿态换层：围巾趴睡时被身子压住，要画到身体下面只露边缘
+                "pose_layer": dict(w.get("pose_layer") or {}),
+                # 绝对定位（画布坐标左上角）：垫在身下的枕头这类"不属于骨骼"的东西用它
+                "pos": list(w["pos"]) if w.get("pos") else None,
+            }
         # 姿态表：stand / sit / sleep 各用哪张身体、头要不要画、关节在哪儿。
         # 没写 pose 的旧 rig 一律按 stand 走，老资产不会因此废掉。
         self.poses = self.rig.get("poses") or {}
@@ -62,6 +84,8 @@ class DouyaRig:
             "joints": {"neck": self.rig["joints"]["neck"],
                        "feet": self.rig["joints"]["feet"]},
         })
+        # 默认把资产里配的挂件全戴上；插件/自检可以按需摘。
+        self.worn = set(self.wears.keys())
         self.ready = bool(self.parts.get("head") and self.parts.get("body")
                           and not self.parts["head"]["pm"].isNull())
 
@@ -97,8 +121,21 @@ class DouyaRig:
                     Qt.TransformationMode.SmoothTransformation)
                 face[kind][name] = {"pm": spm,
                                     "box": [v * scale for v in info["box"]]}
+        wears = {}
+        for wid, w in self.wears.items():
+            pm = w["pm"]
+            spm = pm if abs(scale - 1.0) < 1e-6 else pm.scaled(
+                max(1, int(pm.width() * scale)), max(1, int(pm.height() * scale)),
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
+            wears[wid] = dict(w, pm=spm,
+                              offset=QPointF(w["offset"].x() * scale, w["offset"].y() * scale),
+                              poses_off={k: [v[0] * scale, v[1] * scale]
+                                         for k, v in (w.get("poses_off") or {}).items()},
+                              pos=[w["pos"][0] * scale, w["pos"][1] * scale]
+                                  if w.get("pos") else None)
         joints = {k: QPointF(v.x() * scale, v.y() * scale) for k, v in self.joints.items()}
-        self._scaled = (out, face, joints)
+        self._scaled = (out, face, joints, wears)
         self._scaled_key = key
         return self._scaled
 
@@ -164,8 +201,9 @@ class DouyaRig:
 
     def draw(self, painter, pose, scale=1.0):
         """按 z 序把影子、身体、头（含表情层）画进 painter。坐标系＝缩放后的画布。"""
-        parts, face, _ = self.rescale(scale)
-        spec = self._spec(pose.get("pose"))
+        parts, face, _, wears = self.rescale(scale)
+        pose_id = pose.get("pose") or "stand"
+        spec = self._spec(pose_id)
         joints = self._pose_joints(spec, scale)
         drift = pose["drift"] * scale
         feet_y = joints["feet"].y()
@@ -184,6 +222,13 @@ class DouyaRig:
         painter.drawImage(0, 0, sh["pm"])
         painter.restore()
 
+        # 垫在身下的东西（枕头）：不属于骨骼，按绝对坐标贴在身体下面
+        for w in self._wear_list(wears, "under", pose_id, joints, scale):
+            painter.save()
+            painter.translate(w["offset"].x() + drift, w["offset"].y())
+            painter.drawImage(0, 0, w["pm"])
+            painter.restore()
+
         # 身体：以脚底为锚纵向缩放 + 极小的侧倾（哪个姿态用哪张图由 poses 决定）
         b = parts.get(spec.get("body")) or parts["body"]
         painter.save()
@@ -193,6 +238,13 @@ class DouyaRig:
         painter.rotate(pose["body_tilt"])
         painter.translate(0, -(feet_y - b["offset"].y()))
         painter.drawImage(0, 0, b["pm"])
+        # 身体层的挂件（围巾、手里那只杯子）：同一个变换栈，跟着呼吸一起起伏
+        for w in self._wear_list(wears, "body", pose_id, joints, scale):
+            painter.save()
+            painter.translate(w["offset"].x() - b["offset"].x(),
+                              w["offset"].y() - b["offset"].y())
+            painter.drawImage(0, 0, w["pm"])
+            painter.restore()
         painter.restore()
 
         # 头：不管什么姿态，都让"脖子这个关节"落在头的 pivot 上。
@@ -211,12 +263,62 @@ class DouyaRig:
         painter.rotate(pose["head_tilt"])
         painter.translate(-px, -py)
         painter.drawImage(0, 0, h["pm"])
+        for w in self._wear_list(wears, "head", pose_id, joints, scale):
+            painter.save()
+            painter.translate(w["offset"].x(), w["offset"].y())
+            painter.drawImage(0, 0, w["pm"])
+            painter.restore()
         # 表情贴片的坐标是照着立绘画布写的，跟着头一起平移
         painter.save()
         painter.translate(hx - h["offset"].x(), hy - h["offset"].y())
         self._draw_face(painter, pose, face)
         painter.restore()
         painter.restore()
+
+    def _wear_list(self, wears, layer, pose_id, joints, scale=1.0):
+        """这一层、这个姿态下该画哪些挂件（顺序按 rig.json 里写的来）。
+
+        挂件的 offset 是"相对挂点"的：脖子挂件相对颈关节，耳机相对头的 pivot，
+        手里那只相对 hand_near 槽位——所以坐姿换身体也不用另配一套坐标。
+        """
+        out = []
+        for wid, w in wears.items():
+            if wid not in self.worn:
+                continue
+            eff_layer = (w.get("pose_layer") or {}).get(pose_id) or w["layer"]
+            if eff_layer != layer or pose_id not in w["poses"]:
+                continue
+            v = dict(w)
+            # 姿态微调：同一件挂件在不同姿态下，骨骼尺寸/朝向都变了，
+            # 一套 offset 不可能都对，所以允许 poses_off 按姿态补差。
+            off = w["offset"]
+            po = (w.get("poses_off") or {}).get(pose_id)
+            if po:
+                off = QPointF(off.x() + po[0], off.y() + po[1])
+            v["offset"] = off
+            anchor = w["anchor"]
+            if anchor == "pos" or (w.get("pos") and anchor == "abs"):
+                if not w.get("pos"):
+                    continue
+                v["offset"] = QPointF(w["pos"][0], w["pos"][1])
+            elif anchor == "head":
+                # 由 draw 里的头变换负责定位，这里直接用相对 pivot 的偏移
+                pass
+            elif anchor in joints:
+                j = joints[anchor]
+                v["offset"] = QPointF(j.x() + off.x(), j.y() + off.y())
+            elif anchor in self.joints:
+                j = self.joints[anchor]
+                v["offset"] = QPointF((j.x() + off.x() / max(scale, 1e-6)) * scale,
+                                      (j.y() + off.y() / max(scale, 1e-6)) * scale)
+            elif anchor.startswith("slot:"):
+                sl = self.slots.get(anchor[5:])
+                if sl is None:
+                    continue
+                v["offset"] = QPointF(sl.x() * self.canvas * scale + off.x(),
+                                      sl.y() * self.canvas * scale + off.y())
+            out.append(v)
+        return out
 
     def _draw_face(self, painter, pose, face):
         eyes = face["eyes"].get(pose["eyes"])

@@ -1,0 +1,31 @@
+[Unit]
+Description=飞牛TV桌面 特权服务（root 常驻，面板唯一的提权入口）
+After=network-online.target
+Wants=network-online.target
+# 面板（fnos-desktop 用户）通过 /run/fntv-privd/privd.sock 发动词；动词表、
+# 参数校验、投递文件都在 /usr/lib/fntv/privileged/fntv 里，和 CLI 同一份代码。
+# 以前是「面板用户 sudo 调 helper」：白名单逐条列在 sudoers 里，看起来细，
+# 实际把 root 动作摊进了用户会话（能调的人 = 面板用户自己），而且面板被停掉
+# 就没人收拾。现在提权面只有一个常驻进程，sudoers 里不再有这一条。
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/fntv/privileged/fntv privd
+# socket 目录由 systemd 建（root:root 0755）：别人没法把这个 socket 换掉；
+# socket 自身由守护进程 chown 给面板用户、chmod 0600（只有那个 uid 能连）。
+RuntimeDirectory=fntv-privd
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=3
+# 加固与面板单元对齐：ProtectSystem=full 只把 /usr /boot /etc 设只读，
+# /var 仍可写（helper 要写日志和投递文件）。**不能加 ProtectHome=yes**：
+# user-files 动作要把相册凭据写进桌面用户的 ~/.cache，藏了 /home 就废了。
+# 也不开 NoNewPrivileges：部分动作要调 setuid 工具（如 su），开了会静默失败。
+ProtectSystem=full
+PrivateTmp=yes
+# 带 - 前缀的是「可能不存在」的目录：/run/fntv 只有桌面会话起来才有，
+# /var/apps 只在部分机型上有。不带 - 的路径缺了会让单元直接 226/NAMESPACE 起不来。
+ReadWritePaths=/var/lib/fnos-tv /run/fntv-privd -/run/fntv -/var/apps
+
+[Install]
+WantedBy=multi-user.target

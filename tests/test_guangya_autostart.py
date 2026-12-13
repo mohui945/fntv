@@ -8,9 +8,14 @@
 """
 import importlib.util
 import os
+import sys
 import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 面板靠同目录模块（local_auth 等）工作；单跑这个文件时没人替它把目录放进
+# sys.path（全量跑时是别的用例的副作用），这里自己加，别依赖执行顺序。
+sys.path.insert(0, os.path.join(ROOT, "app", "server"))
+sys.path.insert(0, os.path.join(ROOT, "app", "lib"))
 PANEL = os.path.join(ROOT, "app", "server", "panel.py")
 PROXY = os.path.join(ROOT, "app", "server", "guangya_proxy.py")
 
@@ -38,11 +43,11 @@ def test_local_api_allows_app_start_from_loopback_only(tmp_path, monkeypatch):
     ok_headers = {"Host": "127.0.0.1:18620", la.HEADER: tok}
 
     h = types.SimpleNamespace(client_address=("127.0.0.1", 5555),
-                              headers=dict(ok_headers))
+                              headers=dict(ok_headers), command="POST")
     assert panel.Handler._local_api_ok(h, "/api/app-start") is True
     assert panel.Handler._local_api_ok(h, "/api/app-start/x") is False
     # 只来自回环、不带口令 → 拒（插件就是这种身份）
-    h4 = types.SimpleNamespace(client_address=("127.0.0.1", 5555),
+    h4 = types.SimpleNamespace(client_address=("127.0.0.1", 5555), command="POST",
                                headers={"Host": "127.0.0.1:18620"})
     assert panel.Handler._local_api_ok(h4, "/api/app-start") is False
     h2 = types.SimpleNamespace(client_address=("192.168.5.4", 5555),
@@ -111,12 +116,15 @@ def test_desktop_probes_shell_backend_before_loading():
     这里不 import 启动器（要 PyQt），按本仓库对启动器的一贯做法查源码契约。
     """
     src = open(LAUNCHER, encoding="utf-8").read()
-    assert "LOCAL_BACKENDS_UPSTREAM = {" in src
-    assert '8767: "guangyapan-tv"' in src
+    # 端口与上游映射只有一份（契约包），启动器只是引用
+    assert "LOCAL_BACKENDS_UPSTREAM = dict(C_APPS.LOCAL_PORT_PKGS)" in src
+    contracts = open(os.path.join(ROOT, "app", "lib", "fntv_contracts",
+                                  "apps.py"), encoding="utf-8").read()
+    assert "ports.GUANGYA: \"guangyapan-tv\"" in contracts
     assert "def _ensure_upstream(self, url, port):" in src
     assert "def _probe_tile_url(self, url):" in src
     # 必须在 _ensure_backend 之后真的被调用，否则登记了也白登记
     assert "backend_ready = self._ensure_upstream(url, backend_port)" in src
     # 必须走面板的通用启动入口，不能自己 sudo / 直接调应用中心
-    assert "/api/app-start" in src
+    assert "C_API.P_APP_START" in src
     assert "appcenter-cli" not in src.split("LOCAL_BACKENDS_UPSTREAM")[1][:4000]

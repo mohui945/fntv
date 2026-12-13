@@ -5,13 +5,14 @@
 # 不再用 nohup + pid 文件：
 #   - 进程归 systemd 管，异常退出自动拉起（Restart=on-failure）；
 #   - 用户身份固定在 unit 里，应用中心怎么调都改不回 root；
-#   - 不再需要 app.sock（入口已改成裸端口 http://<host>:18620/）。
+#   - 不再需要 app.sock（入口已改成裸端口 http://<host>:${PORT}/）。
 # 为了兼容旧机器，stop 仍保留「按端口找本包面板」的兜底：手工以 root 起过
 # 的旧进程不会因为换成 systemd 就一直占着端口。
 set -u
 
 LOG_FILE="${TRIM_PKGVAR}/panel.log"
-PORT="${TRIM_SERVICE_PORT:-18620}"
+. "$(dirname "$0")/fntv-port.env"
+PORT="${TRIM_SERVICE_PORT:-${FNTV_PANEL_PORT:?缺少 cmd/fntv-port.env：打包不完整}}"
 UNIT="fnos-desktop-panel.service"
 GW_ROLE="fntv_gw"
 DB_PASS="/var/lib/fnos-tv/db.pass"
@@ -56,8 +57,8 @@ db_psql() {
 ensure_port_entry() {
     local rc1 rc2
     db_psql appcenter "UPDATE app_service SET
-  url = 'http://\${host}:18620/',
-  default_url = 'http://\${host}:18620/',
+  url = 'http://\${host}:${PORT}/',
+  default_url = 'http://\${host}:${PORT}/',
   gateway_socket = '',
   gateway_prefix = ''
 WHERE service_name = 'fnos-desktop.Application';"
@@ -66,11 +67,11 @@ WHERE service_name = 'fnos-desktop.Application';"
   state = 'running',
   gateway_socket = '',
   gateway_prefix = '',
-  url = '{\"protocol\":\"http\",\"port\":\"18620\",\"path\":\"/\"}'
+  url = '{\"protocol\":\"http\",\"port\":\"${PORT}\",\"path\":\"/\"}'
 WHERE service_name = 'fnos-desktop.Application';"
     rc2=$?
     if [ "${rc1}" -eq 0 ] && [ "${rc2}" -eq 0 ]; then
-        log_msg "入口校验完成：明文端口 http://<host>:18620/"
+        log_msg "入口校验完成：明文端口 http://<host>:${PORT}/"
     else
         log_msg "入口校验失败（appcenter rc=${rc1} / trim_sac rc=${rc2}）"
     fi

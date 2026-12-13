@@ -58,6 +58,16 @@ from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QKeyEvent,
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QLabel,
                              QListWidget, QVBoxLayout,
                              QWidget)
+# 端口/接口来自公共契约包（仓库 app/lib，装机 /usr/local/bin）
+_REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
+              os.path.dirname(os.path.abspath(__file__))):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
+
 
 
 def ui_scale(screen_height=None):
@@ -132,7 +142,7 @@ _RUN_DIR = _runtime_root()
 
 CONF = "/usr/local/share/fnos-tv/live_source.json"
 LIVE_DIR = "/usr/local/bin/fnos-tv-live"
-API = "http://127.0.0.1:8765/api/channels"
+API = ("http://127.0.0.1:%d/api/channels" % C_PORTS.LIVE)
 
 
 def log(msg):
@@ -267,27 +277,36 @@ def port_open(port, timeout=0.3):
 
 
 def ensure_backend():
-    """直播后端（127.0.0.1:8765）没起就自己拉起来。
+    """直播后端（127.0.0.1:8765）没起就请 systemd 拉起来。
 
     启动器有后端空闲回收，原生直播必须能独立拉起，否则拿不到频道列表。
+    2.7.83 起后端是用户单元 fntv-side@live：原生播放器不再自己 Popen，
+    否则又会造出一个不归任何人管的孤儿（这正是之前那条
+    「启动器回收不掉、ppid=1 跑一整晚」的来源）。
     """
-    if port_open(8765):
+    if port_open(C_PORTS.LIVE):
         return True
     script = os.path.join(LIVE_DIR, "server.py")
     if not os.path.isfile(script):
         log("后端入口缺失：%s" % script)
         return False
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
     try:
-        subprocess.Popen([sys.executable, script], cwd=LIVE_DIR,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-        log("拉起直播后端 :8765")
-    except OSError as exc:
+        proc = subprocess.run(
+            ["systemctl", "--user", "start", "fntv-side@live.service"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+        log("请 systemd 启动 fntv-side@live rc=%d %s"
+            % (proc.returncode,
+               (proc.stdout or b"").decode("utf-8", "replace").strip()[:160]))
+        if proc.returncode != 0:
+            return False
+    except (OSError, subprocess.SubprocessError) as exc:
         log("拉起后端失败：%r" % (exc,))
         return False
     deadline = time.time() + 6
     while time.time() < deadline:
-        if port_open(8765):
+        if port_open(C_PORTS.LIVE):
             return True
         time.sleep(0.15)
     return False
