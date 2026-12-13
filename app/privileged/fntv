@@ -280,6 +280,16 @@ def act_gateway_restart(conf, args):
     return rc, out.decode("utf-8", "replace")
 
 
+def act_voice_vosk(conf, args):
+    """后台补 Vosk 模型：用瞬时单元跑面板子命令，不占 privd 线程。"""
+    if args:
+        raise UsageError("voice-vosk 不接受参数")
+    rc, out = run(["systemd-run", "--unit", "fntv-voice-vosk", "--collect",
+                   "--description", "fnos-tv Vosk 模型下载",
+                   "--"] + panel_cmd(conf, "voice-vosk-ensure"), timeout=30)
+    return rc, out.decode("utf-8", "replace")
+
+
 ACTIONS = {
     "desktop": act_desktop,
     "install": act_install,
@@ -298,6 +308,7 @@ ACTIONS = {
     "app-start": act_app_start,
     "rekick": act_rekick,
     "gateway-restart": act_gateway_restart,
+    "voice-vosk": act_voice_vosk,
 }
 
 

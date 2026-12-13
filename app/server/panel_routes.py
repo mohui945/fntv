@@ -1287,7 +1287,8 @@ class Handler(_P.BaseHTTPRequestHandler):
 
         elif path == "/api/voice-models/download":
             try:
-                _P._voice_start("download")
+                action = "vosk" if str(data.get("id") or "") == "vosk" else "download"
+                _P._voice_start(action)
             except ValueError as exc:
                 self._json({"ok": False, "error": str(exc)}, 409)
                 return
@@ -2438,6 +2439,17 @@ def cmd_serve(args):
             pass
 
     _P.threading.Thread(target=_token_sync, name="local-token", daemon=True).start()
+
+    # 面板每次启动都补一次 Vosk 下载：应用中心升级会重铺 fnos-tv 目录，
+    # 但模型在 fnos-tv-voice 不受影响；只有首次装/被手动删掉才会真的下。
+    def _vosk_bootstrap():
+        try:
+            _P.start_vosk_ensure_async()
+        except Exception:                          # noqa: BLE001
+            pass
+
+    _P.threading.Thread(target=_vosk_bootstrap, name="vosk-bootstrap",
+                        daemon=True).start()
 
     # 没有 local_auth 就没有本机口令这道闸：宁可起不来，也不裸奔。
     if _P.local_auth is None:

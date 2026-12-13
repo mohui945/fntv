@@ -6,7 +6,7 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['voice_conf_path', 'read_voice_config', 'write_voice_config', 'voice_public_config', 'sense_model_dir', 'sense_model_ready', '_voice_dir_mb', '_voice_manifest', '_voice_job_pub', '_voice_job_set', '_voice_job_bytes', '_voice_new_job', '_voice_check_stop', '_voice_http', '_voice_fetch_span', '_voice_fetch_file', '_voice_sha_ok', '_voice_extract_wheel', '_voice_install_sense', '_voice_download_job', '_voice_verify_job', 'voice_models_payload', 'voice_migrate_legacy', 'voice_model_delete', 'voice_model_use', 'voice_patch']
+__all__ = ['voice_conf_path', 'read_voice_config', 'write_voice_config', 'voice_public_config', 'sense_model_dir', 'sense_model_ready', 'vosk_assets_ready', 'ensure_vosk_assets', '_ensure_vosk_links', '_voice_extract_model_zip', '_voice_vosk_job', '_voice_dir_mb', '_voice_manifest', '_vosk_manifest', '_voice_job_pub', '_voice_job_set', '_voice_job_bytes', '_voice_new_job', '_voice_check_stop', '_voice_http', '_voice_fetch_span', '_voice_fetch_file', '_voice_sha_ok', '_voice_extract_wheel', '_voice_install_sense', '_voice_download_job', '_voice_verify_job', 'voice_models_payload', 'voice_migrate_legacy', 'voice_model_delete', 'voice_model_use', 'voice_patch']
 
 def voice_conf_path():
     """语音配置给桌面用户自己读：API Key 不能放 @appconf（0600/700）。"""
@@ -62,7 +62,7 @@ def voice_public_config(data):
     out["api_key_set"] = bool(str(data.get("http_api_key") or ""))
     out["http_api_key"] = ""      # 永远不回传 Key，只告诉页面存没存
     out["sense_ready"] = bool(_P.sense_model_ready())
-    out["vosk_ready"] = _P.os.path.isdir(_P.VOICE_VOSK_DIR)
+    out["vosk_ready"] = bool(_P.vosk_assets_ready())
     return out
 
 
@@ -423,6 +423,216 @@ def _voice_verify_job():
         _P.log("SenseVoice 校验失败：%r" % (exc,))
 
 
+def _vosk_manifest():
+    try:
+        with open(_P.VOSK_MANIFEST, encoding="utf-8") as fh:
+            data = _P.json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def vosk_assets_ready():
+    """Vosk 模型与 libvosk.so 都在 fnos-tv-voice 才算可用。
+
+    仓库里不再放模型和 .so；安装完成后后台下载到 VOICE_STORE，再软链回
+    /usr/local/share/fnos-tv 的标准路径。只查目录不够——上次踩过「模型下完、
+    libvosk.so 没解压」，按语音键照样 ImportError。
+    """
+    model = _P.VOICE_VOSK_STORE_DIR
+    if not _P.os.path.isfile(_P.os.path.join(model, "am", "final.mdl")):
+        return False
+    lib = _P.os.path.join(_P.VOICE_STORE, "voice-py", "vosk", "libvosk.so")
+    return _P.os.path.isfile(lib)
+
+
+def _migrate_legacy_vosk():
+    """老版本随包的模型/推理库留在 fnos-tv，搬到持久目录，避免升级重下 94MB。"""
+    old_model = _P.VOICE_VOSK_DIR
+    if (_P.os.path.isdir(_P.VOICE_VOSK_STORE_DIR) is False
+            and _P.os.path.isdir(old_model)
+            and not _P.os.path.islink(old_model)):
+        try:
+            _P.shutil.move(old_model, _P.VOICE_VOSK_STORE_DIR)
+            _P.log("旧版 Vosk 模型已搬到 %s" % _P.VOICE_VOSK_STORE_DIR)
+        except Exception as exc:                # noqa: BLE001
+            _P.log("旧版 Vosk 模型搬迁失败：%r" % (exc,))
+    old_py = _P.os.path.join(_P.VOICE_ROOT, "voice-py", "vosk")
+    dst_py = _P.os.path.join(_P.VOICE_STORE, "voice-py", "vosk")
+    if (_P.os.path.isdir(dst_py) is False and _P.os.path.isdir(old_py)
+            and not _P.os.path.islink(old_py)):
+        try:
+            _P.os.makedirs(_P.os.path.dirname(dst_py), exist_ok=True)
+            _P.shutil.move(old_py, dst_py)
+            _P.log("旧版 libvosk.so 已搬到 %s" % dst_py)
+        except Exception as exc:                # noqa: BLE001
+            _P.log("旧版 libvosk.so 搬迁失败：%r" % (exc,))
+
+
+def _ensure_vosk_links():
+    """把持久目录软链回三个语音进程认的标准路径（幂等）。"""
+    if not _P.os.path.isdir(_P.VOICE_VOSK_STORE_DIR):
+        return False
+    _P.os.makedirs(_P.VOICE_ROOT, mode=0o755, exist_ok=True)
+    dst = _P.VOICE_VOSK_DIR
+    src = _P.VOICE_VOSK_STORE_DIR
+    try:
+        if _P.os.path.islink(dst):
+            if _P.os.path.realpath(dst) != _P.os.path.realpath(src):
+                _P.os.unlink(dst)
+                _P.os.symlink(src, dst)
+        else:
+            if _P.os.path.isdir(dst):
+                _P.shutil.rmtree(dst, ignore_errors=True)
+            _P.os.symlink(src, dst)
+    except OSError as exc:
+        _P.log("Vosk 模型软链失败：%r" % (exc,))
+        return False
+    py_dir = _P.os.path.join(_P.VOICE_ROOT, "voice-py")
+    _P.os.makedirs(py_dir, mode=0o755, exist_ok=True)
+    dst_py = _P.os.path.join(py_dir, "vosk")
+    src_py = _P.os.path.join(_P.VOICE_STORE, "voice-py", "vosk")
+    try:
+        if _P.os.path.islink(dst_py):
+            if _P.os.path.realpath(dst_py) == _P.os.path.realpath(src_py):
+                return True
+            _P.os.unlink(dst_py)
+        elif _P.os.path.isdir(dst_py):
+            _P.shutil.rmtree(dst_py, ignore_errors=True)
+        _P.os.symlink(src_py, dst_py)
+    except OSError as exc:
+        _P.log("libvosk 软链失败：%r" % (exc,))
+        return False
+    return True
+
+
+def _voice_extract_model_zip(path, dest):
+    """解压 Vosk 模型 zip；只认固定顶层目录，挡掉 ../ 与绝对路径。"""
+    prefix = "vosk-model-small-cn-0.22/"
+    tmp = dest + ".tmp"
+    _P.shutil.rmtree(tmp, ignore_errors=True)
+    _P.os.makedirs(tmp, mode=0o755, exist_ok=True)
+    with _P.zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            name = info.filename
+            if not name.startswith(prefix):
+                continue
+            rel = name[len(prefix):]
+            if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                continue
+            if rel.endswith(".DS_Store"):
+                continue
+            target = _P.os.path.join(tmp, rel)
+            _P.os.makedirs(_P.os.path.dirname(target), exist_ok=True)
+            if info.is_dir():
+                continue
+            with zf.open(info) as src, open(target, "wb") as out:
+                _P.shutil.copyfileobj(src, out, 1024 * 1024)
+    if not _P.os.path.isfile(_P.os.path.join(tmp, "am", "final.mdl")):
+        _P.shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError("Vosk 模型 zip 解压后缺少 am/final.mdl")
+    for root, _dirs, files in _P.os.walk(tmp):
+        _P.os.chmod(root, 0o755)
+        for name in files:
+            _P.os.chmod(_P.os.path.join(root, name), 0o644)
+    _P.shutil.rmtree(dest, ignore_errors=True)
+    _P.os.replace(tmp, dest)
+
+
+def ensure_vosk_assets(force=False):
+    """下载并安装 Vosk 模型 + libvosk.so（root）。已就绪时只补软链。
+
+    返回 True=可用，False=已有任务在跑。下载与解压任何一步失败都抛异常，
+    调用方（安装后的后台任务 / 面板线程）把错误写进日志，不影响桌面启动。
+    """
+    _migrate_legacy_vosk()
+    if vosk_assets_ready() and not force:
+        _ensure_vosk_links()
+        return True
+    if not _P.am_root():
+        raise RuntimeError("Vosk 模型要写到 /usr/local/share，必须由 root 安装任务执行")
+    _P.os.makedirs(_P.VOICE_MODEL_CACHE, mode=0o755, exist_ok=True)
+    import fcntl
+    lock_path = _P.os.path.join(_P.VOICE_STORE, ".vosk.lock")
+    _P.os.makedirs(_P.VOICE_STORE, mode=0o755, exist_ok=True)
+    with open(lock_path, "w") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        if vosk_assets_ready() and not force:
+            _ensure_vosk_links()
+            return True
+        _P._voice_new_job("vosk", "准备下载 Vosk 模型", _P.VOICE_VOSK_TOTAL)
+        try:
+            for item in _P.VOICE_VOSK_FILES:
+                _P._voice_check_stop()
+                _P._voice_job_set(
+                    file=item["name"],
+                    step="正在下载 %s（%.0fMB）"
+                         % (item["label"], item["size"] / 1048576.0))
+                _P._voice_fetch_file(item)
+                path = _P.os.path.join(_P.VOICE_MODEL_CACHE, item["name"])
+                if not _P._voice_sha_ok(path, item):
+                    for suffix in ("", ".part0", ".part1", ".part2", ".part3"):
+                        try:
+                            _P.os.unlink(path + suffix)
+                        except OSError:
+                            pass
+                    raise RuntimeError("%s 校验失败（sha256 不符），已删除重下"
+                                       % item["label"])
+            _P._voice_check_stop()
+            _P._voice_job_set(state="installing", step="正在解压 Vosk 模型", pct=99)
+            model_zip = _P.os.path.join(_P.VOICE_MODEL_CACHE, _P.VOICE_VOSK_FILES[0]["name"])
+            wheel = _P.os.path.join(_P.VOICE_MODEL_CACHE, _P.VOICE_VOSK_FILES[1]["name"])
+            _P.os.makedirs(_P.VOICE_STORE, mode=0o755, exist_ok=True)
+            _voice_extract_model_zip(model_zip, _P.VOICE_VOSK_STORE_DIR)
+            _P._voice_extract_wheel(wheel, _P.VOICE_RUNTIME_DIR)
+            for name in ("libvosk.so",):
+                p = _P.os.path.join(_P.VOICE_STORE, "voice-py", "vosk", name)
+                if _P.os.path.isfile(p):
+                    _P.os.chmod(p, 0o755)
+            if not vosk_assets_ready():
+                raise RuntimeError("解压完成但 libvosk.so 不存在")
+            _ensure_vosk_links()
+            manifest = {
+                "model": "vosk",
+                "dir": _P.VOICE_VOSK_STORE_DIR,
+                "files": {i["name"]: i["sha256"] for i in _P.VOICE_VOSK_FILES},
+                "installed_at": _P.time.strftime("%Y-%m-%d %H:%M:%S"),
+                "verified_at": _P.time.strftime("%Y-%m-%d %H:%M:%S"),
+                "source": "hf-mirror.com / pypi.org",
+            }
+            _P.atomic_write(_P.VOSK_MANIFEST,
+                            _P.json.dumps(manifest, ensure_ascii=False, indent=2),
+                            mode=0o644)
+            for item in _P.VOICE_VOSK_FILES:
+                try:
+                    _P.os.unlink(_P.os.path.join(_P.VOICE_MODEL_CACHE, item["name"]))
+                except OSError:
+                    pass
+            with _P._VOICE_JOB_LOCK:
+                _P._VOICE_JOB.update({"state": "done", "step": "Vosk 下载完成，校验通过",
+                                   "pct": 100, "speed": 0, "file": ""})
+            _P.log("Vosk 模型已下载并通过校验：%s" % _P.VOICE_VOSK_STORE_DIR)
+            return True
+        except _P._VoiceCancel:
+            _P._voice_job_set(state="cancelled", step="已取消", speed=0)
+            raise
+        except Exception as exc:                # noqa: BLE001
+            _P._voice_job_set(state="error", error=str(exc), step="下载失败", speed=0)
+            raise
+
+
+def _voice_vosk_job():
+    try:
+        ensure_vosk_assets()
+    except _P._VoiceCancel:
+        _P.log("Vosk 下载已取消")
+    except Exception as exc:                    # noqa: BLE001 — 状态要回给页面
+        _P.log("Vosk 下载失败：%r" % (exc,))
+
+
 def voice_models_payload():
     cfg = _P.read_voice_config()
     man = _P._voice_manifest()
@@ -437,14 +647,19 @@ def voice_models_payload():
         free_mb = _P.shutil.disk_usage(_P.os.path.dirname(_P.VOICE_STORE)).free / 1024.0 / 1024.0
     except OSError:
         pass
+    vosk_ready = bool(_P.vosk_assets_ready())
+    vosk_size = _P._voice_dir_mb(_P.VOICE_VOSK_STORE_DIR) if _P.os.path.isdir(
+        _P.VOICE_VOSK_STORE_DIR) else 0
+    vman = _P._vosk_manifest()
     items = [
         {"id": "vosk", "engine": "vosk", "name": "Vosk 中文小模型",
-         "desc": "随包内置，装完即用；准确率一般、不带标点，作为兜底",
-         "size_mb": round(_P._voice_dir_mb(_P.VOICE_VOSK_DIR), 0)
-         if _P.os.path.isdir(_P.VOICE_VOSK_DIR) else 0,
-         "bundled": True, "installed": _P.os.path.isdir(_P.VOICE_VOSK_DIR),
-         "verified": True, "verified_at": "", "path": _P.VOICE_VOSK_DIR,
-         "download_mb": 0},
+         "desc": "安装完成后自动下载（约 52MB），作为离线兜底；准确率一般、不带标点",
+         "size_mb": round(vosk_size, 0),
+         "download_mb": round(_P.VOICE_VOSK_TOTAL / 1048576.0, 0),
+         "bundled": False, "installed": vosk_ready,
+         "verified": bool(vosk_ready and vman.get("verified_at")),
+         "verified_at": vman.get("verified_at") or "",
+         "path": _P.VOICE_VOSK_STORE_DIR},
         {"id": "sensevoice", "engine": "sensevoice",
          "name": "SenseVoice 多语种（中英日韩粤）",
          "desc": "更准、带标点与数字规范化；模型 239MB + 推理库 14MB，下载后优先使用",
@@ -528,8 +743,11 @@ def voice_model_use(engine):
         if not _P.sense_model_ready():
             raise ValueError("SenseVoice 还没下载完，先在「语音模型」里点下载")
         datas["sense_model"] = _P.sense_model_dir()
-    if engine == "vosk" and not str(cfg.get("vosk_model") or "").strip():
-        datas["vosk_model"] = _P.VOICE_VOSK_DIR
+    if engine == "vosk":
+        if not _P.vosk_assets_ready():
+            raise ValueError("Vosk 还没下载完，等安装后自动下载完成再切")
+        if not str(cfg.get("vosk_model") or "").strip():
+            datas["vosk_model"] = _P.VOICE_VOSK_DIR
     merged = dict(cfg)
     merged.update(datas)
     _P.write_voice_config(merged)

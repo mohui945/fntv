@@ -104,9 +104,10 @@ def test_auto_without_engine_is_a_clear_error(tmp_path, monkeypatch):
         raise AssertionError("未配置引擎必须明确报错，不能静默返回空")
 
 
-def test_offline_voice_engine_is_packaged():
+def test_offline_voice_model_is_downloaded_not_packaged():
+    """Vosk 66MB 模型 + libvosk 26MB 不随包，安装完成后由面板自动下载。"""
     from pathlib import Path
     repo = Path(__file__).resolve().parents[3]
     assets = repo / "app" / "server" / "voice-assets"
-    assert (assets / "vosk-model-small-cn-0.22" / "am" / "final.mdl").is_file()
-    assert (assets / "voice-py" / "vosk" / "__init__.py").is_file()
+    assert not (assets / "vosk-model-small-cn-0.22" / "am" / "final.mdl").exists()
+    assert not (assets / "voice-py" / "vosk" / "libvosk.so").exists()

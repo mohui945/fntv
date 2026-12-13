@@ -94,6 +94,10 @@ rm -rf "$BUILD/$APPNAME/.git" "$BUILD/$APPNAME/test" "$BUILD/$APPNAME/tests" \
        "$BUILD/$APPNAME/docs" "$BUILD/$APPNAME/${APPNAME}.fpk" \
        "$BUILD/$APPNAME/regression_shots" "$BUILD/$APPNAME"/__pycache__ \
        "$BUILD/$APPNAME"/app/server/__pycache__ "$BUILD/$APPNAME"/app/www/album/__pycache__
+# Vosk 66MB 模型与 26MB libvosk.so 不再随包：安装完成后由面板后台下载到
+# fnos-tv-voice（升级不重铺）。这里显式删，防止本地残留文件把包又撑大。
+rm -rf "$BUILD/$APPNAME/app/server/voice-assets/vosk-model-small-cn-0.22" \
+       "$BUILD/$APPNAME/app/server/voice-assets/voice-py/vosk"
 find "$BUILD/$APPNAME" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 
 # 内置插件：仓库里只维护 plugins/examples/ 一份源码，打包时拷成 app/server/
@@ -178,6 +182,10 @@ with tarfile.open(fpk, "r:gz") as tf:
     assert "manifest" in names and "app.tgz" in names, names[:6]
     with tarfile.open(fileobj=io.BytesIO(tf.extractfile("app.tgz").read())) as app:
         inner = app.getnames()
+        # 语音模型与 libvosk.so 只能安装后下载：误打进包会让 fpk 多 94MB。
+        for bad in ("server/voice-assets/vosk-model-small-cn-0.22/am/final.mdl",
+                    "server/voice-assets/voice-py/vosk/libvosk.so"):
+            assert bad not in inner, "app.tgz 不应随包: " + bad
         for rel in ("native/media-tv/config.default.json",):
             if rel in inner:
                 body = app.extractfile(rel).read().decode("utf-8")

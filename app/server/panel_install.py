@@ -1394,6 +1394,27 @@ def ensure_hw_drivers():
     return True
 
 
+def start_vosk_ensure_async():
+    """缺 Vosk 模型时起一个后台任务下载（安装后自动、面板启动兜底）。
+
+    模型 42MB + libvosk 7MB，下载要几十秒到几分钟，绝不能堵住安装主流程或
+    HTTP。root 直接跑面板子命令；面板是普通用户，转给特权服务（voice-vosk）。
+    """
+    if _P.vosk_assets_ready():
+        return False, "Vosk 已就绪"
+    panel_py = _P.os.path.join(_P.os.path.dirname(_P.os.path.abspath(__file__)),
+                               "panel.py")
+    _P._rotate_if_big(_P.RAW_LOG_PATH, 16 * 1024 * 1024, 1)
+    raw = open(_P.RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
+    if _P.am_root():
+        cmd = [_P._python_exe(), panel_py, "voice-vosk-ensure"]
+    else:
+        cmd = [_P.HELPER, "voice-vosk"]
+    _P.subprocess.Popen(cmd, stdout=raw, stderr=_P.subprocess.STDOUT,
+                        stdin=_P.subprocess.DEVNULL, start_new_session=True)
+    return True, ""
+
+
 def start_install_async():
     if _P.get_state().get("state") == "running":
         return False, "已有安装任务在运行"
@@ -1491,6 +1512,13 @@ def install_now():
         if not _P.os.path.exists(_P.CONF_PATH):
             _P.write_conf(conf)
         _P.set_state("done", "全部完成", 100)
+        # 语音兜底模型不再随包：安装完成后在后台补下 Vosk（42MB 模型 +
+        # 7MB libvosk）。任务独立于安装进程，桌面照常拉起，不占启动时间。
+        try:
+            started, why = _P.start_vosk_ensure_async()
+            _P.log("Vosk 模型后台下载：%s" % (why or ("已启动" if started else "未启动")))
+        except Exception as exc:                   # noqa: BLE001
+            _P.log("Vosk 模型后台下载启动失败：%r" % (exc,))
         # 切换桌面后：① greeter 预选会话同步为新桌面（不然后手动登录仍进
         # 旧桌面，真机反馈「切来切去一直都在 LXDE」的根源）；② 重启 lightdm，
         # 旧会话随之结束、新默认会话生效。
@@ -1531,6 +1559,20 @@ def install_now():
     else:
         _P.set_state("failed", "安装失败", 0, err)
     return 0 if ok else 1
+
+
+def cmd_voice_vosk_ensure(_args):
+    """安装后的后台任务：下载 Vosk 模型与 libvosk.so（缺了不影响桌面启动）。"""
+    try:
+        ok = _P.ensure_vosk_assets()
+    except Exception as exc:                    # noqa: BLE001
+        _P.log("Vosk 模型自动下载失败：%r" % (exc,))
+        return 1
+    if not ok:
+        _P.log("Vosk 模型已有下载任务在跑，本次不重复启动")
+        return 0
+    _P.log("Vosk 模型自动下载完成：%s" % _P.VOICE_VOSK_STORE_DIR)
+    return 0
 
 
 def cmd_splash(action):

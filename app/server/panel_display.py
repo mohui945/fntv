@@ -437,7 +437,8 @@ def ensure_tv_session():
     # voice-py 是 Python 依赖目录：升级后如果还在（部分升级路径不删）也要增量
     # 合并，不能整段跳过，否则新版补进去的模块会缺席。
     voice_assets = _P.os.path.join(_P.APPDEST, "server", "voice-assets")
-    for name in ("voice-py", "vosk-model-small-cn-0.22", "tts", "pinyin"):
+    # 模型与 libvosk.so 不再随包：安装后由面板下载到 fnos-tv-voice 并软链。
+    for name in ("voice-py", "tts", "pinyin"):
         src_path = _P.os.path.join(voice_assets, name)
         dst_path = _P.os.path.join("/usr/local/share/fnos-tv", name)
         if not _P.os.path.isdir(src_path):

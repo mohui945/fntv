@@ -829,16 +829,15 @@ VOICE_KEYS = tuple(VOICE_DEFAULTS)
 
 
 # ---------------------------------------------------------------------------
-# 语音模型：Vosk 随包兜底，SenseVoice 按需下载
+# 语音模型：Vosk 与 SenseVoice 都按需下载，不再随包
 #
-# 为什么不再随包：SenseVoice int8 模型 239MB + sherpa-onnx 推理库 44MB，打进
-# fpk 会让开源包逼近 GitHub 单文件上限，而且绝大多数人只用语音键说几个词，
-# 开着 320MB 内存不划算。现在整套改成「面板里点下载」：
-#   - Vosk 中文小模型 66MB 仍然随包，装完就能离线用，任何情况下都是兜底；
-#   - SenseVoice 下载前先写盘到 .voice-cache/*.part，边下边校验 sha256，
-#     校验不过直接删掉重下，不会出现「看着装好、一按识别就解码报错」；
-#   - 下载走 4 条连接分段拉（实测单连接 0.4MB/s，4 条合计 1.3MB/s），
-#     断点续传按每段已有字节继续，面板重启/断网都不会白下。
+# Vosk 模型 42MB（解压 66MB）+ libvosk.so 26MB 如果随包，fpk 会白白胖一大截，
+# 而绝大多数用户根本不开语音。现在两者都改成「安装完成后自动下载」：
+#   - 下载前先写盘到 .voice-cache/*.part，边下边校验 sha256，校验不过直接删掉；
+#   - 下载走 4 条连接分段拉，断点续传按每段已有字节继续，不会白下；
+#   - 模型和推理库落在 fnos-tv-voice（升级不重铺），再软链回 fnos-tv 的标准路径，
+#     这样 wake_word / voice_input / asr 三处硬编码路径都不用改；
+#   - 面板「语音模型」保留手动重试按钮，自动下载失败时不用重装整个应用。
 # ---------------------------------------------------------------------------
 VOICE_ROOT = "/usr/local/share/fnos-tv"
 # 下载来的模型和推理库放在隔壁目录：/usr/local/share/fnos-tv 是随包资源
@@ -846,6 +845,7 @@ VOICE_ROOT = "/usr/local/share/fnos-tv"
 # 放进去等于每次升级让用户重下。这个目录没有任何安装/卸载脚本会碰。
 VOICE_STORE = "/usr/local/share/fnos-tv-voice"
 VOICE_VOSK_DIR = os.path.join(VOICE_ROOT, "vosk-model-small-cn-0.22")
+VOICE_VOSK_STORE_DIR = os.path.join(VOICE_STORE, "vosk-model-small-cn-0.22")
 VOICE_SENSE_DIR = os.path.join(VOICE_STORE, "sense-voice")
 VOICE_RUNTIME_DIR = os.path.join(VOICE_STORE, "voice-py")
 VOICE_MODEL_CACHE = os.path.join(VOICE_STORE, ".voice-cache")
@@ -854,6 +854,37 @@ _HF_MIRROR = "https://hf-mirror.com"
 _HF_UPSTREAM = "https://huggingface.co"
 _SENSE_REPO = ("/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
                "/resolve/main/")
+_VOSK_MODEL_ZIP = "vosk-model-small-cn-0.22.zip"
+_VOSK_MODEL_URLS = (
+    _HF_MIRROR + "/xushunbin/vosk-model-cn-kaldi-multicn-0.15/resolve/main/"
+    + _VOSK_MODEL_ZIP,
+    "https://alphacephei.com/vosk/models/" + _VOSK_MODEL_ZIP,
+)
+_VOSK_WHEEL = ("vosk-0.3.45-py3-none-manylinux_2_12_x86_64."
+               "manylinux2010_x86_64.whl")
+_VOSK_WHEEL_URLS = (
+    "https://files.pythonhosted.org/packages/fc/ca/"
+    "83398cfcd557360a3d7b2d732aee1c5f6999f68618d1645f38d53e14c9ff/"
+    + _VOSK_WHEEL,
+    "https://pypi.tuna.tsinghua.edu.cn/packages/fc/ca/"
+    "83398cfcd557360a3d7b2d732aee1c5f6999f68618d1645f38d53e14c9ff/"
+    + _VOSK_WHEEL,
+)
+# 体积与 sha256 按上游文件实测（2026-12-13）。模型 zip 从 hf-mirror 拉，
+# 官方 alphacephei 作为备用源；libvosk.so 从 PyPI 的 vosk wheel 解出，
+# 仓库里不再放 26MB 的裸 .so。
+VOICE_VOSK_FILES = (
+    {"name": _VOSK_MODEL_ZIP, "kind": "model_zip", "label": "Vosk 中文模型",
+     "size": 43898754,
+     "sha256": "3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b14ba",
+     "urls": _VOSK_MODEL_URLS},
+    {"name": _VOSK_WHEEL, "kind": "wheel", "label": "libvosk 推理库",
+     "size": 7173758,
+     "sha256": "25e025093c4399d7278f543568ed8cc5460ac3a4bf48c23673ace1e25d26619f",
+     "urls": _VOSK_WHEEL_URLS},
+)
+VOICE_VOSK_TOTAL = sum(int(item["size"]) for item in VOICE_VOSK_FILES)
+VOSK_MANIFEST = os.path.join(VOICE_STORE, "vosk.json")
 
 # 体积与 sha256 都按发布方的文件实测（2026-12-09）。校验只认这里写死的值，
 # 不认下载回来的任何元数据——否则改一次源就等于改一次校验基线。
@@ -928,7 +959,8 @@ def _voice_start(action):
         if _VOICE_JOB.get("state") in ("downloading", "verifying", "installing"):
             raise ValueError("已有任务在跑：%s" % _VOICE_JOB.get("step"))
     target = _voice_download_job if action == "download" else (
-        _voice_verify_job if action == "verify" else None)
+        _voice_vosk_job if action == "vosk" else (
+            _voice_verify_job if action == "verify" else None))
     if target is None:
         raise ValueError("未知任务：%s" % action)
     _VOICE_JOB_THREAD = threading.Thread(target=target, name="voice-" + action,
@@ -4584,6 +4616,10 @@ def build_parser():
 
     p = sub.add_parser("install-now")
     p.set_defaults(func=lambda a: install_now())
+
+    # 安装完成后自动补 Vosk 模型（仓库不再随包），也供面板手动重试。
+    p = sub.add_parser("voice-vosk-ensure")
+    p.set_defaults(func=lambda a: cmd_voice_vosk_ensure(a))
 
     # 手动验启动画面用：splash start 顶上，看显示器；splash stop 收回。
     p = sub.add_parser("splash")
