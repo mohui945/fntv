@@ -1021,7 +1021,7 @@ function loadVoice(){
         else if(e==='sensevoice') st=sense;
         else if(e==='auto'&&d.sense_ready) st=sense;
         else if(e==='vosk'&&d.vosk_model) st='Vosk 本地模型（'+d.vosk_model+'）';
-        else if(e==='auto'||e==='vosk') st='本机 Vosk 中文小模型（随包内置，兜底）';
+        else if(e==='auto'||e==='vosk') st='本机 Vosk 中文小模型（安装后自动下载，兜底）';
         else st='还没配识别引擎（按语音键会提示未配置）';
       }
       if($('voiceState')) $('voiceState').textContent=st;
@@ -1036,7 +1036,9 @@ var VM_TIMER=null, VM_LAST_STATE='';
 function vmEngineName(e){
   return ({'http':'HTTP 接口','command':'本机命令','vosk':'Vosk 中文小模型',
     'sensevoice':'SenseVoice','auto':'自动','mock':'联调'})[e]||(e||'-');
-}function vmRender(d){
+}
+
+function vmRender(d){
   var items=d.items||[], html='';
   items.forEach(function(it){
     var badge, acts='';
