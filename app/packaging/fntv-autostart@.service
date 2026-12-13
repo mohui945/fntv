@@ -1,0 +1,7 @@
+[Unit]
+Description=飞牛TV桌面 开机自启（%i）
+
+[Service]
+Type=oneshot
+ExecStart=@@PY@@ @@PANEL@@ autostart --enable %i
+TimeoutStartSec=120

@@ -6,6 +6,16 @@ APPDEST="${TRIM_APPDEST}"
 [ -d "${APPDEST}/server" ] || APPDEST="${APPDEST}/target"
 mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}" 2>/dev/null
 touch "${TRIM_PKGVAR}/install.log" 2>/dev/null
+
+# 升级同样重做特权分离部署（helper/sudoers/单元/目录属主），不能依赖旧包留下的。
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if ! bash "${HERE}/privileged_setup.sh"; then
+    echo "[upgrade_callback] 特权分离部署失败：面板仍会以旧方式（root）运行" \
+        >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+fi
+bash "${HERE}/db_setup.sh" >/dev/null 2>&1 \
+    || echo "[upgrade_callback] 数据库专用角色未就绪" \
+        >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 if [ ! -f "${TRIM_PKGETC}/desktop.conf" ] && [ -f "${APPDEST}/server/panel.py" ]; then
     # 配置意外丢失时按 TV 桌面的默认值重建。
     python3 "${APPDEST}/server/panel.py" apply --de tv --audio 1 \
@@ -47,7 +57,7 @@ fi
 # shellcheck source=gateway_fix.sh
 . "$(dirname "$0")/gateway_fix.sh"
 if fix_gateway; then
-    echo "[upgrade_callback] 网关已切换为 socket 模式 ${APPDEST}/app.sock" \
+    echo "[upgrade_callback] 入口已写为明文端口 http://<host>:18620/" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 else
     echo "[upgrade_callback] 网关改写失败（不影响局域网使用）" \

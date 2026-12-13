@@ -242,7 +242,8 @@ def cmd_uninstall(args):
 
 def cmd_logs(args):
     path = ""
-    for base in (os.path.expanduser("~/.cache/fnos-tv/plugins/logs"),
+    for base in ("/var/lib/fnos-tv/plugin-logs",
+                 os.path.expanduser("~/.cache/fnos-tv/plugins/logs"),
                  "/tmp/fnos-tv-plugin-logs"):
         cand = os.path.join(base, "%s.log" % args.id)
         if os.path.isfile(cand):

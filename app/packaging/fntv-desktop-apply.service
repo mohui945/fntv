@@ -1,0 +1,7 @@
+[Unit]
+Description=飞牛TV桌面 登录管理器配置刷新
+
+[Service]
+Type=oneshot
+ExecStart=@@PY@@ @@PANEL@@ desktop-apply
+TimeoutStartSec=120

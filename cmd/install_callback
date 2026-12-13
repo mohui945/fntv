@@ -48,6 +48,17 @@ fi
 # 幂等：无论重装/恢复都保证目录与日志存在
 touch "${TRIM_PKGVAR}/install.log" 2>/dev/null
 
+# 特权分离：部署 helper / sudoers / systemd 单元，修正运行期目录属主。
+# 必须在拉起面板之前完成（cmd/main 之后会用 systemctl 启动这个单元）。
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if ! bash "${HERE}/privileged_setup.sh"; then
+    echo "[install_callback] 特权分离部署失败：面板仍会以旧方式（root）运行" \
+        >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+fi
+bash "${HERE}/db_setup.sh" >/dev/null 2>&1 \
+    || echo "[install_callback] 数据库专用角色未就绪（入口自愈会退回 postgres）" \
+        >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+
 # 后台执行安装，避免长时间阻塞应用中心
 python3 -c "
 import sys; sys.path.insert(0, '${APPDEST}/server')
@@ -60,7 +71,7 @@ panel.start_install_async()
 # shellcheck source=gateway_fix.sh
 . "$(dirname "$0")/gateway_fix.sh"
 if fix_gateway; then
-    echo "[install_callback] 网关已切换为 socket 模式 ${APPDEST}/app.sock" \
+    echo "[install_callback] 入口已写为明文端口 http://<host>:18620/" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 else
     echo "[install_callback] 网关改写失败（不影响局域网使用）" \

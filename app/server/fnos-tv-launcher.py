@@ -5187,8 +5187,13 @@ class MainWindow(QMainWindow):
             os.makedirs(cache, exist_ok=True)
         except OSError:
             pass
+        # 日志固定放 /var/lib/fnos-tv/plugin-logs：面板已降权成包用户，
+        # 读不了桌面用户家目录里的 ~/.cache（0600），但能读这个 0755 目录。
+        log_root = "/var/lib/fnos-tv/plugin-logs"
+        if not os.path.isdir(log_root) or not os.access(log_root, os.W_OK):
+            log_root = os.path.join(cache, "logs")
         self._plugin_host = plugin_host_mod.PluginHost(
-            cache_dir=cache, log_dir=os.path.join(cache, "logs"),
+            cache_dir=cache, log_dir=log_root,
             on_event=self._plugin_event)
         return self._plugin_host
 

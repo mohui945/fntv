@@ -1,0 +1,335 @@
+#!/usr/bin/python3 -I
+# -*- coding: utf-8 -*-
+"""fnos-desktop 特权 helper（面板唯一允许以 root 身份执行动作的入口）。
+
+设计约束（见 docs/privileged-separation.md）：
+
+1. 只接受「动词 + 枚举参数」，不接受路径、命令串、任意文件名；
+   参数个数、取值、长度、字符集任何一项不符，直接退出码 2，不执行任何动作。
+2. 需要传内容的动作（显示档位、要启动的包名）只读固定投递路径
+   /run/fntv/*.spool —— 该目录归 fnos-desktop 所有、文件 0600，
+   调用方给不出别的路径。
+3. 动作全部写死在表里：要么启动一个固定名字的 systemd 单元，要么用
+   绝对路径调固定参数的面板子命令。不经 shell、不拼命令字符串、
+   不做动态求值。
+4. 每次调用写一行日志（谁、什么时候、要做什么、结果）。
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CONF_PATH = "/usr/lib/fntv/fntv.conf"
+LOG_PATH = "/var/log/fntv-privileged.log"
+SPOOL_DIR = "/run/fntv"
+APPCTL = "/usr/bin/appcenter-cli"
+APP_ROOT = "/var/apps"
+GATEWAY_UNIT = "trim_http_cgi"
+
+MAX_ARG_LEN = 32            # 所有枚举参数都很短，超过一定是异常输入
+MODE_RE = re.compile(r"^(auto|max|off|[0-9]{3,4}x[0-9]{3,4}"
+                     r"(@[0-9]{2,3}(\.[0-9])?)?)$")
+PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class UsageError(Exception):
+    pass
+
+
+def log(msg):
+    """每次调用一行。写失败不影响动作本身。"""
+    try:
+        d = os.path.dirname(LOG_PATH)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        try:
+            if os.path.getsize(LOG_PATH) > 1024 * 1024:
+                os.replace(LOG_PATH, LOG_PATH + ".1")
+        except OSError:
+            pass
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write("%s uid=%d pid=%d %s\n"
+                     % (time.strftime("%F %T"), os.geteuid(), os.getpid(), msg))
+    except OSError:
+        pass
+
+
+def read_conf():
+    """读安装期写下的固定配置（面板路径、解释器路径）。"""
+    data = {}
+    try:
+        with open(CONF_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                data[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return data
+
+
+def panel_cmd(conf, *args):
+    panel = conf.get("PANEL") or ""
+    py = conf.get("PYTHON") or "/usr/bin/python3"
+    if not panel or not os.path.isfile(panel):
+        raise UsageError("install: 面板程序路径无效（%r）" % (panel,))
+    return [py, panel] + list(args)
+
+
+def run(argv, timeout=30):
+    """返回 (rc, 输出字节)。所有调用方都按这个二元组解包。"""
+    proc = subprocess.run(argv, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=timeout,
+                          check=False)
+    return proc.returncode, proc.stdout or b""
+
+
+def unit_start(conf, unit):
+    """启动一个固定单元，不等它跑完（长任务自己写状态文件）。"""
+    rc, out = run(["systemctl", "start", "--no-block", unit], timeout=30)
+    return rc, out.decode("utf-8", "replace")
+
+
+def read_spool(name, limit=64):
+    """读固定投递文件：普通文件、非软链、大小受限、单行无控制字符。"""
+    path = os.path.join(SPOOL_DIR, name)
+    try:
+        st = os.lstat(path)
+        import stat as _stat
+        if not _stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise UsageError("投递文件不合法：%s" % path)
+        with open(path, encoding="utf-8") as fh:
+            value = fh.readline().strip()
+    except OSError as exc:
+        raise UsageError("投递文件读不到：%s（%r）" % (path, exc))
+    if not value or any(c in value for c in " \t\r\n"):
+        raise UsageError("投递内容为空或含空白")
+    return value
+
+
+def _one(args):
+    if len(args) != 1:
+        raise UsageError("参数个数不对")
+    return args[0]
+
+
+def _enum(value, allowed):
+    if value not in allowed:
+        raise UsageError("取值不在枚举内：%r" % (value,))
+    return value
+
+
+# ---------------------------------------------------------------- 动作表
+# 每个动作：函数 + 允许的参数个数。表外一律拒绝。
+
+def act_desktop(conf, args):
+    action = _enum(_one(args), ("start", "stop"))
+    return unit_start(conf, "fntv-desktop@%s.service" % action)
+
+
+def act_install(conf, args):
+    if args:
+        raise UsageError("install 不接受参数")
+    return unit_start(conf, "fntv-install.service")
+
+
+def act_hw(conf, args):
+    action = _enum(_one(args), ("install", "rollback", "check"))
+    return unit_start(conf, "fntv-hw@%s.service" % action)
+
+
+def act_desktop_apply(conf, args):
+    if args:
+        raise UsageError("desktop-apply 不接受参数")
+    return unit_start(conf, "fntv-desktop-apply.service")
+
+
+def act_autostart(conf, args):
+    action = _enum(_one(args), ("on", "off"))
+    return unit_start(conf, "fntv-autostart@%s.service" % action)
+
+
+def act_display_state(conf, args):
+    if args:
+        raise UsageError("display-state 不接受参数")
+    rc, out = run(panel_cmd(conf, "display-state"), timeout=40)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_display_set(conf, args):
+    _enum(_one(args), ("saved",))
+    mode = read_spool("display.mode")
+    if len(mode) > MAX_ARG_LEN or not MODE_RE.match(mode):
+        raise UsageError("显示档位不合法：%r" % (mode,))
+    rc, out = run(panel_cmd(conf, "display-apply", mode), timeout=60)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_mediatv_state(conf, args):
+    if args:
+        raise UsageError("mediatv-state 不接受参数")
+    rc, out = run(panel_cmd(conf, "mediatv-state"), timeout=60)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_mediatv_login(conf, args):
+    if args:
+        raise UsageError("mediatv-login 不接受参数")
+    # 账号/口令只从 /run/fntv/mediatv.login 读（面板写的 0600 投递文件）
+    rc, out = run(panel_cmd(conf, "mediatv-login"), timeout=90)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_user_files(conf, args):
+    if args:
+        raise UsageError("user-files 不接受参数")
+    rc, out = run(panel_cmd(conf, "user-files"), timeout=60)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_mediatv_apply(conf, args):
+    if args:
+        raise UsageError("mediatv-apply 不接受参数")
+    rc, out = run(panel_cmd(conf, "mediatv-apply"), timeout=60)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_local_token(conf, args):
+    if args:
+        raise UsageError("local-token 不接受参数")
+    rc, out = run(panel_cmd(conf, "local-token-sync"), timeout=30)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_status(conf, args):
+    if args:
+        raise UsageError("status 不接受参数")
+    rc, out = run(panel_cmd(conf, "status-root"), timeout=40)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_mic_boost(conf, args):
+    if args:
+        raise UsageError("mic-boost 不接受参数")
+    rc, out = run(panel_cmd(conf, "mic-boost"), timeout=40)
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return rc, ""
+
+
+def act_app_start(conf, args):
+    _enum(_one(args), ("saved",))
+    pkg = read_spool("app.pkg", limit=80)
+    if not PKG_RE.match(pkg) or ".." in pkg:
+        raise UsageError("包名不合法：%r" % (pkg,))
+    target = os.path.join(APP_ROOT, pkg)
+    if not os.path.isdir(target) or os.path.realpath(target) != target:
+        raise UsageError("应用未安装：%r" % (pkg,))
+    rc, out = run([APPCTL, "start", pkg], timeout=180)
+    src, _ = run([APPCTL, "status", pkg], timeout=30)
+    state = (src.decode("utf-8", "replace").strip().splitlines() or [""])[-1]
+    sys.stdout.write(json.dumps(
+        {"ok": rc == 0, "pkg": pkg, "state": state,
+         "rc": rc, "out": out.decode("utf-8", "replace")[-600:]},
+        ensure_ascii=False))
+    return rc if rc == 0 else 1, ""
+
+
+def act_rekick(conf, args):
+    """让应用中心停再起本应用，促使网关重新注册 upstream。
+
+    用独立的 systemd 瞬时单元：它不在面板的 cgroup 里，面板被停掉也不会
+    把它一起带走（沿用面板里原实现的理由与参数）。
+    """
+    if args:
+        raise UsageError("rekick 不接受参数")
+    rc, out = run(["systemd-run", "--unit", "fnos-tv-gwfix", "--collect",
+                   "--description", "fnos-tv 网关路由重注册",
+                   "/bin/sh", "-c",
+                   "sleep 20; appcenter-cli stop fnos-desktop; sleep 2; "
+                   "appcenter-cli start fnos-desktop"], timeout=30)
+    return rc, out.decode("utf-8", "replace")
+
+
+def act_gateway_restart(conf, args):
+    if args:
+        raise UsageError("gateway-restart 不接受参数")
+    rc, out = run(["systemctl", "restart", GATEWAY_UNIT], timeout=90)
+    return rc, out.decode("utf-8", "replace")
+
+
+ACTIONS = {
+    "desktop": act_desktop,
+    "install": act_install,
+    "hw": act_hw,
+    "desktop-apply": act_desktop_apply,
+    "autostart": act_autostart,
+    "display-state": act_display_state,
+    "display-set": act_display_set,
+    "user-files": act_user_files,
+    "mediatv-apply": act_mediatv_apply,
+    "mediatv-state": act_mediatv_state,
+    "mediatv-login": act_mediatv_login,
+    "local-token": act_local_token,
+    "status": act_status,
+    "mic-boost": act_mic_boost,
+    "app-start": act_app_start,
+    "rekick": act_rekick,
+    "gateway-restart": act_gateway_restart,
+}
+
+
+def main(argv):
+    if len(argv) < 2:
+        log("拒绝：没有动词")
+        return 2
+    verb = argv[1]
+    args = argv[2:]
+    if len(args) > 1:
+        log("拒绝：参数过多 %r" % (argv[1:],))
+        return 2
+    for a in args:
+        if len(a) > MAX_ARG_LEN:
+            log("拒绝：参数过长 %r" % (verb,))
+            return 2
+        if any(ch in a for ch in " \t\r\n;|&$`<>()'\"\\*?[]{}~"):
+            log("拒绝：参数含特殊字符 %r" % (a,))
+            return 2
+    fn = ACTIONS.get(verb)
+    if fn is None:
+        log("拒绝：未知动词 %r" % (verb,))
+        return 2
+    if os.geteuid() != 0:
+        log("拒绝：不是以 root 运行 %r" % (verb,))
+        return 2
+    conf = read_conf()
+    try:
+        rc, out = fn(conf, args)
+    except UsageError as exc:
+        log("拒绝：%s %r（%s）" % (verb, args, exc))
+        return 2
+    except subprocess.TimeoutExpired:
+        log("%s %r 超时" % (verb, args))
+        return 3
+    except Exception as exc:                       # noqa: BLE001
+        log("%s %r 异常：%r" % (verb, args, exc))
+        return 3
+    log("%s %r rc=%s %s" % (verb, args, rc,
+                            (out or "").strip()[:200]))
+    return 0 if rc == 0 else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

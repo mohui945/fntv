@@ -1,0 +1,26 @@
+# 由 fnos-desktop 安装时写入 /etc/sudoers.d/fnos-desktop（0440）。
+# 原则：逐条列命令、带完整参数，不用通配符，不给 shell。
+# 需要变参的动作（显示档位、要启动的包名）不把参数放在命令行上，而是读
+# /run/fntv 下的固定投递文件，所以这里每个动词都是死参数。
+Defaults!/usr/lib/fntv/privileged/fntv env_reset, !requiretty, secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv desktop start
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv desktop stop
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv install
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv hw install
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv hw rollback
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv hw check
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv desktop-apply
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv autostart on
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv autostart off
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv display-state
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv display-set saved
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv user-files
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv mediatv-apply
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv mediatv-state
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv mediatv-login
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv local-token
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv status
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv mic-boost
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv app-start saved
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv rekick
+fnos-desktop ALL=(root) NOPASSWD: /usr/lib/fntv/privileged/fntv gateway-restart

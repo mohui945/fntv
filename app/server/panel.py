@@ -623,6 +623,17 @@ INITIAL_PWD_PATH = os.path.join(PKGVAR, "panel-initial-password")
 STATE_PATH = os.path.join(PKGVAR, "install.state")
 LOG_PATH = os.path.join(PKGVAR, "install.log")
 LOCK_PATH = os.path.join(PKGVAR, "install.lock")
+
+# ---------------------------------------------------------------- 特权分离
+# 面板以包用户 fnos-desktop 运行，一切需要 root 的动作都经这个固定路径的
+# helper（sudoers 逐条白名单），详见 docs/privileged-separation.md。
+HELPER = "/usr/lib/fntv/privileged/fntv"
+SPOOL_DIR = "/run/fntv"                    # 归 fnos-desktop 所有，root 只读不写
+MEDIATV_SPOOL = os.path.join(SPOOL_DIR, "mediatv.json")
+DB_PASS_FILE = "/var/lib/fnos-tv/db.pass"  # 数据库专用角色口令（0600）
+DB_ROLE = "fntv_gw"
+BUNDLE_USER = "fnos-desktop"          # 应用中心为本包建的用户（uid 每机不同）
+
 APT_ISSUE_PATH = os.path.join(PKGVAR, "apt_issue.txt")
 RAW_LOG_PATH = os.path.join(PKGVAR, "install.stdout")
 
@@ -1429,8 +1440,8 @@ def _usb_alsa_cards():
     return out
 
 
-def boost_mic_capture_gain(force=False):
-    """把 USB 麦克风的硬件录音增益推到顶。
+def _mic_boost_impl(force=False):
+    """把 USB 麦克风的硬件录音增益推到顶（调用者身份决定权限）。
 
     实测这台机器的 PCM2902：`Mic Capture Volume` 出厂停在 0/16（0dB），
     而它最高能给 +23.8dB —— 等于拾音一直踩在最低档，音响放出来的声音进
@@ -1473,6 +1484,26 @@ def boost_mic_capture_gain(force=False):
                     wrote += 1
     if wrote:
         MIC_GAIN_CACHE["at"] = time.time()
+    return wrote
+
+
+def boost_mic_capture_gain(force=False):
+    """面板侧入口：先以包用户身份自己试（面板已加入 audio 组），不行再经 helper。
+
+    用户已拍板：优先「面板用户加入 audio 组」，真机上校验不过再交给 helper。
+    以 root 运行时（安装期）直接走实现。
+    """
+    if not am_root():
+        try:
+            wrote = _mic_boost_impl(force)
+        except Exception as exc:                   # noqa: BLE001
+            log("麦克风增益（普通用户）失败：%r" % (exc,))
+            wrote = 0
+        if wrote:
+            return wrote
+        helper("mic-boost", timeout=40)
+        return 0
+    return _mic_boost_impl(force)
 
 
 def voice_patch(current, data):
@@ -2154,8 +2185,62 @@ def run(cmd, timeout=600, check=False, env=None):
     return rc, out
 
 
+# ---------------------------------------------------------------- 特权 helper
+
+def am_root():
+    return os.geteuid() == 0
+
+
+def helper(*args, timeout=60):
+    """经 sudo 调特权 helper。参数只能是 helper 表里的枚举值。
+
+    面板正常以包用户运行；以 root 运行时不再经 helper（安装期直接调实现）。
+    """
+    if am_root():
+        return 3, "面板以 root 运行，拒绝经 helper 提权"
+    try:
+        rc, out = run(["sudo", "-n", HELPER] + [str(a) for a in args],
+                      timeout=timeout)
+    except Exception as exc:                       # noqa: BLE001
+        return 3, "[helper] %r" % (exc,)
+    if rc != 0:
+        log("特权动作 %r 失败 rc=%s %s"
+            % (args, rc, (out or "").strip()[:200]))
+    return rc, out
+
+
+def helper_json(*args, timeout=60, default=None):
+    """helper 输出 JSON 时解析；失败返回 default（并记日志）。"""
+    rc, out = helper(*args, timeout=timeout)
+    text = (out or "").strip()
+    if rc == 0 and text:
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    log("helper %r 未返回合法 JSON（rc=%s）：%s" % (args, rc, text[:160]))
+    return default
+
+
+def spool_write(name, value, mode=0o600):
+    """写固定投递文件（/run/fntv/<name>）。helper 只从这里读变参。"""
+    path = os.path.join(SPOOL_DIR, name)
+    try:
+        os.makedirs(SPOOL_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=SPOOL_DIR, prefix="." + name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(str(value).strip() + "\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        return path
+    except OSError as exc:
+        log("写投递文件 %s 失败：%r" % (path, exc))
+        return ""
+
+
 def systemctl(*args, timeout=20):
     return run(["systemctl"] + list(args), timeout=timeout)
+
 
 
 def is_active(unit):
@@ -2247,6 +2332,25 @@ def read_media_tv_config():
 
 
 def write_media_tv_config(patch):
+    if not am_root():
+        # 影视TV 配置在桌面用户家目录里（0600），面板用户读不到也写不了；
+        # 交给 helper：把要合并的字段写到固定投递文件，由 root 侧合并落盘。
+        payload = json.dumps({k: v for k, v in patch.items() if v is not None},
+                             ensure_ascii=False)
+        if not spool_write("mediatv.json", payload):
+            raise RuntimeError("写影视TV配置失败（投递文件不可用）")
+        rc, out = helper("mediatv-apply", timeout=60)
+        text = (out or "").strip()
+        try:
+            got = json.loads(text)
+        except ValueError:
+            got = None
+        if not isinstance(got, dict):
+            raise RuntimeError("写影视TV配置失败：%s"
+                               % (text[-160:] or "helper 未返回结果"))
+        if rc != 0 and not got.get("ok"):
+            raise RuntimeError(got.get("error") or "写影视TV配置失败")
+        return (got, got.get("user") or "", got.get("path") or "")
     path, user = media_tv_config_path(create=True)
     if not path:
         raise RuntimeError("没找到影视TV的配置目录：先在电视上打开一次「影视TV」再回来")
@@ -2312,6 +2416,35 @@ def media_tv_public():
             "path": path or ""}
 
 
+def media_tv_state():
+    """面板侧读影视TV 配置（脱敏后的公开字段）。非 root 经 helper。"""
+    if not am_root():
+        got = helper_json("mediatv-state", timeout=60, default=None)
+        if isinstance(got, dict):
+            return got
+        return {"ok": False, "error": "读取影视TV配置失败（特权 helper 未就绪）"}
+    return media_tv_public()
+
+
+def media_tv_login_via_helper(server, username, password):
+    """登录换 token：要读旧口令、要写用户家目录，整段交给 root 侧。"""
+    payload = json.dumps({"server": server, "username": username,
+                          "password": password}, ensure_ascii=False)
+    if not spool_write("mediatv.login", payload):
+        raise RuntimeError("登录请求投递失败（/run/fntv 不可用）")
+    rc, out = helper("mediatv-login", timeout=90)
+    text = (out or "").strip()
+    try:
+        got = json.loads(text)
+    except ValueError:
+        got = None
+    if not isinstance(got, dict):
+        raise RuntimeError("登录失败：%s" % (text[-160:] or "helper 未返回结果"))
+    if rc != 0 and not got.get("ok"):
+        raise RuntimeError(got.get("error") or "登录失败")
+    return got
+
+
 def read_conf():
     conf = dict(DEFAULTS)
     try:
@@ -2358,6 +2491,14 @@ def album_cred_file(conf=None):
 
 
 def apply_album_creds(conf):
+    """把面板里填的 NAS 账号密码写成相册后端的凭据文件（非 root 经 helper）。"""
+    if not am_root():
+        rc, _out = helper("user-files", timeout=30)
+        return rc == 0
+    return _apply_album_creds_root(conf)
+
+
+def _apply_album_creds_root(conf):
     """把面板里填的 NAS 账号密码写成相册后端的凭据文件。
 
     相册（8766）和 TV 启动器的「免登录预热」都读这个文件，所以用户只要在
@@ -3123,7 +3264,7 @@ def _gateway_upstream_state():
 
 
 APP_REKICK_UNIT = "fnos-tv-gwfix"
-APP_REKICK_STAMP = os.path.join("/var/lib/fnos-desktop", "gateway-rekick.ts")
+APP_REKICK_STAMP = os.path.join(PKGVAR, "gateway-rekick.ts")
 
 
 def _schedule_app_rekick(delay=20, cooldown=900):
@@ -3151,11 +3292,14 @@ def _schedule_app_rekick(delay=20, cooldown=900):
         os.makedirs(os.path.dirname(APP_REKICK_STAMP), exist_ok=True)
         with open(APP_REKICK_STAMP, "w", encoding="utf-8") as fh:
             fh.write("%.0f" % now)
-        rc, out = run(["systemd-run", "--unit", APP_REKICK_UNIT,
-                       "--description", "fnos-tv 网关路由重注册",
-                       "--collect", "/bin/sh", "-c",
-                       "sleep %d; appcenter-cli stop fnos-desktop; sleep 2; "
-                       "appcenter-cli start fnos-desktop" % delay], timeout=30)
+        if am_root():
+            rc, out = run(["systemd-run", "--unit", APP_REKICK_UNIT,
+                           "--description", "fnos-tv 网关路由重注册",
+                           "--collect", "/bin/sh", "-c",
+                           "sleep %d; appcenter-cli stop fnos-desktop; sleep 2; "
+                           "appcenter-cli start fnos-desktop" % delay], timeout=30)
+        else:
+            rc, out = helper("rekick", timeout=30)
         log("网关路由缺失：已安排 %d 秒后停/起本应用让 sac 重新注册（rc=%s %s）"
             % (delay, rc, (out or "").strip()[:80]))
         return rc == 0
@@ -4420,6 +4564,10 @@ def native_apps_running():
 
 def display_state():
     """当前输出/档位/可选档位 + 面板里存的设置（给「显示」卡片用）。"""
+    if not am_root():
+        got = helper_json("display-state", timeout=40, default=None)
+        return got if isinstance(got, dict) else {
+            "ok": False, "error": "读取显示状态失败（特权 helper 未就绪）"}
     if tv_display is None:
         return {"ok": False, "error": "显示模块未加载：%s"
                 % (DISPLAY_IMPORT_ERROR or "未知原因")}
@@ -4451,6 +4599,21 @@ def display_apply(mode):
     if tv_display is None:
         raise ValueError("显示模块未加载：%s" % (DISPLAY_IMPORT_ERROR or "未知原因"))
     mode = str(mode or "auto").strip() or "auto"
+    if not am_root():
+        # 档位经固定投递文件交给 helper，再以 root 身份 runuser 到桌面用户执行 xrandr
+        if not spool_write("display.mode", mode):
+            raise ValueError("写显示档位失败（/run/fntv 不可用）")
+        rc, out = helper("display-set", "saved", timeout=60)
+        text = (out or "").strip()
+        try:
+            got = json.loads(text)
+        except ValueError:
+            got = None
+        if rc != 0:
+            raise ValueError("切换失败：%s" % (text[-160:] or "特权 helper 执行失败"))
+        if isinstance(got, dict):
+            return got
+        return display_state()
     _rc, out = display_xrandr(["xrandr"], timeout=10)
     outs = tv_display.parse_xrandr_modes(out)
     _name, info = tv_display.find_output(outs)
@@ -6392,6 +6555,14 @@ def lightdm_dropin_body(root_login, de="tv"):
 
 
 def ensure_lightdm(root_login, de="tv"):
+    """登录管理器配置：面板身份交给 helper（它读的是刚写好的桌面配置）。"""
+    if not am_root():
+        rc, _out = helper("desktop-apply", timeout=30)
+        return rc == 0
+    return _ensure_lightdm_root(root_login, de)
+
+
+def _ensure_lightdm_root(root_login, de="tv"):
     log("配置登录管理器 LightDM ...")
     if not apt_install(BASE_PKGS):
         return False
@@ -7101,6 +7272,30 @@ def cmd_plymouth_apply():
 
 
 def apply_autostart(enable):
+    """开机自启开关：面板身份走 helper，安装期（root）直接改。
+
+    返回是否成功（原来是恒 True，现在如实反映 helper 的失败）。
+    """
+    if not am_root():
+        rc, _out = helper("autostart", "on" if str(enable) == "1" else "off",
+                          timeout=30)
+        apply_autostart_result(enable, rc == 0)
+        return rc == 0
+    return _apply_autostart_root(enable)
+
+
+def apply_autostart_result(enable, ok):
+    """把开关结果落盘（helper 单元改的是真实的 lightdm/systemd 状态）。"""
+    try:
+        conf = read_conf()
+        conf["autostart"] = "1" if str(enable) == "1" else "0"
+        write_conf(conf)
+    except Exception as exc:                       # noqa: BLE001
+        log("记录开机自启状态失败：%r" % (exc,))
+    return ok
+
+
+def _apply_autostart_root(enable):
     if enable == "1":
         # 只要打开了自启，就必须保证「入口文件 + 指向它的自动登录」成对存在：
         # 卸载(保留配置)会把两者拆开过，这里按配置重写一次。
@@ -7455,6 +7650,68 @@ def desktop_action(action):
     return False, "action 必须是 start 或 stop"
 
 
+def fix_runtime_ownership():
+    """把运行期要写的目录交回包用户。
+
+    应用中心的安装/升级会重置 @appconf、@appdata 的属主，root 安装过程也会
+    在这些目录里新建文件。面板降权后要能写它们，所以每次安装收尾都要重设一次。
+    """
+    if not am_root():
+        return True
+    try:
+        ent = pwd.getpwnam(BUNDLE_USER)
+    except KeyError:
+        log("包用户 %s 不存在，跳过目录属主修复" % BUNDLE_USER)
+        return False
+    uid, gid = ent.pw_uid, ent.pw_gid
+    dirs = [PKGETC, PKGVAR, "/usr/local/share/fnos-tv",
+            "/usr/local/share/fnos-tv-voice", "/var/lib/fnos-tv"]
+    changed = 0
+    for base in dirs:
+        if not base or not os.path.isdir(base):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(base):
+            try:
+                os.chown(dirpath, uid, gid)
+                changed += 1
+            except OSError:
+                pass
+            for name in filenames:
+                fp = os.path.join(dirpath, name)
+                try:
+                    if not os.path.islink(fp):
+                        os.chown(fp, uid, gid)
+                        changed += 1
+                except OSError:
+                    pass
+    # 本机口令 / 数据库口令：内容敏感，保持 0600
+    for rel in ("local.token", "db.pass"):
+        fp = os.path.join("/var/lib/fnos-tv", rel)
+        if os.path.isfile(fp):
+            try:
+                os.chown(fp, uid, gid)
+                os.chmod(fp, 0o600)
+            except OSError:
+                pass
+    # 插件日志例外：插件以「桌面用户」身份运行并写日志，面板只读。
+    # 上面那轮 walk 把整个 /var/lib/fnos-tv 都给了包用户，桌面用户反而写不进去
+    # （真机验证：目录里一个文件都没有）。这里显式改回桌面用户、组给包用户所在的
+    # AppUsers、0775，两边都能写/读。
+    try:
+        from grp import getgrnam
+        duser = str(read_conf().get("user") or "").strip() or detect_user()
+        duid = pwd.getpwnam(duser).pw_uid
+        agid = getgrnam("AppUsers").gr_gid
+        d = "/var/lib/fnos-tv/plugin-logs"
+        if os.path.isdir(d):
+            os.chown(d, duid, agid)
+            os.chmod(d, 0o775)
+    except (KeyError, OSError):
+        pass
+    log("运行期目录属主已交给 %s（%d 项）" % (BUNDLE_USER, changed))
+    return True
+
+
 def setup(values, progress_base=0, progress_span=100):
     """执行完整安装流程。返回 (ok, error)。"""
     conf, err = validate(values)
@@ -7612,6 +7869,22 @@ def get_ops():
     return stale
 
 
+def _spawn_priv_task(root_args, helper_args, raw_log_path):
+    """后台执行特权任务：root 直接跑面板子命令，非 root 经 sudo helper。
+
+    helper 只负责「启动固定单元」，真正的长任务在单元里以 root 跑，
+    面板被应用中心停掉也不会把它带走。
+    """
+    _rotate_if_big(raw_log_path, 16 * 1024 * 1024, 1)
+    raw = open(raw_log_path, "a", encoding="utf-8", buffering=1)
+    if am_root():
+        cmd = [_python_exe(), os.path.abspath(__file__)] + list(root_args)
+    else:
+        cmd = ["sudo", "-n", HELPER] + list(helper_args)
+    return subprocess.Popen(cmd, stdout=raw, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+
+
 def desktop_action_async(action):
     """启停桌面放到后台跑：systemctl stop 最坏要 2 分钟，不能堵住 HTTP。"""
     ops = get_ops()
@@ -7620,12 +7893,8 @@ def desktop_action_async(action):
     atomic_write(OPS_PATH, json.dumps(
         {"action": action, "running": True, "ok": False, "error": "",
          "ts": int(time.time())}, ensure_ascii=False))
-    _rotate_if_big(RAW_LOG_PATH, 16 * 1024 * 1024, 1)
-    raw = open(RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
-    proc = subprocess.Popen(
-        [_python_exe(), os.path.abspath(__file__), "desktop-op", action],
-        stdout=raw, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, start_new_session=True)
+    proc = _spawn_priv_task(["desktop-op", action], ["desktop", action],
+                            RAW_LOG_PATH)
     # 回填 pid 供存活判定。子进程可能已经跑完并把状态写成终态，那就别覆盖。
     cur = _read_ops_raw()
     if cur.get("running") and not cur.get("pid"):
@@ -7694,12 +7963,7 @@ def hw_action_async(action):
     atomic_write(HW_STATE_PATH, json.dumps(
         {"action": action, "running": True, "ok": False, "msg": "", "error": "",
          "ts": int(time.time())}, ensure_ascii=False))
-    _rotate_if_big(RAW_LOG_PATH, 16 * 1024 * 1024, 1)
-    raw = open(RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
-    proc = subprocess.Popen(
-        [_python_exe(), os.path.abspath(__file__), "hw-op", action],
-        stdout=raw, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        start_new_session=True)
+    proc = _spawn_priv_task(["hw-op", action], ["hw", action], RAW_LOG_PATH)
     try:
         atomic_write(HW_STATE_PATH, json.dumps(
             {"action": action, "running": True, "pid": proc.pid, "ok": False,
@@ -7776,14 +8040,12 @@ def start_install_async():
         return False, "已有安装任务在运行"
     os.makedirs(PKGVAR, exist_ok=True)
     # 子进程自己会把 log() 写进 LOG_PATH，这里只兜住未捕获异常，故单独一个文件
-    _rotate_if_big(RAW_LOG_PATH, 16 * 1024 * 1024, 1)
-    rawfh = open(RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
     set_state("running", "已排队", 1)
-    proc = subprocess.Popen(
-        [_python_exe(), os.path.abspath(__file__), "install-now"],
-        stdout=rawfh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        start_new_session=True)
-    atomic_write(LOCK_PATH, str(proc.pid))
+    proc = _spawn_priv_task(["install-now"], ["install"], RAW_LOG_PATH)
+    if am_root():
+        # 非 root 时由 fntv-install.service 里的 install_now 自己写锁，
+        # 面板写的 pid 是 sudo 的，会误判「安装进程已退出」。
+        atomic_write(LOCK_PATH, str(proc.pid))
     return True, ""
 
 
@@ -7858,6 +8120,10 @@ def install_now():
         except Exception as exc:                   # noqa: BLE001
             log("安装期启动画面收尾失败：%r" % (exc,))
     if ok:
+        try:
+            fix_runtime_ownership()
+        except Exception as exc:                   # noqa: BLE001
+            log("目录属主修复失败：%r" % (exc,))
         # BUG-5：收尾不再整份写回「安装开始那一刻」的配置快照。安装要跑几分
         # 钟，这期间用户已经被强制改过一次密（首装口令是默认值），把旧快照写
         # 回来就会把密码打回 123456789、panel_must_change 也跟着回到 1，用户
@@ -7934,9 +8200,56 @@ def cmd_purge_plan():
     return 0
 
 
+PRIV_FILE_PATHS = [
+    "/etc/sudoers.d/fnos-desktop",
+    "/usr/lib/fntv",
+    "/run/fntv",
+    "/var/lib/fnos-desktop/home",
+]
+PRIV_UNITS = ["fnos-desktop-panel.service", "fntv-install.service",
+              "fntv-desktop@.service", "fntv-hw@.service",
+              "fntv-autostart@.service", "fntv-desktop-apply.service"]
+
+
+def remove_privileged_integration():
+    """卸载时撤掉特权分离留下的系统文件（幂等，只删本应用自己的东西）。"""
+    if not am_root():
+        return
+    for unit in PRIV_UNITS:
+        if "@" in unit:
+            continue
+        systemctl("disable", "--now", unit, timeout=120)
+    for unit in PRIV_UNITS:
+        path = os.path.join("/etc/systemd/system", unit)
+        if os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    for path in PRIV_FILE_PATHS:
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        elif os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    # 数据库专用角色：口令文件一并删掉
+    try:
+        run(["su", "-", "postgres", "-c",
+             'psql -d postgres -q -c "DROP ROLE IF EXISTS fntv_gw;"'],
+            timeout=30)
+    except Exception as exc:                       # noqa: BLE001
+        log("删除数据库角色失败：%r" % (exc,))
+    systemctl("daemon-reload", timeout=60)
+    log("特权 helper / sudoers / 单元 / 目录 已清理")
+
+
 def purge():
     de_pkgs = list(DE_MAP["tv"][1])
     log("开始彻底卸载：关闭桌面并移除相关软件包（桌面=tv）")
+    # 先停面板：它降权后仍持有 @appdata 的写权限，后删目录更干净
+    systemctl("disable", "--now", "fnos-desktop-panel.service", timeout=120)
     systemctl("disable", "lightdm", timeout=120)
     systemctl("set-default", "multi-user.target", timeout=60)
     desktop_action("stop")
@@ -7954,6 +8267,7 @@ def purge():
             os.unlink(path)
             log("清理系统修复项 %s" % path)
     run(["systemctl", "daemon-reload"], timeout=60)
+    remove_privileged_integration()
     for path in SHIP_PATHS:
         if os.path.isdir(path):
             shutil.rmtree(path, ignore_errors=True)
@@ -7994,6 +8308,50 @@ def purge():
 
 
 # ---------------------------------------------------------------- 状态汇总
+
+_ROOT_STATUS_CACHE = {"at": 0.0, "data": {}}
+
+
+def _root_status_impl():
+    """只在 root 下能读到的四项状态（helper 与安装期共用同一份实现）。
+
+    用户已拍板：这四项不删除，由 helper 返回内容继续展示。
+    """
+    conf = read_conf()
+    user = conf.get("user") or detect_user()
+    a_state = audio_state(user)
+    sinks = list(a_state.get("sinks") or [])
+    try:
+        shadow = subprocess.run(["getent", "shadow", "root"],
+                                stdout=subprocess.PIPE, timeout=8).stdout.decode()
+        root_has_pw = not shadow.strip().split(":")[1].startswith(("!", "*"))
+    except Exception:                              # noqa: BLE001
+        root_has_pw = False
+    return {"root_has_pw": bool(root_has_pw),
+            "login_diag": login_diagnostics(user),
+            "audio_state": a_state,
+            "sinks": sinks}
+
+
+def root_status(max_age=30):
+    """helper 返回的 root 专有状态，带缓存（状态页每 2 秒轮询，不能每次都 sudo）。"""
+    now = time.time()
+    data = _ROOT_STATUS_CACHE.get("data") or {}
+    if data and now - float(_ROOT_STATUS_CACHE.get("at") or 0) < max_age:
+        return data
+    if am_root():
+        try:
+            data = _root_status_impl()
+        except Exception as exc:                   # noqa: BLE001
+            log("root 状态采集失败：%r" % (exc,))
+            data = {}
+    else:
+        got = helper_json("status", timeout=40, default=None)
+        data = got if isinstance(got, dict) else {}
+    if data:
+        _ROOT_STATUS_CACHE.update({"at": now, "data": data})
+    return data
+
 
 def collect_status():
     conf = read_conf()
@@ -8042,17 +8400,9 @@ def collect_status():
                                            "user": parts[2], "seat": seat})
             sessions = list(seen.values())
 
-    sinks = []
-    rc, out = run(["pactl", "list", "short", "sinks"], timeout=8)
-    if rc == 0:
-        sinks = [ln.split("\t")[1] for ln in out.strip().splitlines() if "\t" in ln]
-
-    try:
-        shadow = subprocess.run(["getent", "shadow", "root"], stdout=subprocess.PIPE,
-                                timeout=8).stdout.decode().strip()
-        root_has_pw = not shadow.split(":")[1].startswith(("!", "*"))
-    except Exception:
-        root_has_pw = False
+    root_st = root_status()
+    sinks = list(root_st.get("sinks") or [])
+    root_has_pw = bool(root_st.get("root_has_pw"))
 
     return {
         "app": APP, "version": _detect_version(),
@@ -8071,7 +8421,7 @@ def collect_status():
         "tv_launcher_ready": (de == "tv") and tv_launcher_ready(),
         "running_de": running_de,
         "de_mismatch": bool(running_de) and running_de != de,
-        "login_diag": login_diagnostics(conf["user"]),
+        "login_diag": root_st.get("login_diag") or [],
         "base_ready": bool(base_ready),
         "audio_ready": audio_ready(),
         "audio_sinks": sinks,
@@ -8086,7 +8436,7 @@ def collect_status():
         "root_has_password": root_has_pw,
         "locale_ok": "zh_CN.utf8" in run(["locale", "-a"], timeout=10)[1],
         "home_ok": user_home_writable(conf["user"]),
-        "audio_state": audio_state(conf["user"]),
+        "audio_state": root_st.get("audio_state") or {},
         "install": get_state(),
         "apt_issue": tail_apt_issue(),
         "ops": get_ops(),
@@ -10634,7 +10984,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/mediatv":
-            self._json(media_tv_public())
+            self._json(media_tv_state())
             return
 
         if path == "/api/tv-apps":
@@ -11035,7 +11385,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 密码只在真改了的时候覆盖；留空表示「不修改」
                 patch["password"] = password
             try:
-                cur, _user, _p = read_media_tv_config()
+                cur = media_tv_state()
                 # 服务器或账号变了，旧 token 一定失效，先清掉，逼电视重新登录
                 if (server and server != (cur.get("server") or "")) or \
                    (username and username != (cur.get("username") or "")):
@@ -11044,7 +11394,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:                       # noqa: BLE001
                 self._json({"ok": False, "error": "保存失败：%s" % exc}, 500)
                 return
-            self._json(dict(media_tv_public(), saved=True))
+            self._json(dict(media_tv_state(), saved=True))
             return
 
         if path == "/api/mediatv/logout":
@@ -11053,7 +11403,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:                       # noqa: BLE001
                 self._json({"ok": False, "error": "退出登录失败：%s" % exc}, 500)
                 return
-            self._json(dict(media_tv_public(), logged_out=True))
+            self._json(dict(media_tv_state(), logged_out=True))
             return
 
         if path == "/api/mediatv/login":
@@ -11063,22 +11413,26 @@ class Handler(BaseHTTPRequestHandler):
             server = str(data.get("server") or "").strip()
             username = str(data.get("username") or "").strip()
             password = str(data.get("password") or "")
-            cur, _user, _p = read_media_tv_config()
-            server = server or (cur.get("server") or "")
-            username = username or (cur.get("username") or "")
-            password = password or (cur.get("password") or "")
-            if not username or not password:
-                self._json({"ok": False,
-                            "error": "要填账号和密码（密码留空只能用已保存的那份）"}, 400)
-                return
             try:
-                token, base = media_tv_login(server, username, password)
-                write_media_tv_config({"server": base, "username": username,
-                                       "password": password, "token": token})
+                if am_root():
+                    cur, _user, _p = read_media_tv_config()
+                    server = server or (cur.get("server") or "")
+                    username = username or (cur.get("username") or "")
+                    password = password or (cur.get("password") or "")
+                    if not username or not password:
+                        self._json({"ok": False,
+                                    "error": "要填账号和密码（密码留空只能用已保存的那份）"}, 400)
+                        return
+                    token, base = media_tv_login(server, username, password)
+                    write_media_tv_config({"server": base, "username": username,
+                                           "password": password, "token": token})
+                    got = media_tv_public()
+                else:
+                    got = media_tv_login_via_helper(server, username, password)
             except Exception as exc:                       # noqa: BLE001
                 self._json({"ok": False, "error": str(exc)}, 502)
                 return
-            self._json(dict(media_tv_public(), logged_in=True))
+            self._json(dict(got, logged_in=True))
             return
 
         if path == "/api/remote/cmd":
@@ -11432,12 +11786,12 @@ class Handler(BaseHTTPRequestHandler):
                     or os.path.realpath(target) != target):
                 self._json({"ok": False, "error": "应用未安装：%s" % (pkg or "空")}, 404)
                 return
-            rc, out = run(["appcenter-cli", "start", pkg], timeout=180)
-            src, _ = run(["appcenter-cli", "status", pkg], timeout=30)
-            state = (src or "").strip().splitlines()[-1:] or [""]
-            log("按电视端请求启动应用 %s：rc=%s，状态=%s" % (pkg, rc, state[0]))
-            self._json({"ok": rc == 0, "pkg": pkg, "state": state[0],
-                        "error": "" if rc == 0 else (out or "")[-200:]})
+            res = app_start_pkg(pkg)
+            log("按电视端请求启动应用 %s：rc=%s，状态=%s"
+                % (pkg, res.get("rc"), res.get("state")))
+            self._json({"ok": bool(res.get("ok")), "pkg": pkg,
+                        "state": res.get("state") or "",
+                        "error": "" if res.get("ok") else res.get("error") or ""})
             return
 
         elif path == "/api/tv-apps":
@@ -12152,6 +12506,26 @@ def _drop_plugin_from_conf(pid):
     _tv_apps_write(home, keep)
 
 
+def app_start_pkg(pkg):
+    """让应用中心启动一个已安装的包（面板非 root 时经 helper）。"""
+    if not am_root():
+        if not spool_write("app.pkg", pkg):
+            return {"ok": False, "rc": 1, "state": "",
+                    "error": "投递文件不可用（/run/fntv）"}
+        got = helper_json("app-start", "saved", timeout=200, default=None)
+        if not isinstance(got, dict):
+            return {"ok": False, "rc": 1, "state": "",
+                    "error": "特权 helper 未返回结果"}
+        if not got.get("ok"):
+            got["error"] = (got.get("out") or "")[-200:] or "启动失败"
+        return got
+    rc, out = run(["appcenter-cli", "start", pkg], timeout=180)
+    src, _ = run(["appcenter-cli", "status", pkg], timeout=30)
+    state = (src or "").strip().splitlines()[-1:] or [""]
+    return {"ok": rc == 0, "rc": rc, "state": state[0],
+            "error": "" if rc == 0 else (out or "")[-200:]}
+
+
 def _plugin_cli(*args, timeout=120):
     """调安装 CLI。CLI 是唯一动插件目录的地方（面板不自己解包）。"""
     cmd = [PLUGIN_CLI] + [str(a) for a in args]
@@ -12440,6 +12814,17 @@ class _UnixHTTPServer(ThreadingMixIn, UnixStreamServer):
 
 
 def cmd_serve(args):
+    # 面板绝不能以 root 常驻：降权后所有特权动作都走 helper。
+    # 这条闸也是「以后有人手工改回去」的兜底——unit 里本来就已经是 User=fnos-desktop。
+    if am_root():
+        msg = ("面板拒绝以 root 运行：请用 fnos-desktop-panel.service"
+               "（User=fnos-desktop）启动，特权动作走 /usr/lib/fntv/privileged/fntv。")
+        try:
+            log(msg)
+        except Exception:                          # noqa: BLE001
+            pass
+        print(msg, file=sys.stderr)
+        return 2
     os.makedirs(PKGVAR, exist_ok=True)
     # 默认凭据先落盘：面板的「默认开启密码」不是靠代码兜底，而是配置里真有
     # 这个值——否则 /api/config 显示不出状态，用户也不知道该拿什么登录。
@@ -12453,12 +12838,6 @@ def cmd_serve(args):
                 pass
             try:
                 boost_mic_capture_gain()
-            except Exception:
-                pass
-            try:
-                # root 名下的 pulseaudio 会抢声卡（电视静音的直接原因），
-                # 每分钟核一次，用户手工以 root 跑出客户端也能自动清掉。
-                ensure_root_audio_quiet()
             except Exception:
                 pass
             time.sleep(60)
@@ -12478,40 +12857,16 @@ def cmd_serve(args):
         boost_mic_capture_gain(force=True)
     except Exception:
         pass
-    try:
-        # 板子刚从「电视没声音」这台机器上起来时，root 名下可能还留着一条
-        # pulseaudio 占着声卡，先清掉再谈挑设备。
-        ensure_root_audio_quiet()
-    except Exception:
-        pass
 
-    # 应用网关 socket：飞牛统一网关（trim_http_cgi）把 /app/<appid>/ 转发到这里。
-    # 没有它，FN Connect 只认端口式套接字，应用子域一律 403；而局域网直连走 TCP 不动。
-    # socket 由面板自己持有，进程一停文件就失效，不给别的进程留孤儿。
-    sock_path = (os.environ.get("FNOS_TV_UNIX_SOCKET") or "").strip()
-    if sock_path:
-        def _serve_unix():
-            while True:
-                try:
-                    d = os.path.dirname(sock_path)
-                    if d:
-                        os.makedirs(d, exist_ok=True)
-                    if os.path.exists(sock_path):
-                        os.unlink(sock_path)
-                    us = _UnixHTTPServer(sock_path, Handler)
-                    us.daemon_threads = True
-                    # 0600：只有 root（统一网关 trim_http_cgi）能连。以前是 0666，
-                    # 本机任何一个普通账号都能直连这个 root 面板，绕过所有鉴权；
-                    # 现在内核把这条通道收窄到网关一条，_peer_local 才有资格信
-                    # 「unix socket 上来 = 已经过网关注册与管理员登录」。
-                    os.chmod(sock_path, 0o600)
-                    log("应用网关 socket 已启动 %s" % sock_path)
-                    us.serve_forever()
-                except Exception as e:
-                    log("应用网关 socket 启动失败：%s（3 秒后重试）" % e)
-                    time.sleep(3)
+    # 本机口令的桌面侧镜像写在桌面用户家目录（面板用户无写权限），
+    # 交给 helper 同步一次；失败不影响端口服务。
+    def _token_sync():
+        try:
+            helper("local-token", timeout=30)
+        except Exception:                          # noqa: BLE001
+            pass
 
-        threading.Thread(target=_serve_unix, name="unix-gateway", daemon=True).start()
+    threading.Thread(target=_token_sync, name="local-token", daemon=True).start()
 
     server = _PanelHTTPServer(("0.0.0.0", args.port), Handler)
     server.daemon_threads = True
@@ -12519,6 +12874,107 @@ def cmd_serve(args):
     log("面板服务已启动，端口 %s（tls=%s）"
         % (args.port, "on" if server.tls_context else "off"))
     server.serve_forever()
+
+
+def cmd_desktop_apply(_args):
+    conf = read_conf()
+    ok = _ensure_lightdm_root(conf.get("root_login", "0"), conf.get("de", "tv"))
+    print(json.dumps({"ok": bool(ok)}, ensure_ascii=False))
+    return 0 if ok else 1
+
+
+def cmd_display_state(_args):
+    print(json.dumps(display_state(), ensure_ascii=False))
+    return 0
+
+
+def cmd_display_apply(args):
+    state = display_apply(args.mode)
+    print(json.dumps(state, ensure_ascii=False))
+    return 0
+
+
+def cmd_user_files(_args):
+    conf = read_conf()
+    user = conf.get("user") or detect_user()
+    ok = ensure_user_files(user)
+    cred_ok = _apply_album_creds_root(conf) if conf.get("nas_user") else True
+    print(json.dumps({"ok": bool(ok and cred_ok), "user": user,
+                      "creds": bool(cred_ok)}, ensure_ascii=False))
+    return 0 if (ok and cred_ok) else 1
+
+
+def _read_spool_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def cmd_mediatv_apply(_args):
+    patch = _read_spool_json(MEDIATV_SPOOL) or {}
+    try:
+        write_media_tv_config(patch)
+    except Exception as exc:                       # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps(dict(media_tv_public(), ok=True), ensure_ascii=False))
+    return 0
+
+
+def cmd_mediatv_state(_args):
+    print(json.dumps(media_tv_public(), ensure_ascii=False))
+    return 0
+
+
+def cmd_mediatv_login(_args):
+    req = _read_spool_json(os.path.join(SPOOL_DIR, "mediatv.login")) or {}
+    server = str(req.get("server") or "").strip()
+    username = str(req.get("username") or "").strip()
+    password = str(req.get("password") or "")
+    try:
+        cur, _user, _path = read_media_tv_config()
+        server = server or (cur.get("server") or "")
+        username = username or (cur.get("username") or "")
+        password = password or (cur.get("password") or "")
+        if not username or not password:
+            raise RuntimeError("要填账号和密码（密码留空只能用已保存的那份）")
+        token, base = media_tv_login(server, username, password)
+        write_media_tv_config({"server": base, "username": username,
+                               "password": password, "token": token})
+    except Exception as exc:                       # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps(dict(media_tv_public(), ok=True, logged_in=True),
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_local_token_sync(_args):
+    if local_auth is None:
+        print(json.dumps({"ok": False, "error": "local_auth 模块缺失"},
+                         ensure_ascii=False))
+        return 1
+    try:
+        tok, _created = local_auth.ensure()
+    except Exception as exc:                       # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": bool(tok)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_status_root(_args):
+    print(json.dumps(_root_status_impl(), ensure_ascii=False))
+    return 0
+
+
+def cmd_mic_boost(_args):
+    wrote = _mic_boost_impl(force=True)
+    print(json.dumps({"ok": True, "wrote": int(wrote or 0)}, ensure_ascii=False))
+    return 0
 
 
 def cmd_apply(args):
@@ -12643,6 +13099,39 @@ def build_parser():
     p.add_argument("--enable", required=True)
     p.set_defaults(func=cmd_autostart)
 
+    # ---- 特权侧子命令：只由 /usr/lib/fntv/privileged/fntv 以 root 调用，
+    #      不在面板命令行里对外暴露成任意参数入口。
+    p = sub.add_parser("desktop-apply")
+    p.set_defaults(func=cmd_desktop_apply)
+
+    p = sub.add_parser("display-state")
+    p.set_defaults(func=cmd_display_state)
+
+    p = sub.add_parser("display-apply")
+    p.add_argument("mode")
+    p.set_defaults(func=cmd_display_apply)
+
+    p = sub.add_parser("user-files")
+    p.set_defaults(func=cmd_user_files)
+
+    p = sub.add_parser("mediatv-apply")
+    p.set_defaults(func=cmd_mediatv_apply)
+
+    p = sub.add_parser("mediatv-state")
+    p.set_defaults(func=cmd_mediatv_state)
+
+    p = sub.add_parser("mediatv-login")
+    p.set_defaults(func=cmd_mediatv_login)
+
+    p = sub.add_parser("local-token-sync")
+    p.set_defaults(func=cmd_local_token_sync)
+
+    p = sub.add_parser("status-root")
+    p.set_defaults(func=cmd_status_root)
+
+    p = sub.add_parser("mic-boost")
+    p.set_defaults(func=cmd_mic_boost)
+
     p = sub.add_parser("status")
     p.set_defaults(func=cmd_status)
 
@@ -12725,22 +13214,77 @@ ENTRY_READ_SQL = (
 )
 
 
-def _entry_rows():
-    """把两库的入口行读回来（只读，用于日志与诊断接口）。"""
+def _db_password():
+    """数据库专用角色口令（安装脚本生成、0600 只给包用户）。"""
+    try:
+        with open(DB_PASS_FILE, encoding="utf-8") as fh:
+            val = fh.read(200).strip()
+    except OSError:
+        return ""
+    return val if 16 <= len(val) <= 128 else ""
+
+
+def _psql(db, sql, timeout=30, read=False):
+    """执行一条入口表 SQL：优先用专用角色 fntv_gw，其次（仅 row）退回 postgres。
+
+    read=True 时用 -Atc 只取列值；否则把 SQL 经 stdin 交给 psql。
+    """
     import shlex
     import subprocess
-    out = {}
-    for db, sql in ENTRY_READ_SQL:
+    pwd_ = _db_password()
+    if pwd_:
+        argv = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
+                "-U", DB_ROLE, "-d", db]
+        argv += ["-Atc", sql] if read else ["-f", "/dev/stdin"]
         try:
+            proc = subprocess.run(argv, input=sql.encode("utf-8"),
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT,
+                                  timeout=timeout, check=False,
+                                  env=dict(os.environ, PGPASSWORD=pwd_))
+            return proc.returncode, (proc.stdout or b"").decode("utf-8", "replace")
+        except Exception as exc:                   # noqa: BLE001
+            return 1, "ERR %r" % (exc,)
+    if not am_root():
+        return 1, "没有数据库口令文件（%s），且面板不是 root" % DB_PASS_FILE
+    # 安装期（root）兜底：应用中心刚装好、专用角色还没建出来的那一次
+    try:
+        if read:
             r = subprocess.run(
                 ["su", "-", "postgres", "-c",
                  "psql -d %s -Atc %s" % (db, shlex.quote(sql))],
-                timeout=20, capture_output=True, text=True, check=False,
-            )
-            out[db] = (r.stdout or "").strip() or "(无此行)"
-        except Exception as exc:                   # noqa: BLE001
-            out[db] = "ERR %r" % (exc,)
+                timeout=timeout, capture_output=True, text=True, check=False)
+        else:
+            with tempfile.NamedTemporaryFile("w", prefix="gwfix-",
+                                             suffix=".sql", delete=False) as fh:
+                fh.write(sql + "\n")
+                path = fh.name
+            os.chmod(path, 0o644)
+            try:
+                r = subprocess.run(
+                    ["su", "-", "postgres", "-c",
+                     "psql -d %s -q -v ON_ERROR_STOP=1 -f %s" % (db, path)],
+                    timeout=timeout, capture_output=True, text=True, check=False)
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except Exception as exc:                       # noqa: BLE001
+        return 1, "ERR %r" % (exc,)
+
+
+def _entry_rows():
+    """把两库的入口行读回来（只读，用于日志与诊断接口）。"""
+    out = {}
+    for db, sql in ENTRY_READ_SQL:
+        rc, text = _psql(db, sql, timeout=20, read=True)
+        out[db] = (text or "").strip() if rc == 0 else "ERR %s" % (text or "")[:200]
+        if rc == 0 and not out[db]:
+            out[db] = "(无此行)"
     return out
+
 
 
 def _apply_port_entry():
@@ -12755,31 +13299,12 @@ def _apply_port_entry():
     客户端就拿主界面的 https 去补，NAS 的自签证书不被信任，点开应用只会
     显示「<主机> 拒绝连接」—— 2.7.48/2.7.49 两次翻车的根因就在这里。
     """
-    import subprocess
-    import tempfile
-
     ok = True
     for db, sql in PORT_ENTRY_SQL:
-        path = None
-        try:
-            fd, path = tempfile.mkstemp(prefix="gwfix-", suffix=".sql")
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(sql + "\n")
-            os.chmod(path, 0o644)              # postgres 用户要读得到
-            rc = subprocess.run(
-                ["su", "-", "postgres", "-c",
-                 "psql -d %s -q -v ON_ERROR_STOP=1 -f %s" % (db, path)],
-                timeout=30, capture_output=True, check=False,
-            ).returncode
-            ok = ok and rc == 0
-        except Exception:                      # noqa: BLE001
+        rc, text = _psql(db, sql, timeout=30)
+        if rc != 0:
             ok = False
-        finally:
-            if path:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
+            log("入口写入 %s 失败：%s" % (db, (text or "").strip()[:200]))
     # 写完读回：日志里直接留证据（哪库改成了什么），排障不用再猜。
     try:
         rows = _entry_rows()

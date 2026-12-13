@@ -1,0 +1,8 @@
+[Unit]
+Description=飞牛TV桌面 桌面启停（%i）
+After=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=@@PY@@ @@PANEL@@ desktop-op %i
+TimeoutStartSec=600

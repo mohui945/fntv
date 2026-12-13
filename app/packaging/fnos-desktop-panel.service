@@ -1,0 +1,29 @@
+[Unit]
+Description=飞牛TV桌面 面板（非特权 HTTP 服务）
+After=network-online.target trim_app_center.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fnos-desktop
+Group=fnos-desktop
+Environment=HOME=@@HOME@@
+Environment=TRIM_PKGETC=@@ETC@@
+Environment=TRIM_PKGVAR=@@VAR@@
+Environment=TRIM_APPDEST=@@DEST@@
+EnvironmentFile=-/etc/fnos-desktop/panel.env
+ExecStart=@@PY@@ @@PANEL@@ serve --port 18620
+Restart=on-failure
+RestartSec=3
+# 明确不设 NoNewPrivileges：面板需要经 sudo 调特权 helper。
+# 加固项逐条打开、逐条真机验证（见 docs/privileged-separation.md 第 4 节）。
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+ReadWritePaths=@@ETC@@ @@VAR@@ /usr/local/share/fnos-tv /usr/local/share/fnos-tv-voice /var/lib/fnos-tv /run/fntv @@HOME@@ @@USERTOKDIR@@
+
+[Install]
+WantedBy=multi-user.target

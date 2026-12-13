@@ -186,6 +186,16 @@ systemctl daemon-reload >/dev/null 2>&1
 rm -f /etc/profile.d/fnos-desktop-ime.sh /etc/profile.d/fnos-desktop-xdg.sh /usr/local/bin/fnos-desktop-audio-fix.sh 2>/dev/null
 rm -f /usr/local/bin/fnos-tv-launcher /usr/local/bin/tv_native.js /usr/local/bin/tv_player_remote.js /usr/local/bin/fnos-tv-session /usr/share/xsessions/fnos-tv.desktop /var/apps/fnos-desktop/etc/tv_apps.json 2>/dev/null
 
+# 特权分离产物：面板单元、helper、sudoers、数据库角色
+systemctl disable --now fnos-desktop-panel.service >/dev/null 2>&1
+rm -f /etc/systemd/system/fnos-desktop-panel.service 2>/dev/null
+rm -f /etc/systemd/system/fntv-install.service /etc/systemd/system/fntv-hw@.service \
+      /etc/systemd/system/fntv-desktop@.service /etc/systemd/system/fntv-autostart@.service \
+      /etc/systemd/system/fntv-desktop-apply.service /etc/sudoers.d/fnos-desktop 2>/dev/null
+rm -rf /usr/lib/fntv /run/fntv 2>/dev/null
+systemctl daemon-reload >/dev/null 2>&1
+su - postgres -c "psql -d postgres -q -c 'DROP ROLE IF EXISTS fntv_gw;'" >/dev/null 2>&1
+
 # 清理本应用写进用户家目录的文件。
 # 实测卸载后它们仍留在盘上：.xsessionrc / .xinputrc 内容全是本应用生成的
 # 桌面环境变量与输入法配置，桌面都卸了还留着它们，会让用户重装别的桌面时

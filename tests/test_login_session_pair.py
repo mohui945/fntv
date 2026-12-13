@@ -35,6 +35,8 @@ def _paths(tmp_path, monkeypatch):
 
 
 def test_session_entry_written_before_autologin(tmp_path, monkeypatch):
+    # 面板降权后这些动作在非 root 身份会转 helper；测试里模拟安装期的 root 身份
+    monkeypatch.setattr(panel, "am_root", lambda: True)
     """ensure_lightdm 必须先补入口再谈自动登录。"""
     xs, dropin = _paths(tmp_path, monkeypatch)
     logs = []
@@ -82,6 +84,8 @@ def test_strip_autologin_keeps_other_settings(tmp_path, monkeypatch):
 
 
 def test_autostart_off_strips_autologin(tmp_path, monkeypatch):
+    # 面板降权后这些动作在非 root 身份会转 helper；测试里模拟安装期的 root 身份
+    monkeypatch.setattr(panel, "am_root", lambda: True)
     """卸载保留配置走 autostart --enable 0，必须顺手摘掉自动登录。"""
     _xs, dropin = _paths(tmp_path, monkeypatch)
     dropin.write_text("[Seat:*]\nautologin-user=mohui945\n"
@@ -98,6 +102,8 @@ def test_autostart_off_strips_autologin(tmp_path, monkeypatch):
 
 
 def test_autostart_on_restores_pair(tmp_path, monkeypatch):
+    # 面板降权后这些动作在非 root 身份会转 helper；测试里模拟安装期的 root 身份
+    monkeypatch.setattr(panel, "am_root", lambda: True)
     xs, dropin = _paths(tmp_path, monkeypatch)
     monkeypatch.setattr(panel, "log", lambda m: None)
     monkeypatch.setattr(panel, "systemctl", lambda *a, **k: (0, ""))

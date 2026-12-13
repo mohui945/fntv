@@ -197,7 +197,17 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "native/media-tv/main.py",
                  "native/media-tv/core/api.py",
                  "native/media-tv/player/mpv.py",
-                 "native/media-tv/ui/pages/player.py"):
+                 "native/media-tv/ui/pages/player.py",
+                 # 特权分离：helper 与单元模板必须随包进去，漏了装完面板
+                 # 只会退化成「以旧方式运行」，不会报错，所以放进必检清单。
+                 "privileged/fntv",
+                 "packaging/fnos-desktop-panel.service",
+                 "packaging/fntv-install.service",
+                 "packaging/fntv-hw@.service",
+                 "packaging/fntv-desktop@.service",
+                 "packaging/fntv-autostart@.service",
+                 "packaging/fntv-desktop-apply.service",
+                 "packaging/fnos-desktop.sudoers"):
         assert need in inner, "app.tgz 缺少 " + need
 print("   版本:", ver)
 print("   app.tgz 关键文件齐全（panel / launcher / inject / native / guangya_proxy）")

@@ -1,0 +1,8 @@
+[Unit]
+Description=飞牛TV桌面 安装队列
+
+[Service]
+Type=oneshot
+ExecStart=@@PY@@ @@PANEL@@ install-now
+# 首次安装要装桌面环境、可能要几分钟到十几分钟，不设超时
+TimeoutStartSec=0
