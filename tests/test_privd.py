@@ -19,6 +19,8 @@ privileged/fntv <verb> <arg>` 一次。sudoers 里逐条列 30 多条 NOPASSWD�
 """
 
 import os
+import panel_source
+import re
 import socket
 import struct
 import sys
@@ -36,6 +38,8 @@ def _strip_comments(text):
 
 
 def _read(path):
+    if str(path).endswith("panel.py"):
+        return panel_source.read_all()
     with open(path, encoding="utf-8") as fh:
         return fh.read()
 
@@ -162,7 +166,7 @@ def test_panel_no_longer_sudos_helper():
     bg = src[src.index("def _spawn_priv_task"):]
     bg = bg[:bg.index("\ndef desktop_action_async")]
     assert '"sudo", "-n", HELPER' not in bg
-    assert "cmd = [HELPER] + list(helper_args)" in bg
+    assert "cmd = [_P.HELPER] + list(helper_args)" in bg
 
 
 def test_uninstall_stops_privd():
@@ -262,7 +266,6 @@ def test_contracts_deploy_uses_existing_shutil_api():
     真机踩过：部署失败只进日志，面板自己能从包目录 import 成功，所以表面
     一切正常，实际 /usr/local/bin 下没有契约包，启动器一开就 import 失败。
     """
-    src = open(os.path.join(ROOT, "app", "server", "panel.py"),
-               encoding="utf-8").read()
+    src = panel_source.read_all()
     assert "_sh.ignore(" not in src and "shutil.ignore(" not in src
-    assert 'ignore=_sh.ignore_patterns("__pycache__", "*.pyc")' in src
+    assert re.search(r'ignore=(?:_P\.)?_sh\.ignore_patterns\("__pycache__", "\*.pyc"\)', src)

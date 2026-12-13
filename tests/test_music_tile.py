@@ -15,6 +15,7 @@ target/bin/fn-music-tv-run（它自己的 tv_tile.py 示例就是
 import importlib.util
 import json
 import os
+import panel_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PANEL = os.path.join(ROOT, "app", "server", "panel.py")

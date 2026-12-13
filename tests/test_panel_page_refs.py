@@ -7,6 +7,7 @@ catch 当成「连不上面板」，页面每 2 秒闪回一次「面板重启�
 却是好好的——手机 App 里看着就是一个永远转不回来的面板。
 """
 import os
+import panel_source
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,8 +15,7 @@ PANEL = os.path.join(ROOT, "app", "server", "panel.py")
 
 
 def _src():
-    with open(PANEL, encoding="utf-8") as fh:
-        return fh.read()
+    return panel_source.read_all()
 
 
 def test_every_referenced_id_exists_in_page():

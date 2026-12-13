@@ -1,5 +1,7 @@
 # 飞牛TV桌面（fnos-tv-desktop）
 
+![unit-tests](https://github.com/mohui945/fntv/actions/workflows/tests.yml/badge.svg)
+
 把飞牛 fnOS 变成一台遥控器能用的电视：一套全屏大屏桌面 + 影视 / 直播 / 音乐 / 相册入口，
 附带一个管理面板，用来开关桌面、配置应用清单、直播源与 NAS 账号。
 
@@ -411,11 +413,17 @@ FNOS_TV_HOST=192.168.1.20 FNOS_TV_USER=tvuser tools/tv_deploy.sh
 ## 测试
 
 ```bash
-# 单元测试（无需显示器）
-QT_QPA_PLATFORM=offscreen python3.11 -m pytest test/tv/unit tests -q
+# 单元测试：一次性容器/测试机里以 root 跑，自动铺假 /var/apps 与 TRIM_* 目录
+sudo bash tests/ci/run_unit_tests.sh
+```
 
-# e2e：在 Xvfb 里起 openbox 和真实启动器，用截图验证界面
-cd test/tv/e2e && python3.11 -m pytest . -q
+CI 使用同一脚本（`python:3.11-bookworm` 容器）。本地非 root 时可手动指定夹具：
+
+```bash
+TRIM_PKGETC=/tmp/fixture/fnos-desktop/etc \
+TRIM_PKGVAR=/tmp/fixture/fnos-desktop/var \
+TRIM_APPDEST=/tmp/fixture/fnos-desktop \
+QT_QPA_PLATFORM=offscreen python3.11 -m pytest tests -q
 ```
 
 e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。

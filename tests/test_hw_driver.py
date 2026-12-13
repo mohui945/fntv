@@ -11,6 +11,7 @@
 """
 
 import os
+import panel_source
 import shutil
 import sys
 import tempfile
@@ -435,8 +436,7 @@ def test_panel_shows_libva_log_in_its_own_node():
     都被那条旧提示盖掉——面板上永远看不到 libva 到底说了什么。现在原文走
     #hwraw，操作结果走 #hwmsg，两边互不干扰。
     """
-    src = open(os.path.join(ROOT, "app", "server", "panel.py"),
-               encoding="utf-8").read()
+    src = panel_source.read_all()
     assert 'id="hwraw"' in src, "面板里缺少 #hwraw 节点"
     start = src.index("function hwRender(")
     end = src.index("function hwAction(")

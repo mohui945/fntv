@@ -6,6 +6,7 @@ CONFLICT_STATE_DIR 与 CONFLICT_HOLD_LIST 根本没定义，安装走到「安�
 """
 import importlib.util
 import os
+import panel_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PANEL = os.path.join(ROOT, "app", "server", "panel.py")

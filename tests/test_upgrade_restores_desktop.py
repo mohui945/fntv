@@ -6,6 +6,7 @@
 调用点不在后台线程那一段之后。
 """
 import os
+import panel_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "cmd", "upgrade_callback")

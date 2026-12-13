@@ -28,6 +28,7 @@ for f in cmd/main cmd/install_init cmd/install_callback cmd/upgrade_init \
     bash -n "$ROOT/$f" || { echo "语法错误: $f"; exit 1; }
 done
 python3 -m py_compile "$ROOT/app/server/panel.py" \
+    "$ROOT/app/server"/panel_*.py \
     "$ROOT/app/server/hw_driver.py" \
     "$ROOT/app/server/safe_paths.py" \
     "$ROOT/app/server/fnos-tv-launcher.py" \
@@ -192,7 +193,10 @@ with tarfile.open(fpk, "r:gz") as tf:
     for need in ("ui/config", "ui/images/icon_64.png",
                  "ui/images/icon_256.png"):
         assert need in inner, "app.tgz 缺少 " + need
-    for need in ("server/panel.py", "server/hw_driver.py",
+    for need in ("server/panel.py", "server/panel_routes.py",
+                 "server/panel_install.py", "server/panel_audio.py",
+                 "server/panel_display.py", "server/panel_voice.py",
+                 "server/panel_static.py", "server/hw_driver.py",
                  "server/fnos-tv-launcher.py",
                  "server/tv_inject.js", "server/tv_native.js",
                  "server/native_player.py",

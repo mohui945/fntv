@@ -14,6 +14,7 @@
 import ast
 import json
 import os
+import panel_source
 import re
 import subprocess
 import sys
@@ -149,8 +150,7 @@ def test_builtin_apps_single_source():
     """内置清单只有契约包一份：启动器/面板都只能是引用。"""
     launcher = open(os.path.join(ROOT, "app", "server",
                                  "fnos-tv-launcher.py"), encoding="utf-8").read()
-    panel = open(os.path.join(ROOT, "app", "server", "panel.py"),
-                 encoding="utf-8").read()
+    panel = panel_source.read_all()
     assert "DEFAULT_APPS = C_APPS.builtin_apps" in launcher
     assert "BUILTIN_TV_APPS = C_APPS.builtin_apps" in panel
     # 启动器不许再自带一份条目（名字可能出现在「退役应用改名」这类逻辑里，

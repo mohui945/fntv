@@ -25,6 +25,7 @@
 import importlib.util
 import json
 import os
+import panel_source
 import sys
 import tempfile
 import time
@@ -115,8 +116,7 @@ def test_ai_key_is_bound_to_its_host():
 
 def test_panel_probe_only_sends_key_to_its_own_host():
     """「测试连接」以前会拿已存的 Key 去访问用户填的任意地址。"""
-    with open(os.path.join(SERVER, "panel.py"), encoding="utf-8") as fh:
-        src = fh.read()
+    src = panel_source.strip_proxy(panel_source.read_all())
     assert "ai_bridge.key_for(cfg, base)" in src
 
 

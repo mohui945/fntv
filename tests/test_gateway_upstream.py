@@ -13,6 +13,7 @@
 """
 import importlib.util
 import os
+import panel_source
 
 import pytest
 

@@ -9,6 +9,7 @@
 """
 import ast
 import os
+import panel_source
 import re
 import sys
 import tempfile
@@ -66,16 +67,14 @@ def test_album_entry_always_available():
 
 def test_layout_endpoint_returns_json_on_error():
     """GET /api/tv-layout 必须包 try/except，否则异常时前端永远停在读取中。"""
-    src = open(os.path.join(ROOT, "app", "server", "panel.py"),
-               encoding="utf-8").read()
+    src = panel_source.read_all()
     block = src.split('if path == "/api/tv-layout":', 1)[1][:800]
     assert "try:" in block and "except Exception" in block
     assert '"ok": False' in block
 
 
 def test_frontend_layout_error_visible():
-    src = open(os.path.join(ROOT, "app", "server", "panel.py"),
-               encoding="utf-8").read()
+    src = panel_source.read_all()
     # 整个函数切出来断言：从定义到第一处顶层调用 loadLayout(); 为止。
     # 以前按 1200 字符硬截，函数一长断言就假失败。
     tail = src.split("function loadLayout(){", 1)[1]
@@ -116,7 +115,6 @@ def test_panel_calls_load_plugins_on_startup():
     「启用/停用/上传插件之后」被调用，从没在启动时跑过，于是那行字永远是
     最后一句——接口 3 毫秒就回了 plugins:[]，界面上却像卡住。
     """
-    src = open(os.path.join(ROOT, "app", "server", "panel.py"),
-               encoding="utf-8").read()
+    src = panel_source.read_all()
     after = src.split("loadLayout();", 1)[1][:400]
     assert "\nloadPlugins();" in after, "启动时没调 loadPlugins()"

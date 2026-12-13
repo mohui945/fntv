@@ -7,11 +7,15 @@ fcitx5-frontend-gtk2、libfcitx5gclient2、x11vnc、novnc、websockify 全都还
 """
 import ast
 import os
+import types
+import panel_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _read(rel):
+    if rel.endswith("panel.py"):
+        return panel_source.read_all()
     with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
         return fh.read()
 
@@ -63,7 +67,7 @@ def _load_func(name, extra_globals):
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == name:
             mod = ast.Module(body=[node], type_ignores=[])
-            ns = dict(extra_globals)
+            ns = {"_P": types.SimpleNamespace(**extra_globals)}
             exec(compile(mod, "<panel>", "exec"), ns)  # noqa: S102
             return ns[name]
     raise AssertionError("panel.py 里找不到 %s" % name)

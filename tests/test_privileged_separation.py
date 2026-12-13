@@ -19,6 +19,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import panel_source
 import stat
 import sys
 import tempfile

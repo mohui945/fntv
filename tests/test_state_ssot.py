@@ -7,6 +7,7 @@
 """
 import json
 import os
+import panel_source
 import re
 import stat
 import sys
@@ -30,8 +31,7 @@ def test_declarations_are_unique():
 
 
 def test_panel_paths_come_from_contracts():
-    src = open(os.path.join(ROOT, "app", "server", "panel.py"),
-               encoding="utf-8").read()
+    src = panel_source.read_all()
     assert 'TV_CONF_MIRROR = C_STATE.TV_APPS.mirrors[0]' in src
     assert 'LIVE_SOURCE_MIRROR = C_STATE.LIVE_SOURCE.mirrors[0]' in src
     # 字面路径不许再当代码里的常量（注释里提到路径没关系，漂移的根源是常量）

@@ -25,6 +25,7 @@
 """
 import importlib.util
 import os
+import panel_source
 import re
 import subprocess
 
@@ -35,6 +36,8 @@ CMD = os.path.join(ROOT, "cmd")
 
 
 def _read(*parts):
+    if str(parts[-1]).endswith("panel.py"):
+        return panel_source.read_all()
     with open(os.path.join(*parts), encoding="utf-8") as fh:
         return fh.read()
 

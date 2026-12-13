@@ -9,6 +9,7 @@
 import importlib.util
 import json
 import os
+import panel_source
 import shutil
 import stat
 import subprocess

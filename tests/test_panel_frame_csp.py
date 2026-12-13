@@ -9,6 +9,7 @@ FNTV_FRAME_ANCESTORS。
 from __future__ import annotations
 
 import importlib.util
+import panel_source
 from pathlib import Path
 
 PANEL = Path(__file__).resolve().parents[1] / "app" / "server" / "panel.py"
@@ -47,7 +48,7 @@ def test_frame_ancestors_extra_must_be_explicit(monkeypatch):
 
 
 def test_other_hardening_kept():
-    src = PANEL.read_text(encoding="utf-8")
+    src = panel_source.read_all()
     assert "base-uri 'none'" in src
     assert "object-src 'none'" in src
     assert "form-action 'self'" in src

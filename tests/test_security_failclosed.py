@@ -8,6 +8,7 @@
 import importlib.util
 import json
 import os
+import panel_source
 import re
 import ssl
 import sys
@@ -56,7 +57,7 @@ def test_frame_ancestors_extra_must_be_explicit(monkeypatch):
 
 
 def test_panel_send_uses_helper():
-    src = open(os.path.join(SERVER, "panel.py"), encoding="utf-8").read()
+    src = panel_source.read_all()
     assert "frame-ancestors http: https:" not in src
     assert "_frame_ancestors(self.headers.get(\"Host\")" in src
 
@@ -135,7 +136,7 @@ def test_unregistered_api_path_is_404():
 
 def test_every_api_path_in_panel_is_registered():
     """面板里出现的每个 /api/... 字面量都必须在契约表里，且有公开或受保护类别。"""
-    src = open(os.path.join(SERVER, "panel.py"), encoding="utf-8").read()
+    src = panel_source.read_all()
     paths = set(re.findall(r'"/api/[A-Za-z0-9_\-/]+"', src))
     paths = {p.strip('"') for p in paths}
     known = {r[1] for r in contracts_api.ROUTES} if isinstance(

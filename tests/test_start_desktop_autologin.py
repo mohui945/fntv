@@ -5,6 +5,7 @@
 屏幕一片登录界面——用户看到的就是「没有画面」。
 """
 import os
+import panel_source
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -12,8 +13,7 @@ PANEL = os.path.join(ROOT, "app", "server", "panel.py")
 
 
 def _src():
-    with open(PANEL, encoding="utf-8") as fh:
-        return fh.read()
+    return panel_source.read_all()
 
 
 def test_start_writes_autologin_dropin():

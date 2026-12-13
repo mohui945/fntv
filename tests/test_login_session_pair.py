@@ -14,6 +14,7 @@ fnos-tv，直接退回登录框。之后再重装，配置写回来了，但**�
 """
 import importlib.util
 import os
+import panel_source
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(HERE, "app", "server", "panel.py")

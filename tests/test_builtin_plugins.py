@@ -7,6 +7,7 @@
 """
 import importlib.util
 import os
+import panel_source
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +33,8 @@ def plugin_home(tmp_path, monkeypatch):
 
 
 def _read(path):
+    if str(path).endswith("panel.py"):
+        return panel_source.read_all()
     with open(path, encoding="utf-8") as fh:
         return fh.read()
 

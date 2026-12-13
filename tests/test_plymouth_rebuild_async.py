@@ -10,6 +10,7 @@ splash 只在下次开机生效，当场不等它没有任何副作用。这里�
 """
 import importlib.util
 import os
+import panel_source
 import shutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

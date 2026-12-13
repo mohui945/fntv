@@ -12,6 +12,7 @@
 """
 import importlib.util
 import os
+import panel_source
 import socket
 import ssl
 import subprocess

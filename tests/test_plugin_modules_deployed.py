@@ -8,6 +8,7 @@
 这里把「启动器要什么」和「面板发什么」对上，缺一个就红。
 """
 import os
+import panel_source
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,6 +17,8 @@ PANEL = os.path.join(ROOT, "app", "server", "panel.py")
 
 
 def _read(path):
+    if str(path).endswith("panel.py"):
+        return panel_source.read_all()
     with open(path, encoding="utf-8") as fh:
         return fh.read()
 

@@ -14,6 +14,7 @@ x11vnc 二进制不在了的死单元也要清、系统自带那份不碰。
 """
 import importlib.util
 import os
+import panel_source
 
 import pytest
 
@@ -116,8 +117,7 @@ def test_x11vnc_dead_unit_removed(unitdir, monkeypatch):
 
 
 def test_install_step_runs_the_purge():
-    with open(PANEL, encoding="utf-8") as fh:
-        src = fh.read()
+    src = panel_source.read_all()
     assert "清理旧版本遗留的远程桌面服务" in src
     # 顺序：先卸包、再清单元（否则 apt 可能把单元重新拉起来跑一遍）
     assert src.index("purge_legacy_optional)") < src.index("purge_legacy_remote_units)")

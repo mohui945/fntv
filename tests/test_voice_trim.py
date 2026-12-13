@@ -13,6 +13,7 @@
 """
 import importlib.util
 import os
+import panel_source
 import re
 import subprocess
 import sys
@@ -22,6 +23,8 @@ ASSETS = os.path.join(ROOT, "app", "server", "voice-assets")
 
 
 def _read(rel):
+    if rel.endswith("panel.py"):
+        return panel_source.read_all()
     with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
         return fh.read()
 

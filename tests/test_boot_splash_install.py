@@ -14,6 +14,7 @@
 import ast
 import importlib.util
 import os
+import panel_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PANEL = os.path.join(ROOT, "app", "server", "panel.py")
@@ -24,8 +25,7 @@ _spec.loader.exec_module(panel)
 
 
 def _src():
-    with open(PANEL, encoding="utf-8") as fh:
-        return fh.read()
+    return panel_source.read_all()
 
 
 # ---------------------------------------------------------------- 占屏时机
@@ -37,8 +37,12 @@ def _install_now_calls():
         if isinstance(node, ast.FunctionDef) and node.name == "install_now":
             names = []
             for sub in ast.walk(node):
-                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
-                    names.append((sub.lineno, sub.func.id))
+                if isinstance(sub, ast.Call):
+                    f = sub.func
+                    if isinstance(f, ast.Name):
+                        names.append((sub.lineno, f.id))
+                    elif isinstance(f, ast.Attribute):
+                        names.append((sub.lineno, f.attr))
             return [n for _line, n in sorted(names)]
     raise AssertionError("找不到 install_now")
 
@@ -102,7 +106,7 @@ def test_other_grub_lines_untouched():
 
 
 def test_install_step_installs_plymouth_first():
-    src = _src()
+    src = panel_source.strip_proxy(_src())
     body = src[src.index("def ensure_plymouth_theme"):]
     body = body[:body.index("def restore_plymouth_theme")]
     assert body.index("ensure_plymouth_pkg()") < body.index(

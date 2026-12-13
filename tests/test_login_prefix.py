@@ -18,6 +18,7 @@
 """
 import importlib.util
 import os
+import panel_source
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(HERE, "app", "server", "panel.py")

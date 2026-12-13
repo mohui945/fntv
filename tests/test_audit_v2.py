@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import panel_source
 import sys
 import types
 

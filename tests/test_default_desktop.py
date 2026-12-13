@@ -7,11 +7,14 @@
 """
 import json
 import os
+import panel_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _read(rel):
+    if rel.endswith("panel.py"):
+        return panel_source.read_all()
     with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
         return fh.read()
 
@@ -35,7 +38,7 @@ def test_install_callback_falls_back_to_on():
 
 
 def test_install_starts_desktop_only_when_enabled():
-    src = _read("app/server/panel.py")
+    src = panel_source.strip_proxy(_read("app/server/panel.py"))
     body = src.split("def install_now():", 1)[1].split("\ndef cmd_purge_plan", 1)[0]
     # 关掉自启时不能重启 lightdm（会把显示器抢过去停在登录界面）
     assert 'if conf["autostart"] == "1":' in body
