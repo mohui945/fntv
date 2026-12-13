@@ -81,6 +81,18 @@ rm -rf "$BUILD/$APPNAME/.git" "$BUILD/$APPNAME/test" "$BUILD/$APPNAME/tests" \
        "$BUILD/$APPNAME"/app/server/__pycache__ "$BUILD/$APPNAME"/app/www/album/__pycache__
 find "$BUILD/$APPNAME" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 
+# 内置插件：仓库里只维护 plugins/examples/ 一份源码，打包时拷成 app/server/
+# builtin-plugins/<id>.py 随包发下去。安装器（panel.ensure_builtin_plugins）按
+# id 找这几个文件，装进注册表但默认不启用——用户点「启用」才上桌面。
+mkdir -p "$BUILD/$APPNAME/app/server/builtin-plugins"
+for pid in weather sysmon pet_douya; do
+    src="$ROOT/plugins/examples/$pid.py"
+    [ -f "$src" ] || { echo "缺少内置插件源码：$src"; exit 1; }
+    cp -f "$src" "$BUILD/$APPNAME/app/server/builtin-plugins/$pid.py"
+    chmod 644 "$BUILD/$APPNAME/app/server/builtin-plugins/$pid.py"
+done
+echo "   内置插件：weather / sysmon / pet_douya（默认关闭）"
+
 # 发布前密钥扫描：默认配置里不允许出现任何非空凭据，也不允许把口令写进脚本。
 python3 - "$BUILD/$APPNAME" <<'PY'
 import json, os, re, sys

@@ -67,24 +67,37 @@ status_process() {
     return 1
 }
 
-# 网关自愈。应用中心（trim_app_center）重启或升级应用后，会把 trim_sac.entry
-# 里这条重建成「端口式」：gateway_socket 清空、url 变 http://host:18620/。
-# 网关（trim_http_cgi）只认 socket 式的，于是 /app/fnos-desktop/ 立刻 403，
-# 手机在外网就废了 —— 局域网 18620 还通，特别容易误判成「远程坏了」。
-# 每次 start 顺手校验一次，只在空的时候写（幂等）。
-ensure_gateway() {
-    local sock="${APPDEST}/app.sock"
-    su - postgres -c "psql -d trim_sac -q -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<SQL
+# 入口自愈：点开这条应用必须走「裸端口 + 明文 http」，和音乐TV(18631)、
+# 红果TV(18632) 一个写法。网关式（scheme 留空、path=/app/fnos-desktop/）就是
+# 「客户端拿主界面的 https 去补、自签证书不被信任、点开只有拒绝连接」的源头；
+# 应用中心重启或升级应用后又会按它自己的理解重建 trim_sac.entry，所以每次
+# start 都把两个库锁回端口式（幂等），和面板里的 _apply_port_entry 同一套 SQL。
+# 注意 entry.url 是 varchar(1024)，**不能**带 ::jsonb 强转——2.7.50 就是这里
+# 被 PostgreSQL 整条拒掉，才出现「laomi 上看着对、干净机器上点开还是空白」。
+ensure_port_entry() {
+    local rc1 rc2
+    su - postgres -c "psql -d appcenter -q -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<SQL
+UPDATE app_service SET
+  url = 'http://\${host}:18620/',
+  default_url = 'http://\${host}:18620/',
+  gateway_socket = '',
+  gateway_prefix = ''
+WHERE service_name = 'fnos-desktop.Application';
+SQL
+    rc1=$?
+    su - postgres -c "psql -d trim_sac -q -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<SQL2
 UPDATE entry SET
   state = 'running',
-  gateway_socket = '${sock}',
-  gateway_prefix = '/app/fnos-desktop',
-  url = '{"path":"/app/fnos-desktop/"}'::jsonb
-WHERE service_name = 'fnos-desktop.Application'
-  AND (gateway_socket IS NULL OR gateway_socket = '');
-SQL
-    if [ $? -eq 0 ]; then
-        log_msg "网关校验完成 ${sock}"
+  gateway_socket = '',
+  gateway_prefix = '',
+  url = '{"protocol":"http","port":"18620","path":"/"}'
+WHERE service_name = 'fnos-desktop.Application';
+SQL2
+    rc2=$?
+    if [ "${rc1}" -eq 0 ] && [ "${rc2}" -eq 0 ]; then
+        log_msg "入口校验完成：明文端口 http://<host>:18620/"
+    else
+        log_msg "入口校验失败（appcenter rc=${rc1} / trim_sac rc=${rc2}）"
     fi
 }
 
@@ -160,7 +173,7 @@ stop_process() {
 case "${1:-}" in
     start)
         start_process || exit 1
-        ensure_gateway
+        ensure_port_entry
         ;;
     stop)
         stop_process || exit 1

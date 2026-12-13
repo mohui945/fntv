@@ -2402,7 +2402,21 @@ def write_conf(values):
     # BUG-4 修复（源头闸）：write_conf 是所有改密路径（HTTP / CLI apply /
     # setup）的唯一落盘点。密码一变就清空全部会话 token——TOKENS 以密码值
     # 为键，只删旧键的话，改回原密码会让改密前泄露的 token 在 TTL 内复活。
-    old_pwd = read_conf().get("panel_pwd", "")
+    on_disk = read_conf()
+    old_pwd = on_disk.get("panel_pwd", "")
+    # BUG-5 修复（源头闸）：陈旧快照不许把用户自己的口令打回默认口令。
+    # 首装时 install_now() 拿「安装开始那一刻」的 conf 快照，跑完几分钟的安装
+    # 流程再整份写回；而用户在这几分钟里正被强制改密（新装默认口令必须先改）。
+    # 结果就是：改完密码 → 桌面拉起来 → 密码又变回 123456789，还被要求重设。
+    # 只要盘上已经是用户自己的口令（非空且不是默认值），任何写回默认口令的
+    # 请求一律不认，沿用盘上的口令与 must_change。空盘/首装（空或默认 → 默认）
+    # 不受影响；设置页「留空＝保持原密码」也由这条兜住。
+    disk_pwd = str(on_disk.get("panel_pwd") or "")
+    if disk_pwd and disk_pwd != DEFAULT_PANEL_PWD and \
+            str(conf.get("panel_pwd") or "") == DEFAULT_PANEL_PWD:
+        log("拒绝把面板密码写回默认口令：沿用已有口令（疑似陈旧配置快照）")
+        conf["panel_pwd"] = disk_pwd
+        conf["panel_must_change"] = str(on_disk.get("panel_must_change") or "0")
     body = "# fnos-desktop 配置（由应用中心写入，勿手工改格式）\n"
     body += "version=%s\n" % _detect_version()
     # 持久化全部配置项（含 stop_deps / disabled_units）。曾用固定 key 列表
@@ -4026,7 +4040,7 @@ Icon=video-display
 # 多屏/分辨率变化没人兜底；也不能 Exec=openbox-session——openbox 只会跑
 # XDG autostart，启动器不在其中（真机实测：登录后只有 openbox 没有 UI）。
 # 所以由本脚本把两者串起来：后台起启动器，exec openbox 管窗口。
-TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC=/usr/local/apps/@appcenter/fnos-desktop/www/album\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in server.py album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 清掉上次残留的后端进程：手动/异常退出时它们会继续占着端口，\n# 新会话启动再拉就会 bind: Address already in use。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\nsleep 1\n# 遥控代理：手机的按键/触控板/音量/语音/打开应用全走它（18690）。\n# 以前会话里根本没有这一步 —— 装完桌面看着正常，手机遥控却是死的，\n# 得手工 setsid 起，一重启又没了。跟桌面同生共死才对。\n# token 落在桌面用户 ~/.local/state/fnos-tv/remote-token，面板每次转发前现读。\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n(\n    while :; do\n        /usr/bin/python3 /usr/local/apps/@appcenter/fnos-desktop/server/tv_remote_agent.py --port 18690\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        cat > /tmp/fnos-tv-picom.conf <<\'PICOM\'\n# xrender 是 CPU 合成：4K 一帧要搬整屏，桌面每秒重绘 15 次（宠物走动）时\n# 实测 GPU 有 21~27% 的采样卡在 100%、启动器吃 9~12% 单核；glx 同一场景\n# 只有 6.8% / 4.6%。老机器起不来 glx 会自动退 xrender（见下）。\nvsync = true;\n# 全屏 kiosk 窗口本来就没什么可合成的：不加这一句，宠物每走一帧 picom 都要\n# 重做一遍整屏 4K，实测 24fps 走动时 GPU 均值 35%；加上之后同一场景 11.6%。\n# 有 ARGB 浮层（语音/音量）时它会自动回到合成状态，浮层的真透明不受影响。\nunredir-if-possible = true;\nuse-damage = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config /tmp/fnos-tv-picom.conf --backend glx >>/tmp/fnos-tv-picom.log 2>&1 &\n        sleep 0.8\n        # glx 起不来（没 EGL 的老机器）退一档 xrender，再不行交给下面的 xcompmgr。\n        if ! pgrep -x picom >/dev/null 2>&1; then\n            setsid picom --config /tmp/fnos-tv-picom.conf --backend xrender >>/tmp/fnos-tv-picom.log 2>&1 &\n            sleep 0.6\n        fi\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\nif [ -f "$RC" ]; then\n    exec openbox --config-file "$RC"\nfi\nexec openbox-session\n'
+TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC=/usr/local/apps/@appcenter/fnos-desktop/www/album\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in server.py album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 清掉上次残留的后端进程：手动/异常退出时它们会继续占着端口，\n# 新会话启动再拉就会 bind: Address already in use。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\nsleep 1\n# 遥控代理：手机的按键/触控板/音量/语音/打开应用全走它（18690）。\n# 以前会话里根本没有这一步 —— 装完桌面看着正常，手机遥控却是死的，\n# 得手工 setsid 起，一重启又没了。跟桌面同生共死才对。\n# token 落在桌面用户 ~/.local/state/fnos-tv/remote-token，面板每次转发前现读。\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n(\n    while :; do\n        /usr/bin/python3 /usr/local/apps/@appcenter/fnos-desktop/server/tv_remote_agent.py --port 18690\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        # 临时文件不能写死 /tmp：以前是 /tmp/fnos-tv-picom.conf，某次用 root 跑会话\n        # 留下 644 的 root 文件，之后桌面用户每个会话都写不进去 —— picom 一次都没\n        # 起来过（日志里三条 Permission denied），没有合成器，半透明浮层只能退回\n        # 抓屏、脏帧更容易留在屏上。改放 $XDG_RUNTIME_DIR（每用户 0700，logout 自清）。\n        PICOM_DIR=\"${XDG_RUNTIME_DIR:-/tmp}/fnos-tv\"\n        mkdir -p \"$PICOM_DIR\" 2>/dev/null || PICOM_DIR=/tmp\n        PICOM_CONF=\"$PICOM_DIR/picom.conf\"\n        PICOM_LOG=\"$PICOM_DIR/picom.log\"\n        rm -f \"$PICOM_CONF\" \"$PICOM_LOG\" 2>/dev/null\n        cat > \"$PICOM_CONF\" <<\'PICOM\'\n# xrender 是 CPU 合成：4K 一帧要搬整屏，桌面每秒重绘 15 次（宠物走动）时\n# 实测 GPU 有 21~27% 的采样卡在 100%、启动器吃 9~12% 单核；glx 同一场景\n# 只有 6.8% / 4.6%。老机器起不来 glx 会自动退 xrender（见下）。\nvsync = true;\n# 全屏 kiosk 窗口本来就没什么可合成的：不加这一句，宠物每走一帧 picom 都要\n# 重做一遍整屏 4K，实测 24fps 走动时 GPU 均值 35%；加上之后同一场景 11.6%。\n# 有 ARGB 浮层（语音/音量）时它会自动回到合成状态，浮层的真透明不受影响。\nunredir-if-possible = true;\nuse-damage = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config \"$PICOM_CONF\" --backend glx >>\"$PICOM_LOG\" 2>&1 &\n        sleep 0.8\n        # glx 起不来（没 EGL 的老机器）退一档 xrender，再不行交给下面的 xcompmgr。\n        if ! pgrep -x picom >/dev/null 2>&1; then\n            setsid picom --config \"$PICOM_CONF\" --backend xrender >>\"$PICOM_LOG\" 2>&1 &\n            sleep 0.6\n        fi\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\nif [ -f "$RC" ]; then\n    exec openbox --config-file "$RC"\nfi\nexec openbox-session\n'
 
 def ensure_tv_assets():
     """把随包发布的 TV 素材（背景图 / 入口图标）部署到 /usr/local/share。
@@ -5045,6 +5059,12 @@ TV_APPS_SCHEMA = 2
 # 音乐 / 光鸭云盘 / 文件管理 / 桌面面板都不再占磁贴（面板本体照旧自启）。
 DEFAULT_TV_APP_NAMES = ("影视TV", "直播", "相册")
 
+# 三个默认应用的首装位置（5×4 网格的左上角坐标）：第三排，左上起依次是
+# 影视TV、相册、直播。这是用户 2026-12-12 定下的首装观感——片子居中偏下，
+# 视线落点舒服。以前三个默认项都不带 pos，plan_home_grid 按行优先把它们
+# 塞到第一排，真机首装一打开就是「贴着屏幕顶，下面空一大片」。
+DEFAULT_TV_APP_POS = {"影视TV": [0, 2], "相册": [1, 2], "直播": [2, 2]}
+
 # 每条记录的来源：default = 随包自带的三个；user = 用户在面板里点「添加」的。
 # 清单是用户的记录，扫描 / 重启 / 升级都不许自己加、也不许自己删。
 TV_ENTRY_DEFAULT = "default"
@@ -5059,12 +5079,15 @@ def default_tv_app_entries():
     return [
         {"name": "影视TV", "type": "native", "cmd": MEDIA_TV_RUN,
          "icon": "media.png", "added_by": TV_ENTRY_DEFAULT,
+         "pos": list(DEFAULT_TV_APP_POS["影视TV"]),
          "voice": default_voice_decl("影视TV")},
         {"name": "直播", "type": "native", "cmd": LIVE_NATIVE_RUN,
          "icon": "live.png", "added_by": TV_ENTRY_DEFAULT,
+         "pos": list(DEFAULT_TV_APP_POS["直播"]),
          "voice": default_voice_decl("直播")},
         {"name": "相册", "url": "http://127.0.0.1:8766/", "icon": "photos.png",
-         "added_by": TV_ENTRY_DEFAULT},
+         "added_by": TV_ENTRY_DEFAULT,
+         "pos": list(DEFAULT_TV_APP_POS["相册"])},
     ]
 
 
@@ -5296,6 +5319,46 @@ def migrate_tv_apps_schema():
     return True
 
 
+def apply_default_positions():
+    """给从没拖过的默认应用补上设计排位（第三排那三格）。
+
+    2.7.57 起默认项自带 pos；但已经装了的机器清单里三个默认项没有 pos，
+    升级不会重写清单，首装观感就还是「贴着顶上」。这里只补没有 pos 的
+    默认项——用户拖过的都带着 pos，一个都不碰。返回补了几条。
+    """
+    try:
+        with open(TV_APPS_CONF, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    apps = data.get("apps")
+    if not isinstance(apps, list):
+        return 0
+    fixed = 0
+    for app in apps:
+        if not isinstance(app, dict):
+            continue
+        name = app.get("name")
+        want = DEFAULT_TV_APP_POS.get(name)
+        if not want or "pos" in app:
+            continue
+        app["pos"] = list(want)
+        fixed += 1
+    if not fixed:
+        return 0
+    try:
+        atomic_write(TV_APPS_CONF, json.dumps(data, ensure_ascii=False, indent=2),
+                     mode=0o644)
+        sync_tv_conf_mirror()
+        log("默认应用补排位：%d 条（影视TV/相册/直播 落在第三排）" % fixed)
+    except OSError as exc:
+        log("默认应用补排位写盘失败：%r" % (exc,))
+        return 0
+    return fixed
+
+
 def ensure_tv_apps_conf():
     """生成 TV 应用清单（首次）；已存在则只做一次版本收敛，不动用户改过的 URL。"""
     if os.path.exists(TV_APPS_CONF):
@@ -5309,6 +5372,11 @@ def ensure_tv_apps_conf():
             ensure_voice_decls()
         except Exception as exc:                     # noqa: BLE001
             log("补语音声明异常：%r" % (exc,))
+        try:
+            # 2.7.57：老清单里三个默认项没有 pos，补成第三排的设计排位。
+            apply_default_positions()
+        except Exception as exc:                     # noqa: BLE001
+            log("补默认排位异常：%r" % (exc,))
         sync_tv_conf_mirror()
         return True
     default = default_tv_apps()
@@ -5360,7 +5428,9 @@ TV_APPS_SKIP_PKGS = {"guangyapan-tv", "trim.media"}
 # 「管理后台的应用和桌面上的对不上」）。这里统一成和启动器一致的可用性判断。
 TV_PATH_PKGS = (("/v/", "trim.media"), ("/music/", "trim.music"),
                 ("/p/", "trim.photos"))
-TV_LOCAL_PORT_PKGS = {8766: "trim.photos", 8767: "guangyapan-tv"}
+# 同理（见 launcher 的 LOCAL_PROXY_DEPS）：相册 8766 是自带后端，不按 NAS
+# 有没有装 trim.photos 判可用性，否则干净机器上相册磁贴会整块消失。
+TV_LOCAL_PORT_PKGS = {8767: "guangyapan-tv"}
 
 BUILTIN_BY_NAME = {b["name"]: b for b in BUILTIN_TV_APPS}
 
@@ -7425,6 +7495,9 @@ def setup(values, progress_base=0, progress_span=100):
     # （文件根本不属于它）仍然缺失，安装中止，lightdm 已指向 fnos-tv 却登不进去。
     steps.append(("部署 TV 会话与启动器", lambda: ensure_tv_session()))
     steps.append(("生成 TV 应用清单", lambda: ensure_tv_apps_conf()))
+    # 内置插件（天气 / 仪表盘 / 豆芽）随包落地，但默认关闭：注册表里有条目，
+    # 只等用户在面板上点「启用」。装过的一律跳过，不覆盖用户的开关选择。
+    steps.append(("登记内置插件", lambda: ensure_builtin_plugins() is not None))
     # 装完必须到磁盘上核实关键文件：dpkg 说「已安装」不等于文件真的在。
     steps.append(("校验并修复桌面关键文件", lambda: repair_de_runtime("tv")))
     if conf["audio"] == "1":
@@ -7785,7 +7858,13 @@ def install_now():
         except Exception as exc:                   # noqa: BLE001
             log("安装期启动画面收尾失败：%r" % (exc,))
     if ok:
-        write_conf(conf)
+        # BUG-5：收尾不再整份写回「安装开始那一刻」的配置快照。安装要跑几分
+        # 钟，这期间用户已经被强制改过一次密（首装口令是默认值），把旧快照写
+        # 回来就会把密码打回 123456789、panel_must_change 也跟着回到 1，用户
+        # 桌面一起来就被踢去「重新设置密码」。setup() 本身不改配置项，归一化
+        # 已由 apply 落盘；这里只兜「配置文件真的没了」这种极端情况。
+        if not os.path.exists(CONF_PATH):
+            write_conf(conf)
         set_state("done", "全部完成", 100)
         # 切换桌面后：① greeter 预选会话同步为新桌面（不然后手动登录仍进
         # 旧桌面，真机反馈「切来切去一直都在 LXDE」的根源）；② 重启 lightdm，
@@ -7814,12 +7893,16 @@ def install_now():
         else:
             log("已关闭开机自启：不启动图形界面，登录管理器保持停止")
             run(["systemctl", "stop", "lightdm"], timeout=120)
-        # 装完核对统一网关里的入口：手机 App / Web UI 点的就是这个地址，
-        # 网关没注册时点开只有一句 Not Found，局域网 18620 却是好的。
+        # 装完把入口写成明文端口（http://<NAS>:18620/）。以前这里核对的是
+        # 统一网关的上游注册，可网关式入口正是「客户端拿 https 去拼、被自签
+        # 证书拦下、点开只有拒绝连接」的源头，现在整条链路改成端口式。
         try:
-            ensure_gateway_upstream()
+            if _apply_port_entry():
+                log("入口已设为明文端口 http://<host>:18620/")
+            else:
+                log("入口改写失败：应用中心里的地址可能仍是网关式")
         except Exception as exc:                   # noqa: BLE001
-            log("网关注册核对失败：%r" % (exc,))
+            log("入口改写异常：%r" % (exc,))
     else:
         set_state("failed", "安装失败", 0, err)
     return 0 if ok else 1
@@ -8550,6 +8633,10 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div id="plMsg"></div>
 
+  <h3 style="margin:18px 0 2px">已安装插件</h3>
+  <p class="hint">随包自带三个插件，<b>默认关闭、桌面不显示</b>；点「启用」才出现在电视桌面上，随时可以再关掉。</p>
+  <div id="plList"><div class="hint">读取中…</div></div>
+
   <h3 style="margin:18px 0 2px">首页布局</h3>
   <p class="hint">屏幕等分成 20 格：横 4 排、竖 5 列。按住卡片拖到想要的位置，松手就存；<b>不能重叠、不能越界</b>，插件占几格由插件自己声明。
   电视端 3 秒内跟随，不用重启。<br>
@@ -8560,8 +8647,6 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div id="lyGrid" class="ly-grid"><div class="hint" style="padding:12px">读取中…</div></div>
   <div id="lyMsg"></div>
-
-  <div id="plList" style="margin-top:14px"><div class="hint">读取中…</div></div>
 </div>
 
 <div class="card" data-tab="diag">
@@ -9235,17 +9320,23 @@ function plState(st){
     var sz=(p.size&&p.size.length===2)?(p.size[0]+'×'+p.size[1]):'1×1';
     // 宠物不占首页格子：别再显示「1×1 格」，不然面板看着像装了个坏磁贴
     var tile=(p.kind==='pet')?'桌面宠物 · 不占格':(sz+' 格 · '+p.layout);
+    // 内置插件不给「卸载」：源码在包里，卸载下次升级又会被补回来，只会让
+    // 面板和用户在「删了怎么又有了」上绕圈。要它不上桌面就「停用」。
+    var ops='<button class="ghost" data-pl="'+(p.enabled?'disable':'enable')+'" data-id="'+esc(p.id)+'">'+
+        (p.enabled?'停用':'启用')+'</button>';
+    if(!p.builtin){
+      ops+=' <button class="ghost" data-pl="uninstall" data-id="'+esc(p.id)+'">卸载</button>';
+    }
     html+='<tr style="border-top:1px solid #2a3242">'+
-      '<td><b>'+esc(p.name)+'</b><br><span class="hint">'+esc(p.desc||p.id)+'</span></td>'+
+      '<td><b>'+esc(p.name)+'</b>'+(p.builtin?' <span class="hint">内置</span>':'')+
+        '<br><span class="hint">'+esc(p.desc||p.id)+'</span></td>'+
       '<td>'+esc(p.version||'-')+'</td>'+
       '<td>'+esc(tile)+(p.has_pages?'<br><span class="hint">带页面</span>':'')+'</td>'+
-      '<td>'+(p.enabled?'已启用':'已停用')+'</td>'+
-      '<td><button class="ghost" data-pl="'+(p.enabled?'disable':'enable')+'" data-id="'+esc(p.id)+'">'+
-        (p.enabled?'停用':'启用')+'</button> '+
-        '<button class="ghost" data-pl="uninstall" data-id="'+esc(p.id)+'">卸载</button></td>'+
+      '<td>'+(p.enabled?'<span class="ok">已启用</span>':'<span class="hint">已关闭</span>')+'</td>'+
+      '<td>'+ops+'</td>'+
       '</tr>';
   });
-  html+='</table><p class="hint">停用=桌面不显示（数据保留）；卸载=删掉插件目录，数据默认保留。</p>';
+  html+='</table><p class="hint">停用=桌面不显示（数据保留）；卸载=删掉插件目录，数据默认保留。内置插件只能停用。</p>';
   box.innerHTML=html;
   var bs=box.querySelectorAll('button[data-pl]');
   for(var i=0;i<bs.length;i++){
@@ -9262,8 +9353,27 @@ function plState(st){
   }
 }
 function loadPlugins(){
-  fetch('/api/tv-plugins',{credentials:'same-origin'}).then(function(r){return r.json();})
-    .then(function(d){ plState(d); }).catch(function(){});
+  // 以前 catch 里什么都不做：接口一挂，列表就永远停在那句静态「读取中…」，
+  // 用户分不清是没插件还是坏了（真机反馈过）。现在超时/失败都给可见文案。
+  var box=$('plList');
+  var settled=false;
+  var timer=setTimeout(function(){
+    if(settled) return;
+    settled=true;
+    if(box) box.innerHTML='<div class="warn">插件列表读取超时（8 秒没响应），刷新页面重试；仍不行看面板日志</div>';
+  },8000);
+  fetch('/api/tv-plugins',{credentials:'same-origin'}).then(function(r){
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    return r.json();
+  }).then(function(d){
+    if(settled) return;
+    settled=true; clearTimeout(timer); plState(d);
+  }).catch(function(e){
+    if(settled) return;
+    settled=true; clearTimeout(timer);
+    if(box) box.innerHTML='<div class="warn">插件列表读取失败：'+
+      esc((e&&e.message)?e.message:e)+'</div>';
+  });
 }
 if($('plUpload')){
   $('plUpload').onclick=function(){
@@ -9287,6 +9397,7 @@ if($('plUpload')){
 var LAYOUT=null;
 function lyRender(st){
   var box=$('lyGrid'); if(!box) return;
+  box.setAttribute('data-rendered','1');
   LAYOUT=st||null;
   if(!st||!st.ok){
     box.innerHTML='<div class="hint" style="padding:12px">'+(st&&st.error?esc(st.error):'布局不可用')+'</div>';
@@ -9364,10 +9475,49 @@ function lyDrag(ev,tile,it,cols,rows){
   tile.addEventListener('pointercancel',onUp);
 }
 function loadLayout(){
-  fetch('/api/tv-layout',{credentials:'same-origin'}).then(function(r){return r.json();})
-    .then(lyRender).catch(function(){});
+  // 首次装机时面板可能先于应用清单就绪：/api/tv-layout 会老实回
+  // {ok:true, items:[]}，既没 error 也没异常，所以以前既不重试也不报错——
+  // 网格永远是 20 个空格子，用户以为「首页布局卡在读取中」（真机反馈过）。
+  // 现在空数据也退避重试，最多 5 次；仍空就给明确文案，不再装作正常。
+  var settled=false, tries=0, MAX=5;
+  var timer=setTimeout(function(){
+    if(settled) return;
+    settled=true;
+    lyRender({ok:false,error:'布局读取超时（8 秒没响应），请刷新页面；仍不行就看面板日志'});
+  },8000);
+  function done(st){ settled=true; clearTimeout(timer); lyRender(st); }
+  function again(delay){
+    if(settled) return;
+    setTimeout(function(){ if(!settled) attempt(); }, delay);
+  }
+  function attempt(){
+    tries++;
+    fetch('/api/tv-layout',{credentials:'same-origin'}).then(function(r){
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      return r.json();
+    }).then(function(st){
+      if(settled) return;
+      if(st && st.ok && (st.items||[]).length){ done(st); return; }
+      if(tries<MAX){ again(300*tries); return; }
+      if(st && st.ok){
+        done({ok:true,cols:st.cols,rows:st.rows,items:st.items||[]});
+        msg('lyMsg','首页还是空的：应用清单没读到，点上面「恢复默认布局」重建一下',false);
+        return;
+      }
+      done({ok:false,error:(st&&st.error)?st.error:'布局不可用'});
+    }).catch(function(e){
+      if(settled) return;
+      if(tries<MAX){ again(300*tries); return; }
+      done({ok:false,error:'布局读取失败：'+((e&&e.message)?e.message:e)});
+    });
+  }
+  attempt();
 }
 loadLayout();
+// 插件列表以前只在「启用/停用/上传插件之后」才拉一次，页面首次加载根本不调它，
+// 于是 #plList 里那句静态占位「读取中…」永远是它自己的最后一句——接口明明
+// 3 毫秒就回了 {ok:true,plugins:[]}，用户看到的却是一行转不完的字。
+loadPlugins();
 
 loadLive();
 loadVoice();
@@ -9812,7 +9962,19 @@ if($('tvLogin')){
 loadMediaTv();
 
 loadConf();refresh();setInterval(refresh,2000);
-</script></body></html>"""
+</script><script>
+/* 「首页布局」兜底：主脚本只要有一行在 loadLayout() 之前抛错，lyGrid 就会
+   永远停在静态占位「读取中…」，用户什么也看不到（真机反馈过）。这段独立
+   执行，9 秒后没渲染出内容就换成可操作提示。 */
+setTimeout(function(){
+  var b=document.getElementById('lyGrid');
+  if(!b||b.getAttribute('data-rendered')==='1') return;
+  b.innerHTML='<div class="hint" style="padding:12px">布局没加载出来：'
+    +'页面脚本可能报错了。刷新一次；仍不行就按 F12 看 Console 第一行红字，'
+    +'把那条发我。</div>';
+},9000);
+</script>
+</body></html>"""
 
 # 空密码 + 非内网来源时的落地页。这里不能给登录表单：面板根本没有密码可对，
 # 表单提交也只会跳回本页，用户会卡在死循环里，所以直接说清原因和两条出路。
@@ -10263,12 +10425,19 @@ class Handler(BaseHTTPRequestHandler):
             # 审计 v2 F-19D：面板没有浏览器侧的第二道防线——任何 HTML 页面
             # （包括被网关代理出来的第三方页）都能把它嵌进 iframe 做点击劫持，
             # 页面里的 <base>/插件也完全不受限。这里只加「不改变现有页面行为」
-            # 的那几条：frame-ancestors 限同源（网关代理是同源，不会打断应用
-            # 中心 iframe）、禁 base 改写、禁插件。script-src 不动，面板本身
-            # 就靠内联脚本，收紧会直接打不开。
+            # 的那几条：禁 base 改写、禁插件、表单限同源。script-src 不动，
+            # 面板本身就靠内联脚本，收紧会直接打不开。
+            #
+            # frame-ancestors 必须放开（2.7.52）：F-19D 当时是按「走飞牛统一
+            # 网关、面板挂在 /app/<app> 子路径」写的 'self'——那种情况下应用
+            # 中心的 iframe 是同源。但 2.7.50 起入口改成裸端口
+            # http://<host>:18620/，飞牛桌面从 5666 嵌过来就是跨源（端口不同），
+            # 'self' 会把整个页面拦掉，浏览器只报「<host> 拒绝了我们的连接
+            # 请求」，看起来像端口不通，查半天其实是 CSP 不让渲染。
+            # 这里放开到任意 http/https 源，其余三条保持不变。
             self.send_header(
                 "Content-Security-Policy",
-                "frame-ancestors 'self'; base-uri 'none'; "
+                "frame-ancestors 'self' http: https:; base-uri 'none'; "
                 "object-src 'none'; form-action 'self'")
             self.end_headers()
             self.wfile.write(body)
@@ -10531,7 +10700,26 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/tv-layout":
-            self._json(_layout_state())
+            # 算不出来也必须回 JSON：前端拿不到 JSON 就永远停在「读取中…」
+            # （catch 里以前是空的，真机上就是一直转圈、看不到任何原因）。
+            try:
+                self._json(_layout_state())
+            except Exception as exc:                 # noqa: BLE001
+                log("布局读取失败：%r" % (exc,))
+                self._json({"ok": False, "items": [], "holes": [],
+                            "error": "布局读取失败：%s" % (exc,)})
+            return
+
+        if path == "/api/entry-diag":
+            # 只读诊断：这条应用在两个库里的真实入口 + 最近几条入口日志。
+            # 点开只有「拒绝连接 / invalid token」时，先看这里，别猜。
+            logs = []
+            try:
+                with open(LOG_PATH, encoding="utf-8", errors="replace") as fh:
+                    logs = [ln.rstrip() for ln in fh if "入口" in ln][-8:]
+            except OSError:
+                pass
+            self._json({"ok": True, "rows": _entry_rows(), "log": logs})
             return
 
         if path == "/api/login-diag":
@@ -11319,6 +11507,11 @@ class Handler(BaseHTTPRequestHandler):
                     log("插件重载同步失败：" + repr(exc))
                 self._json({"ok": True, "state": _plugins_state()})
                 return
+            if action == "uninstall" and pid in BUILTIN_PLUGIN_IDS:
+                # 源码在包里，卸载下次升级就被补回来。前端已不显示按钮，
+                # 这里再挡一道，免得写脚本的人自己撞上「删不掉」的怪现象。
+                self._json({"ok": False, "error": "%s 是内置插件，只能停用，不能卸载" % pid}, 400)
+                return
             rc, out = _plugin_cli(action, pid)
             log("插件 %s %s：rc=%s %s" % (action, pid, rc, out[-200:]))
             if rc != 0:
@@ -11685,6 +11878,15 @@ def _layout_state():
         return {"ok": False, "error": "网格模块未加载：%s"
                 % (HOME_GRID_IMPORT_ERROR or "未知"), "items": []}
     conf = _tv_conf_load()
+    if not conf.get("apps"):
+        # 清单还没生成就读：面板一打开就拿到空表，网格画成 20 个空格子，
+        # 用户以为「首页布局卡住了」（真机反馈过）。安装步骤要到第 16 步才
+        # 写清单，而这之前面板早就被动过了。这里按需补一次默认清单。
+        try:
+            ensure_tv_apps_conf()
+        except Exception as exc:                     # noqa: BLE001
+            log("面板补默认应用清单失败：%r" % (exc,))
+        conf = _tv_conf_load()
     catalog = _layout_catalog(conf)
     home = _layout_home(conf, catalog)
     placed, holes = home_grid.plan_home_grid(home, catalog)
@@ -11816,6 +12018,74 @@ def _layout_move(key, pos):
     return True, ""
 
 
+# 随包自带的内置插件：源码在 app/server/builtin-plugins/（打包时从
+# plugins/examples/ 拷进来），安装时扫一遍、缺哪个补哪个，装进注册表但
+# enabled=False——桌面默认不显示，用户在面板「插件」页点「启用」才上桌面。
+BUILTIN_PLUGIN_IDS = ("weather", "sysmon", "pet_douya")
+
+
+def builtin_plugins_dir():
+    return os.path.join(APPDEST, "server", "builtin-plugins")
+
+
+def ensure_builtin_plugins():
+    """把随包内置插件补进注册表（幂等，默认不启用）。
+
+    只补注册表里没有的 id：用户已经启用的保持启用，用户改过的版本也不覆盖，
+    否则每次升级都会把用户的选择抹回「关闭」。
+    """
+    if tv_plugin is None:
+        return 0
+    root = builtin_plugins_dir()
+    if not os.path.isdir(root):
+        log("内置插件目录不存在，跳过：%s" % root)
+        return 0
+    try:
+        reg = tv_plugin.load_registry()
+    except Exception as exc:                        # noqa: BLE001
+        log("内置插件读注册表失败：%r" % (exc,))
+        return 0
+    have = set((reg.get("plugins") or {}).keys())
+    added = 0
+    for pid in BUILTIN_PLUGIN_IDS:
+        src = os.path.join(root, pid + ".py")
+        if not os.path.isfile(src):
+            log("内置插件源码缺失：%s" % src)
+            continue
+        try:
+            with open(src, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:                      # noqa: BLE001
+            log("内置插件源码读不出来 %s：%r" % (pid, exc))
+            continue
+        if pid in have:
+            # 已登记过：包里这版更新就换上，开关和位置都跟着用户走。
+            # 以前这里直接跳过，于是包里改的默认参数（豆芽 360→720 之类）
+            # 升级完一点没变，看着像"新版本根本没改"。
+            try:
+                got = tv_plugin.refresh_builtin(text)
+            except Exception as exc:                # noqa: BLE001
+                log("内置插件刷新失败 %s：%r" % (pid, exc))
+                continue
+            if got:
+                added += 1
+                log("内置插件已更新到包内版本：%s %s（启用状态保持 %s）"
+                    % (got["manifest"].get("name") or pid,
+                       got["manifest"].get("version") or "",
+                       "开" if got["entry"].get("enabled") else "关"))
+            continue
+        try:
+            got, _dir = tv_plugin.install_source(text, enabled=False)
+            if got:
+                added += 1
+                log("内置插件已装（默认关闭）：%s %s"
+                    % (got["manifest"].get("name") or pid,
+                       got["manifest"].get("version") or ""))
+        except Exception as exc:                    # noqa: BLE001
+            log("内置插件安装失败 %s：%r" % (pid, exc))
+    return added
+
+
 def _plugins_state():
     """插件列表。只用注册表里已有的信息，不启动任何插件进程。"""
     if tv_plugin is None:
@@ -11847,6 +12117,7 @@ def _plugins_state():
             "dir": ent.get("dir") or "",
             "kind": tv_plugin.manifest_kind(man),
             "pet": man.get("pet") or None,
+            "builtin": pid in BUILTIN_PLUGIN_IDS,
             "has_tile": bool(man.get("tile")) and tv_plugin.manifest_kind(man) == "tile",
             "has_pages": bool(man.get("pages")),
             "installed_at": ent.get("installed_at") or "",
@@ -12029,6 +12300,8 @@ def _sync_new_apps_into_conf_unlocked():
         origin_fixed = ensure_entry_origins(apps)
     except Exception:
         origin_fixed = 0
+    # 这里刻意**不补**默认项：补只在安装/升级入口（ensure_tv_apps_conf）做一次。
+    # 每分钟的 sync 也补的话，用户在面板里删掉的应用下一分钟就自己回来了。
     if home_changed or fixed_icons or origin_fixed or webconfig_fixed:
         _tv_apps_write(home, apps)
         if fixed_icons:
@@ -12422,63 +12695,121 @@ def build_parser():
     return ap
 
 
-def _gateway_selfheal(delay=15):
-    """把统一网关的两个表修成 socket 式（后台延迟执行，幂等）。
+PORT_ENTRY_SQL = (
+    ("appcenter",
+     "UPDATE app_service SET url='http://${host}:18620/',"
+     " default_url='http://${host}:18620/',"
+     " gateway_socket='', gateway_prefix=''"
+     " WHERE service_name='fnos-desktop.Application';"),
+    # entry.url 是 varchar(1024)，不是 jsonb：2.7.50 这里带了 ::jsonb 强转，
+    # 整条 UPDATE 直接被 PostgreSQL 拒（column "url" is of type character
+    # varying but expression is of type jsonb）——app_service 那条改了，
+    # entry 这条没改，于是全新安装的机器点桌面图标还走网关式入口，只有
+    # 等到 app-center 自己重启应用、按 app_service 重写 entry 才自愈。
+    ("trim_sac",
+     "UPDATE entry SET state='running', gateway_socket='', gateway_prefix='',"
+     " url='{\"protocol\":\"http\",\"port\":\"18620\",\"path\":\"/\"}'"
+     " WHERE service_name='fnos-desktop.Application';"),
+)
 
-    应用中心每次安装/升级/重扫都会把 appcenter.app_service 与 trim_sac.entry
-    重建回「端口式」：gateway_socket 清空、url 变成 http://host:18620/，
-    网关 trim_http_cgi 于是对 /app/fnos-desktop/ 一律 403。而局域网 18620
-    照样通，看上去只是「外网坏了」，极难发现。
-    cmd/install_callback、cmd/upgrade_callback 里都写过一次，但应用中心在那
-    之后还会再写一遍收尾（实测升级完 callback 明明成功，两分钟后库里又变回
-    端口式）。只能由活着的面板兜底：延迟 15 秒，排在应用中心收尾之后。
+# 读回用（诊断）：把两个库里这条应用的实际入口原样取出来。
+ENTRY_READ_SQL = (
+    ("appcenter",
+     "SELECT coalesce(url,'(null)')||' | gw='||coalesce(gateway_socket,'(null)')"
+     "||' | pfx='||coalesce(gateway_prefix,'(null)')"
+     " FROM app_service WHERE service_name='fnos-desktop.Application';"),
+    ("trim_sac",
+     "SELECT coalesce(state,'(null)')||' | '||coalesce(url,'(null)')"
+     "||' | gw='||coalesce(gateway_socket,'(null)')"
+     " FROM entry WHERE service_name='fnos-desktop.Application';"),
+)
+
+
+def _entry_rows():
+    """把两库的入口行读回来（只读，用于日志与诊断接口）。"""
+    import shlex
+    import subprocess
+    out = {}
+    for db, sql in ENTRY_READ_SQL:
+        try:
+            r = subprocess.run(
+                ["su", "-", "postgres", "-c",
+                 "psql -d %s -Atc %s" % (db, shlex.quote(sql))],
+                timeout=20, capture_output=True, text=True, check=False,
+            )
+            out[db] = (r.stdout or "").strip() or "(无此行)"
+        except Exception as exc:                   # noqa: BLE001
+            out[db] = "ERR %r" % (exc,)
+    return out
+
+
+def _apply_port_entry():
+    """把两个库的入口改成「裸端口 + 明文 http」（和 fn-music-tv 同款）。
+
+    app_service.url = http://${host}:18620/、gateway_* 清空；
+    entry.url = {"protocol":"http","port":"18620","path":"/"}。
+    飞牛客户端读到的就是 protocol=http + port=18620，拼出来
+    http://<NAS>:18620/，不碰 TLS，自签证书也就拦不到它。
+
+    反过来说：只要入口是网关式（scheme 留空、path=/app/fnos-desktop/），
+    客户端就拿主界面的 https 去补，NAS 的自签证书不被信任，点开应用只会
+    显示「<主机> 拒绝连接」—— 2.7.48/2.7.49 两次翻车的根因就在这里。
     """
     import subprocess
     import tempfile
+
+    ok = True
+    for db, sql in PORT_ENTRY_SQL:
+        path = None
+        try:
+            fd, path = tempfile.mkstemp(prefix="gwfix-", suffix=".sql")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(sql + "\n")
+            os.chmod(path, 0o644)              # postgres 用户要读得到
+            rc = subprocess.run(
+                ["su", "-", "postgres", "-c",
+                 "psql -d %s -q -v ON_ERROR_STOP=1 -f %s" % (db, path)],
+                timeout=30, capture_output=True, check=False,
+            ).returncode
+            ok = ok and rc == 0
+        except Exception:                      # noqa: BLE001
+            ok = False
+        finally:
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+    # 写完读回：日志里直接留证据（哪库改成了什么），排障不用再猜。
+    try:
+        rows = _entry_rows()
+        log("入口读回：app_service=%s ｜ entry=%s"
+            % (rows.get("appcenter"), rows.get("trim_sac")))
+    except Exception:                          # noqa: BLE001
+        pass
+    return ok
+
+
+def _gateway_selfheal(delay=15):
+    """启动期兜底：把入口修成端口式（后台延迟执行，幂等）。
+
+    应用中心每次安装/升级/重扫都会重建 app_service 那一行，install_callback
+    写完之后它还会再写一遍收尾，所以只能由活着的面板兜底：延迟 15 秒，
+    排在应用中心收尾之后。
+
+    实测教训：2.7.49 这个线程写的还是网关式，于是 cmd/gateway_fix.sh 刚改
+    成的 http://host:18620/ 在 15 秒后又被它改回去，白折腾一轮。现在两处
+    用同一套 SQL（PORT_ENTRY_SQL），谁最后写都是端口式。
+    """
     import threading
     import time
 
     def run():
         time.sleep(delay)
-        sock = os.path.join(APPDEST, "app.sock")
-        jobs = (
-            ("appcenter",
-             "UPDATE app_service SET url='://${host}/app/fnos-desktop/',"
-             " default_url='://${host}/app/fnos-desktop/',"
-             " gateway_socket='%s', gateway_prefix='/app/fnos-desktop'"
-             " WHERE service_name='fnos-desktop.Application';" % sock),
-            ("trim_sac",
-             "UPDATE entry SET state='running', gateway_socket='%s',"
-             " gateway_prefix='/app/fnos-desktop',"
-             " url='{\"path\":\"/app/fnos-desktop/\"}'::jsonb"
-             " WHERE service_name='fnos-desktop.Application';" % sock),
-        )
-        for db, sql in jobs:
-            path = None
-            try:
-                fd, path = tempfile.mkstemp(prefix="gwfix-", suffix=".sql")
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(sql + "\n")
-                os.chmod(path, 0o644)          # postgres 用户要读得到
-                subprocess.run(
-                    ["su", "-", "postgres", "-c",
-                     "psql -d %s -q -v ON_ERROR_STOP=1 -f %s" % (db, path)],
-                    timeout=30, capture_output=True, check=False,
-                )
-            except Exception:                  # noqa: BLE001
-                pass
-            finally:
-                if path:
-                    try:
-                        os.unlink(path)
-                    except OSError:
-                        pass
-        # 改完库还得让网关真的重新读一遍：这一步以前没做，库是对的、网关里
-        # 却还是空的，手机点开照样 Not Found。
-        try:
-            ensure_gateway_upstream(settle=12, tries=1)
-        except Exception as exc:               # noqa: BLE001
-            log("启动期网关核对失败：%r" % (exc,))
+        if _apply_port_entry():
+            log("入口已修正为明文端口 http://<host>:18620/")
+        else:
+            log("入口修正失败：应用中心里的地址可能仍是网关式")
 
     threading.Thread(target=run, name="gateway-selfheal", daemon=True).start()
 

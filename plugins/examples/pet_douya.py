@@ -17,14 +17,14 @@ import time
 PLUGIN = {
     "id": "pet_douya",
     "name": "桌面豆芽",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "kind": "pet",
     "desc": "Q 版女孩「豆芽」：有点懒、话不多，被问才认真答；骨骼动画，60fps",
     "author": "laomi",
     "pet": {
         "engine": "rig",
         "assets": "pet_douya",
-        "size": 360,
+        "size": 720,
         "fps": 60,
         "speed": 260,
         "say": "bubble",

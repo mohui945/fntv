@@ -30,10 +30,51 @@ _FONT = {
     "accent": (0.108, False, "#4aa3ff"),
     "warn": (0.108, False, "#ffb020"),
 }
+# 卡片底色就是最初那版：普通 10% 白（26/255），焦点 66/255。别改这两个数——
+# 这是作者定的观感。半透明控件的老毛病是 paintEvent 不清底会把上一帧的字留在
+# 下面（2.7.65 因此把卡片改成不透明深色，玻璃质感丢了，是错的）。现在不解这个
+# 矛盾，而是绕开它：卡片自己把壁纸裁一块铺满整块，再叠这层白——每帧全量重画，
+# 不可能累积，看上去跟"真的半透明"一模一样。
 CARD_BG = QColor(255, 255, 255, 26)
 CARD_BG_FOCUS = QColor(255, 255, 255, 66)
 CARD_BORDER = QColor(74, 163, 255)
 _IMG_CACHE = {}
+
+# 页面壁纸缓存：键是 (宽, 高)，与 apply_tv_background 同一画法（按宽铺满 16:9、
+# 垂直居中、四周 #141518 兜底）。所有卡片共享一张，不会每块各缩一次 4K 图。
+_PAGE_BG = {"key": None, "pix": None}
+_TV_ASSETS = os.environ.get("FNOS_TV_ASSETS") or "/usr/local/share/fnos-tv/assets"
+
+
+def page_background(w, h):
+    """铺满 w×h 的壁纸位图；拿不到图时返回空 QPixmap。"""
+    key = (int(w), int(h))
+    if key[0] <= 0 or key[1] <= 0:
+        return QPixmap()
+    if _PAGE_BG["key"] == key and _PAGE_BG["pix"] is not None:
+        return _PAGE_BG["pix"]
+    canvas = QPixmap(key[0], key[1])
+    canvas.fill(QColor("#141518"))
+    path = os.path.join(_TV_ASSETS, "bg.jpg")
+    if os.path.exists(path):
+        src = QPixmap(path)
+        if not src.isNull():
+            draw_h = max(1, int(key[0] * 9 / 16))
+            y = (key[1] - draw_h) // 2
+            scaled = src.scaled(
+                key[0], draw_h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
+            pnt = QPainter(canvas)
+            pnt.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            pnt.drawPixmap(0, y, scaled)
+            pnt.end()
+            _PAGE_BG["key"] = key
+            _PAGE_BG["pix"] = canvas
+            return canvas
+    _PAGE_BG["key"] = key
+    _PAGE_BG["pix"] = canvas
+    return canvas
 
 
 def _pixmap_for(path):
@@ -508,6 +549,8 @@ class PluginTile(QWidget):
         self._err = ""
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        # 卡片是实心色，自己负责整块重画：不透明 + 先铺底色，旧帧不会留下。
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         man = {}
         try:
             ent = (host.workers.get(self.pid).entry if host else None) or {}
@@ -551,12 +594,26 @@ class PluginTile(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        # 1) 先铺自己那一块的壁纸：整块（含圆角外）都画满，等于把"透明"手工做出来。
+        #    不这么做就得靠半透明控件 + 不清底，那样每帧累积，文字会叠。
+        page = self.parentWidget()
+        bg = QPixmap()
+        if page is not None:
+            bg = page_background(page.width(), page.height())
+        if not bg.isNull():
+            off = self.mapTo(page, self.rect().topLeft())
+            painter.drawPixmap(self.rect(), bg,
+                               QRect(off.x(), off.y(), self.width(), self.height()))
+        else:
+            painter.fillRect(self.rect(), QColor("#141518"))
+        # 2) 圆角里叠玻璃：薄纱压一层保证白字可读，再叠 10% 白提亮。
         card = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         r = self.radius
         focused = self.hasFocus()
+        path = QPainterPath()
+        path.addRoundedRect(card, r, r)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(CARD_BG_FOCUS if focused else CARD_BG)
-        painter.drawRoundedRect(card, r, r)
+        painter.fillPath(path, CARD_BG_FOCUS if focused else CARD_BG)
 
         pad = card_rect_pad(self.unit)
         inner = card.adjusted(pad, pad, -pad, -pad)

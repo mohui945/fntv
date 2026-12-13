@@ -211,6 +211,22 @@ def find_track(query, max_pages=400):
 
     api.relogin = relogin
     provider = MusicProvider(api)
+    # 音乐 TV 1.1.20 起维护一份本地曲名索引（7540 首内存里查 1~2 毫秒，落在
+    # ~/.config/fn-music-tv/voice_index.json）。有索引就先查索引，冷启动这一步
+    # 不用再分页扫全库——以前每次冷启动都 12 线程扫 151 页、5~20 秒，桌面那边
+    # 的超时全靠 30 秒硬撑。索引不存在（老版本应用 / 第一次用）才走下面的扫库。
+    try:
+        from core.trackindex import TrackIndex
+        index = TrackIndex(provider)
+        if index.ready():
+            hit, compared = index.search(query)
+            if hit is not None:
+                print("[music-voice] 本地索引命中（%d 首，毫秒级）" % compared, flush=True)
+                return hit, compared
+            # 索引可能是几分钟前的：没命中再扫一遍真库，别把新加的歌判成没有
+            print("[music-voice] 本地索引没命中（%d 首），扫库复核" % compared, flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print("[music-voice] 本地索引不可用，退回扫库：%r" % (exc,), flush=True)
     first = provider.all_tracks(1, 50)
     first_items = list(getattr(first, "items", []) or [])
     total = int(getattr(first, "total", 0) or len(first_items))
@@ -251,6 +267,9 @@ def _serve_ctl(apply_track, start_roam=None, show_page=None):
     from PyQt6.QtCore import QTimer
 
     todo = _queue.Queue()
+    # 扫全库很重（7540 首、12 并发页），两个搜索叠在一起只会互相拖慢：
+    # 串起来排队，但别挡住 ping / page / roam 这些毫秒级请求。
+    search_lock = threading.Lock()
 
     if os.path.exists(CTL_PATH):
         try:
@@ -259,7 +278,7 @@ def _serve_ctl(apply_track, start_roam=None, show_page=None):
             pass
     srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
     srv.bind(CTL_PATH)
-    srv.listen(4)
+    srv.listen(8)
 
     def reply(conn, ok, title="", reason=""):
         body = json.dumps({"ok": ok, "title": title, "reason": reason},
@@ -269,61 +288,87 @@ def _serve_ctl(apply_track, start_roam=None, show_page=None):
         except OSError:
             pass
 
+    def handle(conn):
+        """一条连接一个线程。
+
+        以前 accept 和「扫全库找歌」挤在同一个线程里：一次搜索十几二十秒，
+        期间所有「再放一首」都躺在 backlog 里没人 accept；再来一个只连不发
+        （或发一半就断）的客户端，控制口就永久焊死。12-13 早上两句语音正是
+        这么挂的：桌面把歌名推进来，等到 3 秒超时，屏幕写「发不进去：
+        TimeoutError」，而请求那一行还在 socket 里没人读。
+        """
+        with conn:
+            conn.settimeout(6.0)
+            buf = b""
+            try:
+                while not buf.endswith(b"\n"):
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+            except _socket.timeout:
+                print("[music-voice] ctl 半开连接（6 秒没发完），断开", flush=True)
+                reply(conn, False, reason="请求没收全（6 秒超时）")
+                return
+            except OSError:
+                return
+            try:
+                req = json.loads(buf.decode("utf-8", "replace") or "{}")
+            except ValueError:
+                reply(conn, False, reason="请求看不懂")
+                return
+            if not isinstance(req, dict):
+                reply(conn, False, reason="请求看不懂")
+                return
+            if req.get("ping"):
+                # 桌面巡检用（拉起后 20 秒还没开播就重开一次）：只回 pong，
+                # 不碰播放队列，也不去扫库。
+                reply(conn, True, title="pong")
+                return
+            if req.get("page"):
+                name = str(req.get("page") or "")
+                if show_page is None or name not in PAGES:
+                    reply(conn, False, reason="不认识的页面")
+                    return
+                # 「播放我收藏的歌」：开页和开播是两件事，一起交过去
+                todo.put(("page", name, bool(req.get("play"))))
+                reply(conn, True, title=PAGES[name]["title"])
+                return
+            if req.get("roam"):
+                if start_roam is None:
+                    reply(conn, False, reason="这个版本不支持漫游")
+                    return
+                todo.put("roam")
+                reply(conn, True, title="随机漫游")
+                return
+            q = str(req.get("query") or "").strip()
+            if not q:
+                reply(conn, False, reason="没说歌名")
+                return
+            try:
+                with search_lock:
+                    track, scanned = find_track(q)
+            except Exception as exc:              # noqa: BLE001
+                print("[music-voice] ctl search failed: %r" % (exc,), flush=True)
+                reply(conn, False, reason="音乐库没连上")
+                return
+            if track is None:
+                reply(conn, False, reason="没找到「%s」" % q)
+                return
+            print("[music-voice] ctl -> %s - %s (scanned %d)"
+                  % (getattr(track, "title", ""),
+                     getattr(track, "artist_name", ""), scanned), flush=True)
+            todo.put(track)
+            reply(conn, True, title=getattr(track, "title", ""))
+
     def loop():
         while True:
             try:
                 conn, _ = srv.accept()
             except OSError:
                 return
-            with conn:
-                buf = b""
-                try:
-                    while not buf.endswith(b"\n"):
-                        chunk = conn.recv(4096)
-                        if not chunk:
-                            break
-                        buf += chunk
-                except OSError:
-                    continue
-                try:
-                    req = json.loads(buf.decode("utf-8", "replace") or "{}")
-                except ValueError:
-                    reply(conn, False, reason="请求看不懂")
-                    continue
-                if req.get("page"):
-                    name = str(req.get("page") or "")
-                    if show_page is None or name not in PAGES:
-                        reply(conn, False, reason="不认识的页面")
-                        continue
-                    # 「播放我收藏的歌」：开页和开播是两件事，一起交过去
-                    todo.put(("page", name, bool(req.get("play"))))
-                    reply(conn, True, title=PAGES[name]["title"])
-                    continue
-                if req.get("roam"):
-                    if start_roam is None:
-                        reply(conn, False, reason="这个版本不支持漫游")
-                        continue
-                    todo.put("roam")
-                    reply(conn, True, title="随机漫游")
-                    continue
-                q = str(req.get("query") or "").strip()
-                if not q:
-                    reply(conn, False, reason="没说歌名")
-                    continue
-                try:
-                    track, scanned = find_track(q)
-                except Exception as exc:              # noqa: BLE001
-                    print("[music-voice] ctl search failed: %r" % (exc,), flush=True)
-                    reply(conn, False, reason="音乐库没连上")
-                    continue
-                if track is None:
-                    reply(conn, False, reason="没找到「%s」" % q)
-                    continue
-                print("[music-voice] ctl -> %s - %s (scanned %d)"
-                      % (getattr(track, "title", ""),
-                         getattr(track, "artist_name", ""), scanned), flush=True)
-                todo.put(track)
-                reply(conn, True, title=getattr(track, "title", ""))
+            # 每条连接单独一个线程：一次扫库不挡住后面的切歌请求
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
 

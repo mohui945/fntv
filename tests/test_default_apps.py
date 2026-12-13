@@ -161,3 +161,70 @@ def test_manual_save_keeps_migration_flag(conf_env):
     panel.ensure_tv_apps_conf()               # 再启动一次：不能清掉百度网盘
     again = json.load(open(path, encoding="utf-8"))
     assert [a["name"] for a in again["apps"]] == ["影视TV", "百度网盘"]
+
+
+def test_default_apps_pinned_to_third_row():
+    """首装三个默认应用落在第三排：影视TV、相册、直播（用户 2026-12-12 定的）。"""
+    by = {a["name"]: a for a in panel.default_tv_app_entries()}
+    assert by["影视TV"]["pos"] == [0, 2]
+    assert by["相册"]["pos"] == [1, 2]
+    assert by["直播"]["pos"] == [2, 2]
+    # 三个都要在第一行第三排在视觉上连成一排，且互不重叠
+    xs = sorted(a["pos"][0] for a in by.values())
+    assert xs == [0, 1, 2]
+    assert {a["pos"][1] for a in by.values()} == {2}
+
+
+def test_default_apps_plan_lands_on_third_row():
+    """落位算法跑一遍：不能因为没 pos 就掉回第一排。"""
+    import tv_home_grid
+    d = panel.default_tv_apps()
+    placed, _holes = tv_home_grid.plan_home_grid(d["home"], d["apps"])
+    pos = {p["app"]["name"]: (p["x"], p["y"]) for p in placed}
+    assert pos == {"影视TV": (0, 2), "相册": (1, 2), "直播": (2, 2)}
+    assert all(p["pinned"] for p in placed), "默认项应该是钉住的"
+
+
+def test_apply_default_positions_backfills_old_conf(conf_env):
+    """老清单（三个默认项都没 pos）升级后补成第三排，用户拖过的不动。"""
+    path, logs = conf_env
+    old = {
+        "schema": panel.TV_APPS_SCHEMA, "slim_migrated": True,
+        "nas_url": "", "hwaccel": True,
+        "home": ["影视TV", "直播", "相册", "百度网盘"],
+        "apps": [
+            {"name": "影视TV", "type": "native", "cmd": "/tmp/a"},
+            {"name": "直播", "type": "native", "cmd": "/tmp/b"},
+            {"name": "相册", "url": "http://127.0.0.1:8766/"},
+            {"name": "百度网盘", "url": "{nas}/app-baidu-netdisk", "pos": [4, 0]},
+        ],
+    }
+    path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+
+    assert panel.apply_default_positions() == 3
+
+    after = json.load(open(path, encoding="utf-8"))
+    by = {a["name"]: a for a in after["apps"]}
+    assert by["影视TV"]["pos"] == [0, 2]
+    assert by["相册"]["pos"] == [1, 2]
+    assert by["直播"]["pos"] == [2, 2]
+    assert by["百度网盘"]["pos"] == [4, 0], "用户自己钉的位置不许改"
+
+    # 幂等：再跑一次一条都不补，也不再写盘
+    assert panel.apply_default_positions() == 0
+    assert any("默认应用补排位" in m for m in logs)
+
+
+def test_apply_default_positions_skips_untouched_user_apps(conf_env):
+    """用户自己加的应用没 pos，也绝不替他钉。"""
+    path, _logs = conf_env
+    panel.ensure_tv_apps_conf()
+    data = json.load(open(path, encoding="utf-8"))
+    data["apps"].append({"name": "某站点", "url": "http://example.com/"})
+    data["home"].append("某站点")
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    panel.apply_default_positions()
+    after = json.load(open(path, encoding="utf-8"))
+    by = {a["name"]: a for a in after["apps"]}
+    assert "pos" not in by["某站点"]

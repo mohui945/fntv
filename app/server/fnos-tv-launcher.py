@@ -350,12 +350,13 @@ WIDESCREEN_MODES = ["1920x1080", "1600x900", "1280x720"]
 # 一个窗口、一套菜单。8765 后端仍保留（原生版自己拉起，用来拉 m3u 频道表）。
 DEFAULT_APPS = [
     {"name": "影视TV", "type": "native", "cmd": "/usr/local/bin/fnos-tv-media-run",
-     "icon": "media.png"},
+     "icon": "media.png", "pos": [0, 2]},
     # 网页版「影视」（{nas}/v/）1.11.31 起退役：影视TV 原生客户端接管点播。
     {"name": "直播", "type": "native", "cmd": "/usr/local/bin/fnos-tv-live-native",
-     "icon": "live.png"},
+     "icon": "live.png", "pos": [2, 2]},
     {"name": "音乐", "url": "{nas}/music/", "icon": "music.png"},
-    {"name": "相册", "url": "http://127.0.0.1:8766/", "icon": "photos.png"},
+    {"name": "相册", "url": "http://127.0.0.1:8766/", "icon": "photos.png",
+     "pos": [1, 2]},
     {"name": "光鸭云盘", "url": "http://127.0.0.1:8767/app/guangyapan-tv/",
      "icon": "guangya.png"},
     {"name": "文件管理", "url": "http://127.0.0.1:8768/", "icon": "files.png"},
@@ -376,7 +377,11 @@ def nas_app_installed(pkg):
 # 本地代理端口 -> 上游 fnOS 应用包。这些入口是我们自己的服务，但内容来自
 # 别的应用：上游没装时页面不是打不开，而是「打开没内容」或直接 502/503
 # （实测：上游应用没装时，代理端口会返回 503 或空页）。
-LOCAL_PROXY_DEPS = {8766: "trim.photos", 8767: "guangyapan-tv"}
+# 相册(8766) 的后端随本包部署（www/album -> /usr/local/bin/fnos-tv-album），
+# 不依赖 NAS 装没装「相册」应用。用户规格：NAS 没装相册，电视桌面上也要有
+# 相册这块磁贴，点进去由相册页给「无法读取相册」的提示。只有真正依赖应用中心
+# 上游包的光鸭(8767) 才登记依赖。
+LOCAL_PROXY_DEPS = {8767: "guangyapan-tv"}
 
 
 _PORT_OWNERS = {}
@@ -805,6 +810,56 @@ def _native_path_ok(path):
     if path.startswith(_NATIVE_ROOTS) or _NATIVE_VOL_RE.match(path):
         return True
     return False
+
+
+def _mpv_idle_active(pid):
+    """问 mpv 的 IPC：现在是不是 idle。
+
+    返回 True=没有文件在播（idle），False=正在播，None=问不到。
+    音乐tv 把 IPC 开在 /tmp/fn-music-tv-mpv-<应用pid>.sock（它的 tmp/mpv.conf
+    里写死了 pid 展开），所以这里只要应用自己的 pid。
+    """
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid <= 0:
+        return None
+    path = "/tmp/fn-music-tv-mpv-%d.sock" % pid
+    if not os.path.exists(path):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect(path)
+        s.sendall(json.dumps({"command": ["get_property", "idle-active"],
+                              "request_id": 1}).encode() + b"\n")
+        buf = b""
+        while len(buf) < 8192:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            if b"\n" in buf:
+                break
+        for line in buf.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and "data" in obj:
+                return bool(obj.get("data"))
+        return None
+    except OSError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
 
 
 def _native_argv(cmd):
@@ -5376,6 +5431,29 @@ class MainWindow(QMainWindow):
         if home.height() > 480:
             pet.configure(size=cfg.get("size", 200), fps=cfg.get("fps", 8),
                           speed=cfg.get("speed", 240), height_ref=home.height())
+        # 首页重建/换宠物之后，首页下可能还挂着一只"前世的自己"：几何按旧父高
+        # 算的（4K 上放大好几倍）、内容停在最后一帧，肉眼就是一块灰白的人影压在
+        # 磁贴前面，焦点走来走去也不擦（它不是磁贴，没人让它重绘）。挂新的之前
+        # 先把不是自己的宠物实例清掉，从源头保证首页只有一只宠物。
+        try:
+            pets_cls = []
+            if pet_rig_mod is not None:
+                pets_cls.append(pet_rig_mod.RigPetLayer)
+            if plugin_pet_mod is not None:
+                pets_cls.append(plugin_pet_mod.PetLayer)
+            for child in home.findChildren(
+                    QWidget, "", Qt.FindChildOption.FindDirectChildrenOnly):
+                if child is pet or not pets_cls:
+                    continue
+                if not isinstance(child, tuple(pets_cls)):
+                    continue
+                print("[tv] 首页上还挂着一只旧宠物（%s），清掉"
+                      % type(child).__name__, flush=True)
+                child.hide()
+                child.setParent(None)
+                child.deleteLater()
+        except RuntimeError:
+            pass
         pet.attach(home)
         if pet.has_frames():
             pet.place(*self._pet_pos)
@@ -5519,7 +5597,27 @@ class MainWindow(QMainWindow):
         home = getattr(self, "home", None)
         if pet.parentWidget() is None and home is not None:
             pet.attach(home)
+            QTimer.singleShot(400, self._sync_pet_obstacles)
         pet.place(*self._pet_pos)
+
+    def _sync_pet_obstacles(self):
+        """把首页磁贴占的格子报给宠物，让她绕开走。"""
+        pet = getattr(self, "_pet", None)
+        if pet is None or not hasattr(pet, "set_obstacles"):
+            return
+        rects = []
+        for b in (getattr(self, "tile_btns", None) or []):
+            try:
+                if b.isVisible():
+                    r = b.geometry()
+                    rects.append((r.x(), r.y(), r.width(), r.height()))
+            except RuntimeError:             # 首页刚重建，控件已销毁
+                continue
+        try:
+            pet.set_obstacles(rects)
+        except RuntimeError:
+            pass
+            pass
 
     def _pet_apply_state(self, pid, params):
         msg = dict(params or {})
@@ -5608,6 +5706,9 @@ class MainWindow(QMainWindow):
         # 首页重建（换分辨率/改了清单）会把子控件全丢给新 home：宠物要重新
         # 挂一次，否则位置还指着已经 deleteLater 的旧首页，整只消失。
         self._pet_attach(home)
+        # 磁贴的真实矩形得等布局跑完才有，所以延后一拍把障碍物告诉宠物：
+        # 她只在这些格子以外走动，磁贴就不会被她那块不透明的舞台盖住。
+        QTimer.singleShot(400, self._sync_pet_obstacles)
 
     # ---- 应用列表页（6 列 + 分页：尺寸与条目数无关）
     def _build_listpage(self, conf):
@@ -7037,8 +7138,8 @@ class MainWindow(QMainWindow):
         self._guard_input(0.8, "拉起 %s" % (app.get("name") or "原生应用"))
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        proc.finished.connect(lambda *_: self._native_finished())
-        proc.errorOccurred.connect(lambda *_: self._native_finished())
+        proc.finished.connect(lambda *_, _p=proc: self._native_finished(_p))
+        proc.errorOccurred.connect(lambda *_, _p=proc: self._native_finished(_p))
         # 子进程的输出以前进了 QProcess 的管道就没人读：直播的 log()、Python 的
         # 异常栈、pactl 的报错，在 ~/.xsession-errors 里一行都看不到。结果是
         # 「按了没反应」时没有任何第一手证据（排查音量那次就吃了这个亏，只能靠
@@ -7060,6 +7161,76 @@ class MainWindow(QMainWindow):
         # 「指向已安装应用的绝对路径」，这里再兜一层：拆成 argv 直接 exec，
         # 清单里就算混进了 `;` `|` `$()` 也只是参数，不会变成 shell 语法。
         proc.start(argv[0], argv[1:])
+        # 语音点名放的歌：音乐tv 取数偶发卡死（进程活着、一帧不画、mpv 一直
+        # idle），拉起来就开始看得见的 20 秒巡检（看门狗自己重开的那次不算新单）
+        self._music_watchdog_arm(cmd, retry=bool(app.get("wd_retry")))
+
+    def _music_watchdog_arm(self, cmd, retry=False):
+        """给「语音播放音乐」上表：20 秒还没开播就杀掉重开一次。
+
+        音乐tv 不在本仓库（/usr/local/apps/@appcenter/fn-music-tv），它内部
+        find_track/prepare 卡在哪个 HTTP 请求上没法从这边根治，只能在桌面这侧
+        兜底：宁可重开一次，也不要留一个吃了指令却永远不出声的实例。
+        """
+        text = str(cmd or "")
+        if "fnos-tv-voice-music.py" not in text or "--query" not in text:
+            return
+        try:
+            if not retry:
+                # 只有「新的一句语音」才把重试次数清零；看门狗自己重开那次
+                # 要接着数，否则每 20 秒杀一次，永远停在「只重试一次」外面。
+                self._music_watchdog_tries = 0
+                self._music_watchdog_grace = False
+            if getattr(self, "_music_watchdog", None) is None:
+                self._music_watchdog = QTimer(self)
+                self._music_watchdog.setSingleShot(True)
+                self._music_watchdog.timeout.connect(self._music_watchdog_fire)
+            self._music_watchdog_cmd = text
+            self._music_watchdog.start(20000)
+            print("[voice] 音乐tv 看门狗上表：20 秒还没开播就杀掉重开%s"
+                  % ("（重开后的复查）" if retry else ""), flush=True)
+        except Exception as exc:                   # noqa: BLE001
+            print("[voice] 音乐tv 看门狗上表异常：%r" % (exc,), flush=True)
+
+    def _music_watchdog_fire(self):
+        proc = getattr(self, "_native_proc", None)
+        cmd = str(getattr(self, "_music_watchdog_cmd", "") or "")
+        if (proc is None or not cmd
+                or str(getattr(self, "_native_cmd", "") or "") != cmd):
+            # 已经退出或换了别的应用，没它的事了
+            return
+        try:
+            pid = int(proc.processId())
+        except (TypeError, ValueError, AttributeError):
+            pid = 0
+        state = _mpv_idle_active(pid)
+        if state is False:
+            print("[voice] 音乐tv 20 秒巡检：已经在播，不管它", flush=True)
+            return
+        tries = int(getattr(self, "_music_watchdog_tries", 0) or 0)
+        print("[voice] 音乐tv 20 秒巡检：idle-active=%s，试过 %d 次"
+              % (state, tries), flush=True)
+        if not getattr(self, "_music_watchdog_grace", False):
+            # 扫 7540 首要 5~20 秒，20 秒这一拍常常正好卡在「刚开始取数」上：
+            # 先给 10 秒宽限再判死，免得把马上要播的那个也杀了（真机复测里
+            # 重开出来的实例就被多杀过一次）。
+            self._music_watchdog_grace = True
+            self._music_watchdog.start(10000)
+            print("[voice] 音乐tv 20 秒还没开播，再给 10 秒（可能还在扫库）", flush=True)
+            return
+        self._music_watchdog_grace = False
+        if tries >= 1:
+            print("[voice] 音乐tv 重开一次还是不播，放弃", flush=True)
+            self._voice_mode = "error"
+            self._voice_show("音乐没放出来",
+                             "音乐tv 两次都没开始播，歌名可能没搜对",
+                             "按任意键关闭", "error")
+            self._voice_finish(2600, ok=False)
+            return
+        self._music_watchdog_tries = tries + 1
+        print("[voice] 音乐tv 30 秒还没开始播放，杀掉重开一次", flush=True)
+        self._voice_show("音乐没放出来", "正在重开音乐tv…", "请稍等", "think")
+        self._voice_launch_cmd(cmd, wd_retry=True)
 
     def _reap_orphan_mpv(self, where):
         """收掉应用退出后残留的 mpv；原生应用还在跑时不动它。"""
@@ -7086,11 +7257,30 @@ class MainWindow(QMainWindow):
         if text:
             print(text, flush=True)
 
-    def _native_finished(self):
-        proc = getattr(self, "_native_proc", None)
+    def _native_finished(self, proc=None):
+        cur = getattr(self, "_native_proc", None)
+        if proc is not None and proc is not cur:
+            # 迟到的退出信号（旧实例）：换应用、看门狗重开时都会有。以前这里
+            # 直接拿 self._native_proc 去收，旧进程的 finished 一到就误伤新进程：
+            # 把新 QProcess deleteLater 掉——QProcess 析构会顺手把还在跑的子进程
+            # 杀掉，于是「看门狗重开一次」重开出来的那个刚起就没了（真机日志：
+            # 重开后立刻「原生应用退出 code=0，回首页」+ Destroyed while running）。
+            print("[tv] 忽略过期退出信号（旧实例），当前应用不动", flush=True)
+            try:
+                proc.deleteLater()
+            except Exception:
+                pass
+            return
+        proc = cur
         if proc is None:
             return
         self._native_pump(proc)          # 退出前最后一段输出别丢
+        wd = getattr(self, "_music_watchdog", None)
+        if wd is not None:
+            try:
+                wd.stop()
+            except Exception:
+                pass
         code = proc.exitCode()
         self._native_proc = None
         self._native_cmd = ""
@@ -7524,14 +7714,24 @@ class MainWindow(QMainWindow):
             self._screen_blank_at = None
         print("[tv] 唤醒显示器（dpms=%s%s，空闲阈值 %ss）"
               % (state, dark, desktop_conf_screen_idle()), flush=True)
+        # 暗屏期间攒下的清单变更：醒来先建好，别在还黑着的位图上画第 N 代首页。
+        if getattr(self, "_conf_pending", False):
+            self._conf_pending = False
+            try:
+                self._apply_conf_live()
+                print("[tv] 醒屏补做应用清单更新（首页/全部应用已刷新）", flush=True)
+            except Exception as exc:
+                print("[tv] 醒屏补做清单更新失败：%r" % (exc,), flush=True)
         # HDMI 从 Off 回来要重新握手，显示器这几百毫秒里是黑的。立刻主动
         # 重绘一次，让画面恢复的第一帧就是完整内容，而不是等 Qt 下一次自然
         # 刷新 —— 那段空窗正是用户「以为没醒、继续按」的来源。
-        try:
-            self.update()
-            self.repaint()
-        except (AttributeError, RuntimeError):
-            pass
+        #
+        # 但"重绘窗口自己"不够：磁贴是子控件、壁纸是页面画的，暗屏期间的重建
+        # 已经在旧位图上叠了几代。所以立刻做一次整窗硬重绘，并在握手窗口的
+        # 末尾（400ms / 1500ms）再各补一次——这一段里的绘制有可能被 CRTC 丢掉。
+        self._force_full_repaint("唤醒")
+        for ms in (400, 1500):
+            QTimer.singleShot(ms, lambda: self._force_full_repaint("唤醒补绘"))
 
     def _screen_wake(self, where=""):
         """把显示器叫醒。亮着时只多读一次内核态，不写 X。
@@ -8868,6 +9068,30 @@ class MainWindow(QMainWindow):
                   flush=True)
             print("[tv] 自检：宠物钉在 %s" % st, flush=True)
             return {"ok": True, "t": "pet_state", "state": st}
+        if t == "pet_wear":
+            # 自检/后续插件用：{"wears":["scarf","phones","mug"]}，传 "all" 全戴、"none" 全摘
+            pet = getattr(self, "_pet", None)
+            rig = getattr(pet, "rig", None)
+            if rig is None or not getattr(rig, "wears", None):
+                return {"ok": False, "error": "宠物没有挂件资产"}
+            arg = req.get("wears")
+            if arg == "all":
+                rig.worn = set(rig.wears.keys())
+            elif arg == "none":
+                rig.worn = set()
+            elif isinstance(arg, (list, tuple)):
+                rig.worn = {str(x) for x in arg if str(x) in rig.wears}
+            else:
+                return {"ok": False, "error": "wears 只认 all/none/名字数组"}
+            try:
+                pet.invalidate_bg()
+                pet.update()
+            except Exception:          # noqa: BLE001
+                pass
+            print("[tv] 挂件：%s（可选 %s）"
+                  % (",".join(sorted(rig.worn)) or "无", ",".join(sorted(rig.wears))),
+                  flush=True)
+            return {"ok": True, "t": "pet_wear", "worn": sorted(rig.worn)}
         if t == "plugin_state":
             # 自检用：插件磁贴到底拿到 payload 没有（控制口仅本机可连）。
             tiles = []
@@ -10390,6 +10614,12 @@ class MainWindow(QMainWindow):
         if season > 0:
             payload["season"] = int(season)
         timeout = float(spec.get("timeout") or 3.0)
+        if q:
+            # 带关键词的搜索要先在应用里找一遍：音乐tv 没有搜索接口，只能
+            # 扫全库（真机 7540 首，12 线程并发 10~20 秒）。声明里的 3 秒是给
+            # 「写进播放队列」这种毫秒级接口的，拿它卡搜索必然超时——12-13
+            # 早上「播放音乐爱你」就是这么被 3 秒掐断的。
+            timeout = max(timeout, 20.0)
         if not os.path.isfile(VOICE_CALL_SCRIPT):
             # 老机器上没这个脚本：退回「换进程起」，至少这句指令不掉地上
             cmd = voice_registry.build_argv(spec, app, q, os.getuid())
@@ -10421,6 +10651,8 @@ class MainWindow(QMainWindow):
         self._voice_push_proc = proc          # 防回收：被 GC 就收不到 finished
         args = target + ["--payload", json.dumps(payload, ensure_ascii=False),
                          "--timeout", "%.1f" % min(timeout, 40.0)]
+        print("[voice] %s 落地 %r 最多等 %.1fs"
+              % (str(app.get("name") or ""), q, min(timeout, 40.0)), flush=True)
         proc.start(VOICE_CALL_SCRIPT, args)
 
     def _voice_call_done(self, app, spec, q, title, out, fallback=True,
@@ -10463,7 +10695,18 @@ class MainWindow(QMainWindow):
             # 接口没通但应用本来就没开：直接带参数把它拉起来，别让这句话掉地上
             self._voice_launch_cmd(cmd)
             return
+        low = (note or "").lower()
+        stuck = any(x in low for x in ("发不进去", "没回应", "timed out", "timeout"))
+        if stuck and cmd:
+            # 应用开着却一声不吭：这个实例已经僵了（控制口不接活）。杀掉带参数
+            # 重起一次，比把「TimeoutError('timed out')」甩到屏幕上强。
+            print("[voice] %s 没应答，按卡死处理：杀掉按参数重起" % name, flush=True)
+            self._voice_show("应用卡住了", "正在重开 %s…" % name, "请稍等", "think")
+            self._voice_launch_cmd(cmd)
+            return
         self._voice_mode = "error"
+        if stuck:
+            note = "%s 没应答" % name
         self._voice_show("没做成", note or "「%s」没有响应" % name,
                          "按任意键关闭", "error")
         self._voice_finish(2400, ok=False)
@@ -10751,7 +10994,7 @@ class MainWindow(QMainWindow):
                              "按任意键关闭", "error")
             self._voice_finish(2400, ok=False)
 
-    def _voice_launch_cmd(self, cmd, tries=0):
+    def _voice_launch_cmd(self, cmd, tries=0, wd_retry=False):
         """替换正在跑的原生应用；旧进程退出需要几百毫秒，轮询等它让位。"""
         if tries == 0:
             # 只收浮层，队列留着——「打开影视TV」后面紧跟的「播放中央一台」
@@ -10766,7 +11009,8 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             if tries < 14:
-                QTimer.singleShot(250, lambda: self._voice_launch_cmd(cmd, tries + 1))
+                QTimer.singleShot(
+                    250, lambda: self._voice_launch_cmd(cmd, tries + 1, wd_retry))
                 return
             # 极端情况：旧进程不响应 terminate，别把语音卡死在这里
             try:
@@ -10774,7 +11018,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._native_proc = None
-        self._launch_native({"cmd": cmd, "name": "语音启动"})
+        self._launch_native({"cmd": cmd, "name": "语音启动", "wd_retry": wd_retry})
         self._voice_finish(1200)
 
     def _voice_media_key(self, action):
@@ -10955,6 +11199,7 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentWidget(self.listpage)
             if self.list_btns:
                 self.list_btns[0].setFocus()
+            self._force_full_repaint("列表页重建")
         del old_catalog
 
     # ---- 相册免登录（隐藏页面 + CDP 读 cookie）
@@ -11416,6 +11661,14 @@ class MainWindow(QMainWindow):
         if stamp is None or stamp == getattr(self, "_conf_mtime", None):
             return
         self._conf_mtime = stamp
+        # 暗屏期间**不重建**首页：重建的每一次绘制都落在已经关掉的 CRTC/位图上，
+        # 醒屏只是把那张位图重新点亮，于是屏幕上是两三代桌面叠在一起。
+        # 真机 2026-12-12：装插件那阵子连着重启 13 次首页（17:33），19:55 才有人
+        # 按遥控器，醒来满屏重叠。攒着，醒屏时一次性建好并整窗重绘。
+        if screen_blanked_now():
+            self._conf_pending = True
+            print("[tv] 屏幕关着，应用清单变更先攒着（醒屏后一次性重建）", flush=True)
+            return
         try:
             self._apply_conf_live()
             print("[tv] 应用清单已更新（首页/全部应用已刷新）", flush=True)
@@ -11458,6 +11711,32 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(blank)
         self.stack.setCurrentWidget(self.home)
 
+    def _force_full_repaint(self, why=""):
+        """整窗硬重绘：先把旧一帧彻底擦掉，再让宠物作废它烤好的底盘。
+
+        为什么需要单独一个入口：磁贴是半透明卡片、壁纸是页面自己画的，Qt 只按
+        脏矩形重绘时，新一帧没覆盖到的地方会留着**上一代**像素。首页重建、分辨率
+        变化、息屏唤醒都踩过这个坑（真机 2026-12-12：醒来屏幕上两三代桌面叠着，
+        老一帧的天气卡停在新卡左边，文字还剩半截）。
+        """
+        try:
+            self._repaint_flip()          # 切页能逼 QStackedWidget 重画整块 backing store
+        except (AttributeError, RuntimeError):
+            pass
+        try:
+            self.update()
+            self.repaint()
+        except (AttributeError, RuntimeError):
+            pass
+        pet = getattr(self, "_pet", None)
+        if pet is not None:
+            try:
+                pet.invalidate_bg()       # 底盘烤的是旧那一帧，跟着作废
+            except (AttributeError, RuntimeError):
+                pass
+        if why:
+            print("[tv] 整窗重绘（%s）" % why, flush=True)
+
     def _swap_home(self, conf, nas_url):
         """重建主页控件并原子切换（不经过「全部应用」页）。
 
@@ -11472,6 +11751,9 @@ class MainWindow(QMainWindow):
             self.stack.removeWidget(old_home)
             old_home.deleteLater()
         self._restore_home_focus()
+        # 新页是新的控件，但窗口里那块 backing store 还是旧的：不整窗重绘的话，
+        # 新页没画到的位置就留着上一代磁贴（半透明卡片下最明显）。
+        self._force_full_repaint("首页重建")
 
     def _rebuild_home(self):
         """分辨率热切换后按新尺寸重建主页（背景 cover、图标自适应）。"""

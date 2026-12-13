@@ -56,7 +56,12 @@ LAYOUTS = ("custom", "hero", "gauge", "list", "media", "spark")
 KINDS = ("tile", "pet")
 # 宠物的「AI 回答说在哪儿」：气泡 / 底部字幕，二选一（桌面强制互斥）
 PET_SAY_MODES = ("bubble", "subtitle")
-MAX_PET_SIDE = 480
+# 宠物声明尺寸的上限，单位是 2160p 基准像素（桌面按屏高再缩）。
+# 原来是 480，豆芽在 4K 电视上偏小、用户要求放到 720（= 屏高的三分之一），
+# 而 480 这条线会把 720 的清单直接判成不合格、插件装不进注册表——面板上
+# 就只剩一句「清单不合格」，看着像豆芽根本不存在。上限的意义是防失控，
+# 不是替作者定审美，所以抬到 720。
+MAX_PET_SIDE = 720
 MAX_PET_FPS = 24          # 帧版宠物：帧率越高体积越大，24 已经够顺
 MAX_PET_FPS_RIG = 60      # 骨骼版：贴图只有几张，帧率只影响 CPU，60 是目标
 PET_ENGINES = ("frames", "rig")
@@ -468,8 +473,12 @@ def manifest_from_source(source):
     return man, errs
 
 
-def install_source(source, path=None):
-    """把单文件源码装成 <plugins>/<id>/<version>/main.py，并写注册表。"""
+def install_source(source, path=None, enabled=True):
+    """把单文件源码装成 <plugins>/<id>/<version>/main.py，并写注册表。
+
+    enabled=False 用于随包自带的内置插件：装进注册表但默认不启，用户在面板里
+    点「启用」才上桌面（用户 2026-12-12 的规格）。
+    """
     man, errs = manifest_from_source(source)
     if man is None or errs:
         return None, (errs or ["清单不合格"])
@@ -502,8 +511,28 @@ def install_source(source, path=None):
         os.symlink(ver, link)
     except OSError as exc:
         return None, ["写文件失败：%r" % (exc,)]
-    entry = upsert(man, dest, enabled=True, path=path)
+    entry = upsert(man, dest, enabled=enabled, path=path)
     return {"manifest": man, "entry": entry, "dir": dest}, []
+
+
+def refresh_builtin(source, path=None):
+    """随包内置插件升级：包内版本比注册表新就换掉，用户的开关和位置照旧保留。
+
+    以前安装步骤只补"注册表里没有的 id"，于是包里改了默认参数（比如豆芽
+    尺寸 360→720）在升级后完全不生效——用户看到的还是老样子。这里补上这条
+    路径：只换清单和 main.py，enabled / pos 一律沿用。
+    """
+    man, errs = manifest_from_source(source)
+    if man is None or errs:
+        return None
+    old = (load_registry(path).get("plugins") or {}).get(man["id"])
+    if not old:
+        return None
+    old_ver = str((old.get("manifest") or {}).get("version") or "")
+    if not version_gt(man.get("version"), old_ver):
+        return None
+    got, _err = install_source(source, path=path, enabled=None)
+    return got
 
 
 def read_layout():
@@ -617,9 +646,28 @@ def save_registry(reg, path=None):
     return reg
 
 
+def _ver_tuple(v):
+    out = []
+    for part in str(v or "0").replace("-", ".").split("."):
+        try:
+            out.append(int(part))
+        except ValueError:
+            out.append(0)
+    return tuple(out)
+
+
+def version_gt(a, b):
+    """a 比 b 新？只比数字段，够用了（1.3.10 > 1.3.9）。"""
+    ta, tb = _ver_tuple(a), _ver_tuple(b)
+    n = max(len(ta), len(tb))
+    return ta + (0,) * (n - len(ta)) > tb + (0,) * (n - len(tb))
+
+
 def upsert(manifest, directory, enabled=True, path=None):
     reg = load_registry(path)
     old = reg["plugins"].get(manifest["id"]) or {}
+    if enabled is None:                  # 保持用户的选择，只刷新清单和文件
+        enabled = old.get("enabled", False)
     reg["plugins"][manifest["id"]] = {
         "id": manifest["id"],
         "dir": directory,
