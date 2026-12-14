@@ -125,6 +125,16 @@ def test_session_script_starts_and_stops_target():
     assert "sleep 3\n    done" not in body
 
 
+def test_launcher_starts_before_compositor_wait():
+    """合成器回退不能挡首帧：launcher 必须先起，picom 的 0.8/0.6 秒在后台等。"""
+    panel = _read(SERVER, "panel.py")
+    body = panel[panel.index("TV_SESSION_BODY = "):]
+    body = body[:body.index("\n", body.index("TV_SESSION_BODY"))]
+    assert body.index("/usr/local/bin/fnos-tv-launcher") < body.index(
+        "setsid picom --config")
+    assert "不在主流程里等合成器" in body
+
+
 def test_installer_ships_user_units():
     setup = _read(CMD, "privileged_setup.sh")
     assert 'USER_UNITS_DIR="/etc/systemd/user"' in setup

@@ -653,7 +653,9 @@ def voice_models_payload():
     vman = _P._vosk_manifest()
     items = [
         {"id": "vosk", "engine": "vosk", "name": "Vosk 中文小模型",
-         "desc": "安装完成后自动下载（约 52MB），作为离线兜底；准确率一般、不带标点",
+         "desc": "只用于唤醒词监听（约 52MB，安装后自动下载）；"
+                 "也可显式切到它做排障，但 J3455 上单句约 7 秒，"
+                 "不再作为语音指令兜底",
          "size_mb": round(vosk_size, 0),
          "download_mb": round(_P.VOICE_VOSK_TOTAL / 1048576.0, 0),
          "bundled": False, "installed": vosk_ready,
@@ -678,8 +680,12 @@ def voice_models_payload():
             effective = "http"
         elif _P.sense_model_ready():
             effective = "sensevoice"
+        elif str(cfg.get("command") or "").strip():
+            effective = "command"
+        elif str(cfg.get("mock_text") or "").strip():
+            effective = "mock"
         else:
-            effective = "vosk"
+            effective = "none"
     else:
         effective = engine
     return {"ok": True, "items": items, "job": _P._voice_job_pub(),
@@ -745,7 +751,8 @@ def voice_model_use(engine):
         datas["sense_model"] = _P.sense_model_dir()
     if engine == "vosk":
         if not _P.vosk_assets_ready():
-            raise ValueError("Vosk 还没下载完，等安装后自动下载完成再切")
+            raise ValueError("Vosk 还没下载完，等安装后自动下载完成再切；"
+                             "语音指令建议用 SenseVoice")
         if not str(cfg.get("vosk_model") or "").strip():
             datas["vosk_model"] = _P.VOICE_VOSK_DIR
     merged = dict(cfg)
@@ -784,17 +791,17 @@ def voice_patch(current, data):
         raise ValueError("选了 HTTP 引擎，必须填 /v1/audio/transcriptions 地址")
     if engine == "command" and not str(patch.get("command", current.get("command")) or "").strip():
         raise ValueError("选了命令引擎，必须填命令模板（用 {wav} 占位）")
-    # Vosk 是兜底：目录留空就直接指向随包内置那份。以前这里非让人手填，
-    # 而输入框的 placeholder 还是旧路径，照着填必然加载失败。
+    # Vosk 只给唤醒词/显式排障：目录留空就指向自动下载后的标准路径。
+    # 不再说「随包内置」——2.7.90 起模型不随包，这个错误提示会误导。
     vosk_dir = str(patch.get("vosk_model", current.get("vosk_model")) or "").strip()
     if engine == "vosk" and not vosk_dir:
-        if _P.os.path.isdir(_P.VOICE_VOSK_DIR):
+        if _P.vosk_assets_ready():
             patch["vosk_model"] = _P.VOICE_VOSK_DIR
         else:
-            raise ValueError("随包 Vosk 模型缺失，请重新安装本应用")
+            raise ValueError("Vosk 模型还没下载完：等安装后的后台下载完成，"
+                             "或改用 SenseVoice")
     if engine == "sensevoice" and not _P.sense_model_ready():
-        raise ValueError("SenseVoice 还没下载完：请先到「语音模型」里点下载，"
-                         "或者把引擎选回 Vosk")
+        raise ValueError("SenseVoice 还没下载完：请先到「语音模型」里点下载")
     nums = {
         "http_timeout": (5, 120), "threshold_db": (-80, 0), "silence_ms": (300, 5000),
         "min_speech_ms": (200, 5000), "max_seconds": (3, 60),

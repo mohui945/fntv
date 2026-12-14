@@ -13,12 +13,13 @@
   {"event":"error","code":"asr_not_configured","message":"..."}
 
 引擎：
-  auto    有 HTTP 地址先走 HTTP；否则本地 Vosk 模型；否则本机命令；
-          否则 mock_text；都没有则明确报「语音识别还没配置」
+  auto    有 HTTP 地址先走 HTTP；否则 SenseVoice；否则本机命令；
+          否则 mock_text；都没有则明确报「未配置/需下载 SenseVoice」。
+          **不再把 Vosk 当指令兜底**（J3455 实测 7.2 秒/句，等于按了没反应）。
   http    OpenAI /v1/audio/transcriptions 兼容接口（multipart 上传 WAV）
   command 本机命令，stdout 即识别文本，支持 {wav} 占位符
-  vosk    离线 Vosk 模型目录（随包内置中文小模型，装完就能用）
-  sensevoice 离线 SenseVoice（sherpa-onnx，面板里下载；缺模型/加载失败回落 Vosk）
+  vosk    离线 Vosk 模型目录：只建议排障/低速设备显式选择，面板会标慢
+  sensevoice 离线 SenseVoice（sherpa-onnx，面板里下载；语音指令默认引擎）
   mock    联调用：直接返回 mock_text，不录音也可测 UI / 注入
 
 为什么独立进程：录音和云端识别都可能卡几秒，不能占住 Qt 主线程；独立进程
@@ -49,8 +50,8 @@ from pathlib import Path
 
 CONF = Path.home() / ".config" / "fnos-desktop" / "voice.json"
 MIRROR = Path("/usr/local/share/fnos-tv/voice.json")
-# 离线识别随桌面一起装：Vosk 包和中文小模型放固定目录，面板可以不填
-# 任何云端地址/Key，语音键也能直接用。目录不存在时退回普通 import。
+# 唤醒词用的 Vosk 运行时/模型由面板安装后自动下载到固定目录；语音指令的
+# SenseVoice 在独立目录。这里保留两个路径给显式 Vosk 排障和本地兜底加载。
 VOICE_PY_DIR = Path("/usr/local/share/fnos-tv/voice-py")
 # SenseVoice 的推理库和模型由面板下载到独立目录：/usr/local/share/fnos-tv
 # 每次安装都会重铺，250MB 的下载成果放那儿等于每次升级重下。
@@ -98,6 +99,14 @@ SAMPLE_RATE = 16000
 FRAME_MS = 30
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
 _STOP = False
+
+
+class AsrError(RuntimeError):
+    """识别链路的可展示错误：code 决定电视上提示什么。"""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = str(code or "asr_failed")
 
 
 def emit(obj):
@@ -286,12 +295,19 @@ def transcribe_via_daemon(wav_path, engine, model_dir, cfg):
             reply = json.loads(line.decode("utf-8", "ignore") or "{}")
             if isinstance(reply, dict) and "text" in reply:
                 return str(reply.get("text") or "").strip()
+            if isinstance(reply, dict) and reply.get("code"):
+                # 新服务会带 code：模型没下载/引擎不支持就别再回退本地加载，
+                # 直接把可操作的提示交给启动器（否则又变成按了没反应）。
+                raise AsrError(str(reply.get("code")),
+                               str(reply.get("error") or "识别服务拒绝了请求"))
             last = (reply or {}).get("error") if isinstance(reply, dict) else reply
             break
         except (OSError, ValueError) as exc:
             last = exc
             if attempt < 2:
                 time.sleep(0.25)      # 服务刚被拉起时给它一个就绪窗口
+        except AsrError:
+            raise
     print("[voice] 常驻识别服务不可用（%r），回退本地加载模型" % (last,),
           file=sys.stderr, flush=True)
     return None
@@ -314,14 +330,19 @@ def transcribe_sense(wav_path, cfg):
     """
     model_dir = sense_model_dir(cfg)
     if not model_dir:
-        raise RuntimeError("SenseVoice 模型没下载或不完整")
+        raise AsrError(
+            "sensevoice_missing",
+            "语音指令需要 SenseVoice：请到面板「语音模型」下载（约253MB）。"
+            "Vosk 只用于唤醒词，不再兜底语音指令。")
     text = transcribe_via_daemon(wav_path, "sensevoice", model_dir, cfg)
     if text is not None:
         return text
     try:
         from sherpa_onnx import OfflineRecognizer
     except ImportError as exc:
-        raise RuntimeError("sherpa-onnx 推理库缺失：%r" % (exc,))
+        raise AsrError("sensevoice_unavailable",
+                       "sherpa-onnx 推理库缺失：%r；请到面板「语音模型」"
+                       "重新下载/校验" % (exc,))
     pcm = _read_wav_pcm(wav_path)
     try:
         import numpy as np
@@ -347,7 +368,8 @@ def transcribe_vosk(wav_path, cfg):
     if not model_dir and DEFAULT_VOSK_MODEL.is_dir():
         model_dir = str(DEFAULT_VOSK_MODEL)
     if not model_dir:
-        raise RuntimeError("未配置本地 Vosk 模型目录")
+        raise AsrError("vosk_missing", "Vosk 模型没下载完：请等面板自动下载，"
+                                      "或改用 SenseVoice")
     # 先试常驻服务：模型已经在内存里，只有解码本身的开销
     text = transcribe_vosk_via_daemon(wav_path, model_dir, cfg)
     if text is not None:
@@ -355,7 +377,8 @@ def transcribe_vosk(wav_path, cfg):
     try:
         from vosk import Model, KaldiRecognizer, SetLogLevel
     except ImportError:
-        raise RuntimeError("未安装 vosk（可在面板选择 HTTP 接口，或安装 vosk + 中文模型）")
+        raise AsrError("vosk_missing", "未安装 vosk：请等面板自动下载，"
+                                       "或改用 SenseVoice")
     SetLogLevel(-1)
     model = Model(model_dir)
     rec = KaldiRecognizer(model, SAMPLE_RATE)
@@ -377,15 +400,22 @@ def transcribe(wav_path, cfg):
             engine = "http"
         elif sense_model_dir(cfg):
             engine = "sensevoice"
-        elif (str(cfg.get("vosk_model") or "").strip()
-              or DEFAULT_VOSK_MODEL.is_dir()):
-            engine = "vosk"
         elif str(cfg.get("command") or "").strip():
             engine = "command"
         elif str(cfg.get("mock_text") or "").strip():
             engine = "mock"
         else:
-            raise RuntimeError("语音识别还没配置：请在面板填接口地址，或配置本机识别命令/模型")
+            # J3455 上 Vosk 单句 7 秒，做指令兜底只会让用户以为按键坏了。
+            # Vosk 只保留给唤醒词；这里明确要求 SenseVoice，并把下载入口告诉用户。
+            if (str(cfg.get("vosk_model") or "").strip()
+                    or DEFAULT_VOSK_MODEL.is_dir()):
+                raise AsrError(
+                    "sensevoice_missing",
+                    "语音指令需要 SenseVoice：请到面板「语音模型」下载（约253MB）。"
+                    "Vosk 只用于唤醒词，不再兜底语音指令。")
+            raise AsrError(
+                "asr_not_configured",
+                "语音识别还没配置：请在面板下载 SenseVoice，或填 HTTP 接口/本机命令")
     if engine == "mock":
         return str(cfg.get("mock_text") or "").strip(), engine
     if engine == "http":
@@ -397,21 +427,27 @@ def transcribe(wav_path, cfg):
     if engine == "sensevoice":
         try:
             return transcribe_sense(wav_path, cfg), engine
-        except Exception as exc:      # noqa: BLE001
-            # 模型/推理库缺失不该让语音键彻底没反应。这条兜底是「SenseVoice
-            # 可下可删」的前提：有 Vosk 就退回 Vosk，连 Vosk 都没有就继续
-            # 往下走命令/mock，绝不抛「未知引擎」。
-            print("[voice] SenseVoice 不可用（%r），走兜底" % (exc,),
-                  file=sys.stderr, flush=True)
-            if (str(cfg.get("vosk_model") or "").strip()
-                    or DEFAULT_VOSK_MODEL.is_dir()):
-                return transcribe_vosk(wav_path, cfg), "vosk"
+        except AsrError as exc:
+            # 明确错误（模型没下载/推理库缺失）直接交给启动器提示下载。
+            # 只有用户另外配了命令/mock（开发/自检）才继续走它们，绝不回落 Vosk。
             if str(cfg.get("command") or "").strip():
+                print("[voice] SenseVoice 不可用（%r），走显式配置的命令引擎" % (exc,),
+                      file=sys.stderr, flush=True)
                 return transcribe_command(wav_path, cfg), "command"
             if str(cfg.get("mock_text") or "").strip():
                 return str(cfg.get("mock_text") or "").strip(), "mock"
             raise
-    raise RuntimeError("未知识别引擎：%s" % engine)
+        except Exception as exc:      # noqa: BLE001
+            if str(cfg.get("command") or "").strip():
+                print("[voice] SenseVoice 不可用（%r），走显式配置的命令引擎" % (exc,),
+                      file=sys.stderr, flush=True)
+                return transcribe_command(wav_path, cfg), "command"
+            if str(cfg.get("mock_text") or "").strip():
+                return str(cfg.get("mock_text") or "").strip(), "mock"
+            raise AsrError(
+                "sensevoice_unavailable",
+                "SenseVoice 加载失败：%r；请到面板「语音模型」重新校验/下载" % (exc,))
+    raise AsrError("bad_engine", "未知识别引擎：%s" % engine)
 
 
 def _rms(frame):
@@ -705,6 +741,8 @@ def run_record(cfg):
     path = rec.write_wav(pcm)
     try:
         text, engine = transcribe(path, cfg)
+    except AsrError as exc:
+        return fail(exc.code, str(exc))
     except Exception as exc:
         return fail("asr_failed", str(exc))
     finally:
@@ -739,6 +777,8 @@ def run_wav(path, cfg):
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes(pcm)
         text, engine = transcribe(tmp, cfg)
+    except AsrError as exc:
+        return fail(exc.code, str(exc))
     except Exception as exc:
         return fail("asr_failed", str(exc))
     finally:

@@ -2,6 +2,13 @@
 . "$(dirname "$0")/fntv-port.env" 2>/dev/null || true
 # 安装后：写配置 + 后台启动安装任务（幂等）
 set -u
+# appcenter-cli / 自动化安装不带向导环境变量；先给空默认值，
+# 后面再用已有 desktop.conf 的值覆盖，不能在 set -u 下引用未定义变量。
+wizard_user="${wizard_user:-}"
+wizard_root_login="${wizard_root_login:-0}"
+wizard_audio="${wizard_audio:-1}"
+wizard_autostart="${wizard_autostart:-1}"
+wizard_stop_deps="${wizard_stop_deps:-1}"
 
 # TRIM_APPDEST 真机上是 /vol1/@appcenter/<app>（= /var/apps/<app>/target 的内容目录）。
 # 老代码按 /var/apps/<app> 假设，多拼一层 target/，socket 指到不存在的路径，

@@ -30,6 +30,7 @@ voice / open 牵涉到"当前页面、焦点、音量 OSD、应用目录"，只�
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import secrets
@@ -80,6 +81,40 @@ def _run(args, timeout=3):
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     except Exception as exc:  # noqa: BLE001
         return exc
+
+
+def _screen_off():
+    """内核 DRM 侧显示器输出是不是关着（只认已连接的输出）。"""
+    for path in sorted(glob.glob("/sys/class/drm/card*-*/dpms")):
+        try:
+            with open(os.path.join(os.path.dirname(path), "status"),
+                      encoding="ascii") as fh:
+                if fh.read().strip() != "connected":
+                    continue
+            with open(path, encoding="ascii") as fh:
+                return fh.read().strip().lower() == "off"
+        except OSError:
+            continue
+    return False
+
+
+def _wake_before_input():
+    """手机按键/指针进来前先把屏拉亮。
+
+    息屏后 X 的第一下输入经常只用来唤醒 DPMS，XTest 注入的 xdotool 事件在
+    这一下里可能被吞掉：手机端回 ok、电视却还是黑的，用户要连按两三次。
+    这里在注入之前直接 xset 拉亮（只读 sysfs 判一次，亮着就什么都不做），
+    随后 xdotool 的事件一定落在已经点亮的 CRTC 上；启动器那头会按
+    内核态 Off->On 的跳变补一次整窗重绘。
+    """
+    if not _screen_off():
+        return
+    for cmd in (["xset", "dpms", "force", "on"], ["xset", "s", "reset"]):
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def _xdo(args, timeout=3):
@@ -141,6 +176,7 @@ def _apply(req):
     t = str(req.get("t") or "")
 
     if t == "key":
+        _wake_before_input()
         k = str(req.get("k") or "").lower()
         sym = KEY_MAP.get(k)
         if not sym:
@@ -165,6 +201,7 @@ def _apply(req):
         return True, {"k": k, "sym": sym, "hold": hold}
 
     if t == "pointer":
+        _wake_before_input()
         try:
             dx = int(req.get("dx") or 0)
             dy = int(req.get("dy") or 0)
@@ -181,6 +218,7 @@ def _apply(req):
         return True, {"dx": dx, "dy": dy}
 
     if t == "click":
+        _wake_before_input()
         try:
             n = int(req.get("n") or 1)
         except (TypeError, ValueError):
@@ -197,6 +235,7 @@ def _apply(req):
         return True, {"n": n}
 
     if t == "scroll":
+        _wake_before_input()
         try:
             dy = int(req.get("dy") or 0)
         except (TypeError, ValueError):

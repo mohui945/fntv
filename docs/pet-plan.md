@@ -37,7 +37,7 @@
 | 宠物插件 | `plugins/examples/pet_cat.py`（1.2.0） | 4 状态 10 帧 60KB，`say="bubble"`，PIL 生成 |
 | 素材生成 | `tools/make_pet_cat.py` | 256px 源、4× 超采样、同一副骨架换姿态、调色板量化 3–6KB/帧 |
 | 唤醒词 | `app/server/wake_word.py`（928 行） | 常驻、PulseAudio AEC、Vosk 语法白名单、VAD 收尾、socket 通知启动器 |
-| 语音输入 | `voice_input.py`（806 行）+ `voice_asr_server.py` | VAD 切句、常驻 ASR（Vosk 66MB 兜底 / SenseVoice int8 可选） |
+| 语音输入 | `voice_input.py`（806 行）+ `voice_asr_server.py` | VAD 切句、常驻 ASR（SenseVoice int8 指令 / Vosk 仅唤醒词） |
 | 问答 | `ai_bridge.py`（826 行） | OpenAI 兼容、`stream=false`、`messages=[system,user]`、回答 ≤120 字、DeepSeek 服务端搜索 |
 | 朗读 | `tts_engine.py`（368 行） | 三级：克隆声线（**未安装**）/ edge-tts（在 `/vol2/1000/edge-tts`）/ espeak 兜底；分段 + 边播边合成 |
 | 宠物 × AI | `fnos-tv-launcher.py` 5370–5470 | `pet.say` 二选一、`hold()`、气泡 120ms/2 字、`BUBBLE_LINGER_MS=2200` |

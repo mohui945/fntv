@@ -104,7 +104,7 @@ def test_install_no_longer_copies_model():
 def test_auto_download_after_install_and_on_panel_start():
     src = _read("app/server/panel_install.py")
     assert "def start_vosk_ensure_async" in src
-    assert "voice-vosk-ensure" in src
+    assert "def cmd_voice_vosk_ensure" in src
     assert "_P.start_vosk_ensure_async()" in src
     routes = _read("app/server/panel_routes.py")
     assert "vosk-bootstrap" in routes
@@ -167,3 +167,94 @@ def test_voice_assets_are_lean():
             total += os.path.getsize(os.path.join(root, name))
     mb = total / 1024.0 / 1024.0
     assert mb < 12, "语音资源还剩 %.0fMB，随包目标是不超过 12MB" % mb
+
+
+def test_auto_without_sensevoice_never_falls_back_to_vosk(tmp_path):
+    """Vosk 在 J3455 上单句 7 秒，auto 模式不许再拿它兜指令。"""
+    vi = _load("voice_input_no_vosk_fallback", "app/server/voice_input.py")
+    vi.DEFAULT_SENSE_MODEL = type(vi.DEFAULT_SENSE_MODEL)("/no/such/sense")
+    vi.DEFAULT_VOSK_MODEL = type(vi.DEFAULT_VOSK_MODEL)(str(tmp_path))
+    cfg = dict(vi.DEFAULTS, engine="auto", asr_daemon=False,
+               sense_model="/no/such/sense", vosk_model=str(tmp_path))
+    with pytest.raises(vi.AsrError) as caught:
+        vi.transcribe("/tmp/none.wav", cfg)
+    assert caught.value.code == "sensevoice_missing"
+    assert "Vosk" in str(caught.value)
+
+
+def test_asr_server_rejects_auto_without_sensevoice():
+    """常驻服务也必须快速拒绝，而不是解码 7 秒后才报错。"""
+    asr = _load("voice_asr_server_under_test", "app/server/voice_asr_server.py")
+    srv = asr.AsrServer("/tmp/fntv-test-asr.sock")
+    old_sense = asr.SENSE_MODEL
+    try:
+        asr.SENSE_MODEL = type(old_sense)("/no/such/sense")
+        asr.sense_ready = lambda _path: False
+        with pytest.raises(asr.AsrRequestError) as caught:
+            srv.resolve_request("auto", "")
+        assert caught.value.code == "sensevoice_missing"
+        with pytest.raises(asr.AsrRequestError) as caught:
+            srv.resolve_request("sensevoice", "/no/such/sense")
+        assert caught.value.code == "sensevoice_missing"
+    finally:
+        asr.SENSE_MODEL = old_sense
+
+
+def test_asr_server_warmup_skips_vosk_when_sensevoice_missing():
+    """没下 SenseVoice 时不要预热 Vosk：省 150MB，也避免让用户误以为能兜底。"""
+    asr = _load("voice_asr_server_warmup_under_test", "app/server/voice_asr_server.py")
+    srv = asr.AsrServer("/tmp/fntv-test-asr.sock")
+    loaded = []
+    old_sense, old_load, old_conf = asr.SENSE_MODEL, asr.sense_ready, asr.read_voice_conf
+    try:
+        asr.SENSE_MODEL = type(old_sense)("/no/such/sense")
+        asr.sense_ready = lambda _path: False
+        asr.read_voice_conf = lambda: {"engine": "auto", "http_url": ""}
+        srv._load = lambda kind, target: loaded.append((kind, target))
+        srv.warm_up()
+        assert loaded == []
+    finally:
+        asr.SENSE_MODEL, asr.sense_ready, asr.read_voice_conf = old_sense, old_load, old_conf
+
+
+def test_session_starts_launcher_before_waiting_for_compositor():
+    """首帧不能被 picom 的 0.8+0.6 秒兜底 sleep 挡住。"""
+    src = _read("app/server/panel.py")
+    body = src[src.index("TV_SESSION_BODY = "):]
+    body = body[:body.index("\n", body.index("TV_SESSION_BODY"))]
+    assert body.index("/usr/local/bin/fnos-tv-launcher") < body.index(
+        "setsid picom --config")
+    assert "不在主流程里等合成器" in body
+
+
+def test_panel_install_exports_vosk_ensure_async():
+    """panel_install 通过 _P 调它，panel.py 只转发 __all__，漏了就是安装后不下载。"""
+    src = _read("app/server/panel_install.py")
+    exports = src.split("__all__ =", 1)[1].split("]", 1)[0]
+    assert "start_vosk_ensure_async" in exports
+    # 后台 systemd 任务执行的是 panel.py 的 voice-vosk-ensure 子命令；
+    # 它最终调 cmd_voice_vosk_ensure，同样必须从 panel_install 转发到 panel。
+    assert "cmd_voice_vosk_ensure" in exports
+    panel = _read("app/server/panel.py")
+    assert 'sub.add_parser("voice-vosk-ensure")' in panel
+    assert "cmd_voice_vosk_ensure(a)" in panel
+
+
+def test_install_task_survives_appcenter_cgroup():
+    """安装回调由应用中心执行，直接 Popen 会被应用中心的 cgroup 一起收走。"""
+    src = _read("app/server/panel_install.py")
+    start = src.split("def start_install_async():", 1)[1].split("\ndef ", 1)[0]
+    assert '"systemctl", "start", "--no-block"' in start
+    assert '"fntv-install.service"' in start
+    unit = _read("app/packaging/fntv-install.service")
+    assert "Environment=TRIM_PKGETC=@@ETC@@" in unit
+    assert "Environment=TRIM_PKGVAR=@@VAR@@" in unit
+    assert "Environment=TRIM_APPDEST=@@DEST@@" in unit
+
+
+def test_vosk_download_uses_transient_unit_even_as_root():
+    """安装队列是 oneshot 单元，root 下也不能直接 Popen 下载，否则会被收走。"""
+    src = _read("app/server/panel_install.py")
+    fn = src.split("def start_vosk_ensure_async():", 1)[1].split("\ndef ", 1)[0]
+    assert 'cmd = [_P.HELPER, "voice-vosk"]' in fn
+    assert "_python_exe(), panel_py, \"voice-vosk-ensure\"" not in fn

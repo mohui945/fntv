@@ -437,16 +437,16 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="card" data-tab="apps">
   <h2>语音输入</h2>
-  <p class="hint">电视应用页的虚拟键盘上有「语音」键（键盘 F8 也可以）：说中文，停顿约 1 秒自动结束，识别结果直接写进当前输入框。录音与识别都在电视本机完成，面板这里只配引擎。Vosk 中文小模型（约 52MB）不随包，安装完成后自动下载，任何时候都能兜底；想要更准、带标点，去下面「语音模型」里下载 SenseVoice，装好后「自动」会优先用它。也可以填自己的 OpenAI 兼容识别接口。</p>
+  <p class="hint">电视应用页的虚拟键盘上有「语音」键（键盘 F8 也可以）：说中文，停顿约 1 秒自动结束，识别结果直接写进当前输入框。录音与识别都在电视本机完成，面板这里只配引擎。语音指令使用 SenseVoice（约 253MB，需在下面「语音模型」下载）；Vosk 中文小模型（约 52MB）安装后自动下载，但只用于唤醒词——它在这类小主机上单句要约 7 秒，不再兜底语音指令。也可以填自己的 OpenAI 兼容识别接口。</p>
   <div class="row">
     <label><input type="checkbox" id="voiceOn" style="width:auto"> 启用语音输入</label>
     <label>识别引擎</label>
     <select id="voiceEngine">
-      <option value="auto">自动（有 HTTP 地址就用 HTTP，否则 SenseVoice → 内置 Vosk）</option>
-      <option value="sensevoice">本机 SenseVoice（需下载，更准、带标点）</option>
+      <option value="auto">自动（HTTP → SenseVoice；未下载会提示，不再回落 Vosk）</option>
+      <option value="sensevoice">本机 SenseVoice（语音指令默认，需下载）</option>
       <option value="http">HTTP（OpenAI 兼容 /v1/audio/transcriptions）</option>
       <option value="command">本机命令（{wav} 占位）</option>
-      <option value="vosk">本地 Vosk 模型（自动下载，兜底）</option>
+      <option value="vosk">本地 Vosk（仅唤醒/排障，单句约 7 秒）</option>
     </select>
   </div>
   <div class="row">
@@ -468,7 +468,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>Vosk 模型目录</label>
     <input type="text" id="voiceVosk" placeholder="/usr/local/share/fnos-tv/vosk-model-small-cn-0.22" style="min-width:360px">
-    <span class="hint">留空 = 随包内置那份</span>
+    <span class="hint">留空 = 自动下载后的标准路径（只给唤醒/排障用）</span>
     <label>麦克风设备</label>
     <input type="text" id="voiceDevice" placeholder="留空 = 系统默认" style="min-width:220px">
   </div>
@@ -491,7 +491,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="card" data-tab="apps">
   <h2>语音模型</h2>
-  <p class="hint">Vosk 中文小模型不随包，安装完成后自动下载（模型 42MB + 推理库 7MB），兜底用；SenseVoice 识别更准、带标点（中英日韩粤），模型 239MB + 推理库 14MB，需要在这里点下载。下载先写临时文件，sha256 校验通过才装进系统目录；装好后「自动」引擎优先用它，换回 Vosk 只需点一下。</p>
+  <p class="hint">语音指令请用 SenseVoice（中英日韩粤、带标点，模型 239MB + 推理库 14MB，在这里点下载）。Vosk 中文小模型（模型 42MB + 推理库 7MB）不随包、安装后自动下载，但只用于唤醒词监听；它在这台小主机上单句约 7 秒，不再作为语音指令兜底。下载先写临时文件，sha256 校验通过才装进系统目录；装好后「自动」引擎优先用 SenseVoice。</p>
   <div id="vmList"><div class="hint">读取中…</div></div>
   <div class="row" id="vmProgRow" style="display:none">
     <label>进度</label>
@@ -1015,13 +1015,13 @@ function loadVoice(){
       var st='未启用';
       if(d.enabled){
         var e=d.engine||'auto';
-        var sense='本机 SenseVoice'+(d.sense_ready?'（已下载）':'（未下载，按语音键会回落 Vosk）');
+        var sense='本机 SenseVoice'+(d.sense_ready?'（已下载）':'（未下载）');
         if(e==='http'||(e==='auto'&&d.http_url)) st='HTTP 识别：'+(d.http_url||'未填地址');
         else if(e==='command'&&d.command) st='本机命令识别';
         else if(e==='sensevoice') st=sense;
         else if(e==='auto'&&d.sense_ready) st=sense;
-        else if(e==='vosk'&&d.vosk_model) st='Vosk 本地模型（'+d.vosk_model+'）';
-        else if(e==='auto'||e==='vosk') st='本机 Vosk 中文小模型（安装后自动下载，兜底）';
+        else if(e==='auto') st='语音指令未配置：请到「语音模型」下载 SenseVoice（Vosk 只用于唤醒）';
+        else if(e==='vosk'&&d.vosk_model) st='Vosk 本地模型（仅排障，单句约 7 秒）';
         else st='还没配识别引擎（按语音键会提示未配置）';
       }
       if($('voiceState')) $('voiceState').textContent=st;
@@ -1034,8 +1034,9 @@ function vmMb(n){
 }
 var VM_TIMER=null, VM_LAST_STATE='';
 function vmEngineName(e){
-  return ({'http':'HTTP 接口','command':'本机命令','vosk':'Vosk 中文小模型',
-    'sensevoice':'SenseVoice','auto':'自动','mock':'联调'})[e]||(e||'-');
+  return ({'http':'HTTP 接口','command':'本机命令','vosk':'Vosk（仅唤醒/排障）',
+    'sensevoice':'SenseVoice','auto':'自动','mock':'联调',
+    'none':'未配置（需下载 SenseVoice）'})[e]||(e||'-');
 }
 
 function vmRender(d){
@@ -1047,7 +1048,7 @@ function vmRender(d){
       else if(it.installed) badge='<span class="badge b-busy">已安装 · 待校验</span>';
       else badge='<span class="badge b-off">未下载 · 安装后自动下载</span>';
       if(!it.installed) acts+='<button onclick="vmDownload(&#39;vosk&#39;)">重试下载 '+vmMb(it.download_mb)+'</button>';
-      else if(d.engine!=='vosk') acts+='<button class="ghost" onclick="vmUse(&#39;vosk&#39;)">切到 Vosk</button>';
+      else if(d.engine!=='vosk') acts+='<button class="ghost" onclick="vmUse(&#39;vosk&#39;)">切到 Vosk（仅排障）</button>';
     }else{
       if(!it.installed) badge='<span class="badge b-off">未安装</span>';
       else if(it.verified) badge='<span class="badge b-on">已安装 · 校验通过</span>';
@@ -1089,16 +1090,19 @@ function vmAct(path,body){
 }
 function vmDownload(id){
   if(id==='vosk'){
-    if(!confirm('下载 Vosk 模型约 52MB（模型 42MB + 推理库 7MB），下载后离线兜底可用。开始？')) return;
-  }else if(!confirm('下载 SenseVoice 约 253MB（模型 239MB + 推理库 14MB），期间电视语音仍可用 Vosk。开始下载？')) return;
+    if(!confirm('下载 Vosk 模型约 52MB（模型 42MB + 推理库 7MB），只用于唤醒词监听；语音指令请用 SenseVoice。开始？')) return;
+  }else if(!confirm('下载 SenseVoice 约 253MB（模型 239MB + 推理库 14MB），下载期间语音指令暂不可用（唤醒仍可用）。开始下载？')) return;
   vmAct('/api/voice-models/download',{id:id});
 }
 function vmVerify(id){ vmAct('/api/voice-models/verify',{id:id}); }
 function vmDelete(id){
-  if(!confirm('删除已下载的 SenseVoice 模型与推理库？当前引擎会自动回落到 Vosk。')) return;
+  if(!confirm('删除已下载的 SenseVoice 模型与推理库？删除后语音指令会提示去下载；唤醒词不受影响。')) return;
   vmAct('/api/voice-models/delete',{id:id});
 }
-function vmUse(engine){ vmAct('/api/voice-models/use',{engine:engine}); }
+function vmUse(engine){
+  if(engine==='vosk'&&!confirm('Vosk 在这台小主机上单句约 7 秒，只建议排障用；语音指令请用 SenseVoice。仍要切换？')) return;
+  vmAct('/api/voice-models/use',{engine:engine});
+}
 function vmPollStart(){
   if(VM_TIMER) return;
   vmPoll();

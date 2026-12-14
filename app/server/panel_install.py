@@ -6,7 +6,7 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['_path_exists', 'de_runtime_missing', '_owner_pkg_of', 'precheck_de_install', 'repair_de_runtime', 'de_session_ready', 'de_session_id', 'session_runtime_ok', 'bundle_debs', '_deb_name_version', 'installed_versions', 'bundle_pending', 'install_bundle_debs', 'tail_log', 'apt_update', '_explain_apt_failure', 'apt_install', 'dpkg_state_installed', 'pkg_files_intact', 'dpkg_status_abbrev', 'pkg_unconfigured', 'pkg_installed', '_pkg_foreign_dependents', 'purge_legacy_optional', '_legacy_unit_is_ours', 'purge_legacy_remote_units', '_gateway_upstream_state', '_schedule_app_rekick', '_gateway_restart', 'ensure_gateway_upstream', '_path_owner', 'find_file_conflicts', 'hold_conflicts', 'release_stale_holds', 'ensure_default_locale', 'ensure_locale', 'user_home_writable', 'ensure_user_home', 'ensure_user_xdg_dirs', 'ensure_xdg_env', 'ensure_user_files', 'ensure_root_audio_quiet', '_pid_alive', '_read_ops_raw', 'get_ops', '_spawn_priv_task', 'desktop_action_async', 'cmd_desktop_op', '_hw_idle', 'get_hw_state', 'hw_action_async', 'cmd_hw_op', 'ensure_hw_drivers', 'start_install_async', '_proc_cmdline', 'desktop_running', 'wait_desktop_up', 'lightdm_last_words', 'install_now', 'cmd_splash', 'cmd_purge_plan', 'stop_all_fntv_user_sessions', 'remove_privileged_integration', 'purge', 'setup', 'fix_runtime_ownership', 'ensure_live_native', 'ensure_tv_assets', 'sync_icons_now', 'ensure_media_tv', '_write_media_tv_user_config', 'media_tv_state', 'media_tv_login', 'media_tv_login_via_helper', 'record_ship_paths']
+__all__ = ['_path_exists', 'de_runtime_missing', '_owner_pkg_of', 'precheck_de_install', 'repair_de_runtime', 'de_session_ready', 'de_session_id', 'session_runtime_ok', 'bundle_debs', '_deb_name_version', 'installed_versions', 'bundle_pending', 'install_bundle_debs', 'tail_log', 'apt_update', '_explain_apt_failure', 'apt_install', 'dpkg_state_installed', 'pkg_files_intact', 'dpkg_status_abbrev', 'pkg_unconfigured', 'pkg_installed', '_pkg_foreign_dependents', 'purge_legacy_optional', '_legacy_unit_is_ours', 'purge_legacy_remote_units', '_gateway_upstream_state', '_schedule_app_rekick', '_gateway_restart', 'ensure_gateway_upstream', '_path_owner', 'find_file_conflicts', 'hold_conflicts', 'release_stale_holds', 'ensure_default_locale', 'ensure_locale', 'user_home_writable', 'ensure_user_home', 'ensure_user_xdg_dirs', 'ensure_xdg_env', 'ensure_user_files', 'ensure_root_audio_quiet', '_pid_alive', '_read_ops_raw', 'get_ops', '_spawn_priv_task', 'desktop_action_async', 'cmd_desktop_op', '_hw_idle', 'get_hw_state', 'hw_action_async', 'cmd_hw_op', 'ensure_hw_drivers', 'start_install_async', '_proc_cmdline', 'desktop_running', 'wait_desktop_up', 'lightdm_last_words', 'install_now', 'cmd_splash', 'cmd_purge_plan', 'stop_all_fntv_user_sessions', 'remove_privileged_integration', 'purge', 'setup', 'fix_runtime_ownership', 'ensure_live_native', 'ensure_tv_assets', 'sync_icons_now', 'ensure_media_tv', '_write_media_tv_user_config', 'media_tv_state', 'media_tv_login', 'media_tv_login_via_helper', 'record_ship_paths', 'start_vosk_ensure_async', 'cmd_voice_vosk_ensure']
 
 def _path_exists(pattern):
     """支持 glob 的存在性判断（部分组件装在私有目录，如 xfconfd）。
@@ -1395,21 +1395,21 @@ def ensure_hw_drivers():
 
 
 def start_vosk_ensure_async():
-    """缺 Vosk 模型时起一个后台任务下载（安装后自动、面板启动兜底）。
+    """缺 Vosk 模型时起一个后台任务下载（唤醒词用，安装后自动/面板启动兜底）。
 
     模型 42MB + libvosk 7MB，下载要几十秒到几分钟，绝不能堵住安装主流程或
-    HTTP。root 直接跑面板子命令；面板是普通用户，转给特权服务（voice-vosk）。
+    HTTP。安装和面板都通过特权 helper 的瞬时单元跑（voice-vosk），
+    避免安装队列这个 Type=oneshot 单元退出时把子进程一起收走。
     """
     if _P.vosk_assets_ready():
         return False, "Vosk 已就绪"
-    panel_py = _P.os.path.join(_P.os.path.dirname(_P.os.path.abspath(__file__)),
-                               "panel.py")
     _P._rotate_if_big(_P.RAW_LOG_PATH, 16 * 1024 * 1024, 1)
     raw = open(_P.RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
-    if _P.am_root():
-        cmd = [_P._python_exe(), panel_py, "voice-vosk-ensure"]
-    else:
-        cmd = [_P.HELPER, "voice-vosk"]
+    # 一律走特权 helper 的瞬时单元：安装主任务本身可能是一个 Type=oneshot
+    # 的 systemd 单元，直接在它里面 Popen 会在主进程退出时被 cgroup 一起杀
+    # 掉（真机表现为「下载任务已启动」但模型始终不出现）。systemd-run 起的
+    # 单元独立于调用者，安装收尾后仍会继续下载。
+    cmd = [_P.HELPER, "voice-vosk"]
     _P.subprocess.Popen(cmd, stdout=raw, stderr=_P.subprocess.STDOUT,
                         stdin=_P.subprocess.DEVNULL, start_new_session=True)
     return True, ""
@@ -1421,11 +1421,20 @@ def start_install_async():
     _P.os.makedirs(_P.PKGVAR, exist_ok=True)
     # 子进程自己会把 log() 写进 LOG_PATH，这里只兜住未捕获异常，故单独一个文件
     _P.set_state("running", "已排队", 1)
-    proc = _P._spawn_priv_task(["install-now"], ["install"], _P.RAW_LOG_PATH)
     if _P.am_root():
-        # 非 root 时由 fntv-install.service 里的 install_now 自己写锁，
-        # 面板写的 pid 是 sudo 的，会误判「安装进程已退出」。
-        _P.atomic_write(_P.LOCK_PATH, str(proc.pid))
+        # 不能在这里直接 Popen：安装回调由应用中心执行，任务跑在应用中心的
+        # cgroup 里，命令一结束整个 cgroup 被收走，install-now 会被一起杀掉
+        # （真机表现：状态永远停在「已排队 1%」，桌面也没起来）。必须交给
+        # fntv-install.service，让任务脱离调用者的 cgroup 独立跑。
+        rc, out = _P.run(["systemctl", "start", "--no-block",
+                          "fntv-install.service"], timeout=30)
+        if rc != 0:
+            err = (out or b"").decode("utf-8", "replace").strip()
+            _P.set_state("failed", "安装队列启动失败", 0, err)
+            return False, err or "systemctl 启动安装队列失败"
+        # 锁由 install_now 自己写（它才是真正执行安装的进程）。
+    else:
+        _P._spawn_priv_task(["install-now"], ["install"], _P.RAW_LOG_PATH)
     return True, ""
 
 
@@ -1512,7 +1521,7 @@ def install_now():
         if not _P.os.path.exists(_P.CONF_PATH):
             _P.write_conf(conf)
         _P.set_state("done", "全部完成", 100)
-        # 语音兜底模型不再随包：安装完成后在后台补下 Vosk（42MB 模型 +
+        # 唤醒词模型不再随包：安装完成后在后台补下 Vosk（42MB 模型 +
         # 7MB libvosk）。任务独立于安装进程，桌面照常拉起，不占启动时间。
         try:
             started, why = _P.start_vosk_ensure_async()

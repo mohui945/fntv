@@ -185,7 +185,7 @@ ASR_OUT_LOG = "/tmp/fnos-tv-asr.out"
 # 路径发过去拿文字；服务没起来时 voice_input.py 会自动回退本地加载。
 ASR_SERVER = "/usr/local/bin/fnos-tv-asr-server.py"
 ASR_SOCKET = "/tmp/fnos-tv-asr-%d.sock" % os.getuid()
-ASR_PROTOCOL = 4            # 和 voice_asr_server.py 的 PROTOCOL 对齐（4 = Vosk + SenseVoice）
+ASR_PROTOCOL = 5            # 和 voice_asr_server.py 的 PROTOCOL 对齐（5 = SenseVoice 指令 + Vosk 仅唤醒/排障）
 # 常驻子服务（唤醒词 / 识别服务 / 本地后端 / 遥控代理）的重启与退避
 # 2.7.83 起不在启动器里算了：它们都是 systemd 用户单元（fntv-voice@wake、
 # fntv-voice@asr、fntv-side@<name>、fntv-remote），
@@ -5032,13 +5032,13 @@ class MainWindow(QMainWindow):
         # 再用内核态核一次。核一次要读 4 个 sysfs 文件，而遥控器长按每秒能来
         # 几十个按键，所以节流到 1 秒一次，不影响手感。
         now = time.monotonic()
-        if getattr(self, "_screen_blanked", False):
-            self._screen_probe_at = now
+        self._screen_probe_at = now
+        if getattr(self, "_screen_blanked", False) or screen_blanked_now():
+            # 每一拍都按内核态判，不再节流。这里只读 4 个 sysfs 文件（几十微秒），
+            # 但节流成 1 秒会漏掉「账本说亮着、实际刚被别的进程/X saver 关掉」
+            # 的那一下：第一下按键被跳过，用户就得再按一次——这正是「要按
+            # 两三次才醒」的来源之一。长按几十键/秒也不值得为这点开销赌手感。
             self._screen_apply(False)
-        elif now - getattr(self, "_screen_probe_at", 0.0) > 1.0:
-            self._screen_probe_at = now
-            if screen_blanked_now():
-                self._screen_apply(False)
         # 防重入：直播页用 QApplication.sendEvent 把按键投给 Web 视图，而
         # sendEvent 会再次走 QApplication 的事件分发 → 又进到这里 → 再 sendEvent...
         # 递归下去就是「按一下卡好几秒 / 直接卡死」（真机 2026-11-17）。
@@ -6821,14 +6821,18 @@ class MainWindow(QMainWindow):
         self._page_media = bool(result)
         self._page_media_at = time.time()
 
-    def _screen_apply(self, blank):
+    def _screen_apply(self, blank, force=False):
         """切换显示器输出状态。
 
         幂等是对**现实**幂等，不是对账本幂等：`_screen_blanked` 只是本进程记的账，
         进程重启后是空的，别的进程也可能动过 DPMS。账本说「已经是这个状态」时
         再用内核态核一次，避免「明明黑着却因为账本说亮着而不去唤醒」。
+
+        force=True 时即使内核态已经是亮的也重画一次：远程代理会先把 DPMS
+        拉亮再把按键注入，此时现实已亮、账本可能还没跟上，不强制就会跳过
+        唤醒重绘，屏幕亮了但画面还是黑的。
         """
-        if blank == getattr(self, "_screen_blanked", False) \
+        if not force and blank == getattr(self, "_screen_blanked", False) \
                 and screen_blanked_now() == blank:
             return
         if not set_dpms(not blank):
@@ -6868,11 +6872,13 @@ class MainWindow(QMainWindow):
         # 已经在旧位图上叠了几代。所以立刻做一次整窗硬重绘，并在握手窗口的
         # 末尾（400ms / 1500ms）再各补一次——这一段里的绘制有可能被 CRTC 丢掉。
         self._force_full_repaint("唤醒")
-        for ms in (400, 1500):
+        # 400/1500 覆盖 HDMI 重新握手；3000 是给慢面板的一档，真机上有个别
+        # 显示器要到 2 秒后才真正出图，补一次避免用户以为没醒又去按键。
+        for ms in (400, 1500, 3000):
             QTimer.singleShot(ms, lambda: self._force_full_repaint("唤醒补绘"))
 
-    def _screen_wake(self, where=""):
-        """把显示器叫醒。亮着时只多读一次内核态，不写 X。
+    def _screen_wake(self, where="", force=False):
+        """把显示器叫醒，并把 X 的空闲计时清零。
 
         为什么需要单独一个入口：睡屏的唤醒一直只挂在 `_handle_key` 上，而
         语音根本不经过按键事件——遥控器语音键是 evdev 直读（VoiceKeyWatcher），
@@ -6880,11 +6886,57 @@ class MainWindow(QMainWindow):
         「音量小一点」，指令其实执行了，可屏幕上什么都不出现（浮层是画在
         已经关掉的 CRTC 上的），用户看到的就是「语音唤不醒桌面」。
         语义上也该如此：人开口了，就是有人在场。
+
+        屏幕亮着时也必须 reset：`_screen_idle_tick` 判的是 X 全局 idle，
+        而语音指令不产生 X 输入事件。只叫醒不复位的话，刚用语音返回首页，
+        idle 仍是上一次按键以来的几分钟，下一次 tick 立刻又按旧值息屏。
+        真机实测 `xset s reset` 会把 XScreenSaverQueryInfo 的 idle 清零
+        （1245979ms -> 2ms），所以这里统一用它，所有语音入口都覆盖到。
         """
-        if getattr(self, "_screen_blanked", False) or screen_blanked_now():
+        reset_x_saver()
+        if force:
+            self._screen_apply(False, force=True)
+            if where:
+                print("[tv] %s：强制补一次唤醒重绘" % where, flush=True)
+        elif getattr(self, "_screen_blanked", False) or screen_blanked_now():
             self._screen_apply(False)
             if where:
                 print("[tv] %s：屏幕在关着，先唤醒" % where, flush=True)
+
+    def _screen_state_watch(self):
+        """快速跟一下内核态 DPMS，专门收「第一下按键被 X/XTest 吞掉」。
+
+        真实遥控器的第一下按键有时只被 X 用来把 DPMS 拉亮，事件本身没送到
+        任何客户端（启动器收不到，网页也收不到）；手机遥控经过 xdotool 也有
+        同类竞态。表现就是屏幕亮了但仍是黑的，用户再按一次才看到桌面。
+        这里每 300ms 读一次 dpms：发现 Off -> On 而唤醒不是启动器自己做的，
+        就按「外部输入唤醒」补一次整窗重绘，不再要求用户多按。
+        """
+        try:
+            cur = (dpms_state() or "").strip().lower()
+            if not cur:
+                return
+            last = getattr(self, "_screen_last_dpms", None)
+            self._screen_last_dpms = cur
+            blanked = bool(getattr(self, "_screen_blanked", False))
+            if last == "off" and cur != "off":
+                if blanked or getattr(self, "_screen_blank_at", None):
+                    self._screen_blanked = False
+                    self._screen_blank_at = None
+                    reset_x_saver()
+                    print("[tv] 显示器被外部输入点亮，补绘首帧", flush=True)
+                    self._force_full_repaint("外部唤醒")
+                    for ms in (400, 1500, 3000):
+                        QTimer.singleShot(
+                            ms, lambda: self._force_full_repaint("外部唤醒补绘"))
+            elif last and last != "off" and cur == "off" and not blanked:
+                # 别的进程（或 X saver 漏网）关的屏：账本跟上，下一键/下一 tick
+                # 才会走唤醒分支，不会因为「账本说亮着」白按一下。
+                self._screen_blanked = True
+                self._screen_blank_at = time.monotonic()
+                print("[tv] 检测到外部关屏，账本同步为 Off", flush=True)
+        except Exception:
+            pass
 
     def _screen_idle_tick(self):
         """每 10 秒：没视频 + 空闲够久 → 真关输出；有任何输入 → 立刻恢复。"""
@@ -8087,6 +8139,12 @@ class MainWindow(QMainWindow):
                 return {"ok": False, "error": "which 只能是 all/wake/asr"}
             QTimer.singleShot(0, lambda w=which: self._svc_restart(w))
             return {"ok": True, "t": "voice_service", "which": which}
+        if t == "wake":
+            # 远程代理在注入按键/指针前先拉亮 DPMS；这里补一次强制重绘，
+            # 因为「现实已亮」会让普通 _screen_apply 的幂等判断直接返回。
+            QTimer.singleShot(0, lambda: self._screen_wake(
+                "远程输入", force=bool(req.get("force"))))
+            return {"ok": True, "t": "wake"}
         if t == "home":
             # 必须延后执行：_exit_app_to_home() 会重建窗口/收 Chromium 管线，
             # 期间事件循环被嵌套处理，这条 QLocalSocket 会被判成断连，回包写
@@ -8335,6 +8393,9 @@ class MainWindow(QMainWindow):
             pass
 
     def _ctl_home_now(self):
+        # 「回首页」也是人在操作。语音/手机控制走 socket，不产生 X 输入事件，
+        # 不在这里复位的话 X idle 还是老值，刚回首页下一次 tick 就息屏。
+        self._screen_wake("回首页")
         try:
             # 原生应用在跑时，home 的语义是"把它关掉回首页"。以前只调
             # _exit_app_to_home，它管的是网页视图，压根没碰 _native_proc ——
@@ -8585,10 +8646,18 @@ class MainWindow(QMainWindow):
                 "asr_failed": "语音识别失败",
                 "empty_text": "没有识别出文字",
                 "disabled": "语音输入未启用",
+                "asr_not_configured": "语音指令还没配置",
+                "sensevoice_missing": "语音指令需要 SenseVoice",
+                "sensevoice_unavailable": "SenseVoice 加载失败",
+                "vosk_missing": "Vosk 模型没下载完",
+                "bad_engine": "识别引擎配置有误",
             }
+            need_model = code in ("asr_not_configured", "sensevoice_missing",
+                                  "sensevoice_unavailable", "vosk_missing")
             self._voice_show(titles.get(code, "语音输入失败"), msg,
-                             "按任意键关闭", "error")
-            self._voice_hide.start(3000)
+                             "面板 → 语音模型 → 下载 SenseVoice" if need_model
+                             else "按任意键关闭", "error")
+            self._voice_hide.start(5000 if need_model else 3000)
         elif name == "devices":
             pass
 
@@ -12153,10 +12222,17 @@ def main():
         disable_x_auto_blank()
         # 启动时先跟硬件对一次账：屏幕可能还停在上一个进程关掉的状态。
         win._screen_blanked = screen_blanked_now()
+        win._screen_last_dpms = (dpms_state() or "").strip().lower()
         _screen_timer = QTimer(win)
         _screen_timer.setInterval(10000)
         _screen_timer.timeout.connect(win._screen_idle_tick)
         _screen_timer.start()
+        # 300ms 跟一次内核态：接住「第一下按键只唤醒了 X、没送到客户端」。
+        # 读 sysfs 两个小文件，代价可以忽略；只在 Off->On 跳变时重绘。
+        _screen_watch = QTimer(win)
+        _screen_watch.setInterval(300)
+        _screen_watch.timeout.connect(win._screen_state_watch)
+        _screen_watch.start()
     except (AttributeError, RuntimeError):
         pass
     if os.environ.get("FNOS_TV_DUMP_METRICS"):

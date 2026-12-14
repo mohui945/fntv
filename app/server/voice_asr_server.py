@@ -9,19 +9,22 @@ Vosk 中文小模型加载 66MB 约 0.8 秒（SenseVoice int8 239MB 要 4~5 秒�
 进程里，语音输入只发 wav 路径，拿回文字，省掉每次那一秒多。
 
 两种引擎：
-    vosk        中文小模型 66MB，随包装好，永远可用的兜底
     sensevoice  SenseVoice int8（sherpa-onnx，中英日韩粤、带标点），
                 由面板「语音模型」按需下载，默认路径
-                /usr/local/share/fnos-tv-voice/sense-voice
+                /usr/local/share/fnos-tv-voice/sense-voice；语音指令默认引擎
+    vosk        中文小模型 66MB，只用于唤醒词监听/显式排障，不再做指令兜底
 
-没有下载 SenseVoice、或加载失败时，warm_up 和请求都会落到 Vosk，不会
-出现「按了语音键没反应」。
+J3455 实测 Vosk 小模型单句要 7.2~7.3 秒（1.95s 音频、单核 99%），当语音
+指令兜底等于「按了没反应」。所以 auto 模式下 SenseVoice 没装时直接回
+sensevoice_missing，让启动器提示去面板下载；显式 engine=vosk 仍允许（排障/
+低速设备），但界面会标明慢。唤醒词走 wake_word.py，不依赖这个服务。
 
 协议：UNIX socket 上一次请求一行 JSON，回一行 JSON。
-    {"t":"ping"}                                -> {"ok":true,"version":4,"models":[...]}
+    {"t":"ping"}                                -> {"ok":true,"version":5,"models":[...]}
     {"wav":"/tmp/x.wav","engine":"sensevoice","model":"..."} -> {"text":"..."}
     {"t":"quit"}                                -> {"ok":true} 然后退出
-失败一律回 {"ok":false,"error":"..."}，调用方据此回退到本地加载。
+失败一律回 {"ok":false,"code":"...","error":"..."}；code 让调用方能区分
+「模型没下载」（不要再回退 Vosk）和普通识别失败。
 
 进程由启动器（桌面会话，普通用户）拉起，桌面退出时收掉；也可手工运行
 调试（--socket /tmp/fnos-tv-asr-$UID.sock）。
@@ -50,11 +53,19 @@ SENSE_MODEL = Path("/usr/local/share/fnos-tv-voice/sense-voice")
 CONF = Path.home() / ".config" / "fnos-desktop" / "voice.json"
 SAMPLE_RATE = 16000
 CHUNK = 1600                      # 100ms 一帧，和识别器的内部帧长对齐
-PROTOCOL = 4                      # 和启动器的 ping/pong 握手版本，改协议就 +1
+PROTOCOL = 5                      # 和启动器的 ping/pong 握手版本，改协议就 +1
 LOG_PATH = "/tmp/fnos-tv-asr-%d.log" % os.getuid()
 for _p in VOICE_PY_DIRS:
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
+
+
+class AsrRequestError(RuntimeError):
+    """带机器可读 code 的请求错误，调用方据此决定要不要提示下载。"""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = str(code or "asr_failed")
 
 
 def log(msg):
@@ -171,10 +182,15 @@ class AsrServer:
             return rec
 
     def warm_up(self):
-        """启动即加载默认模型，这样第一句也不用等加载。
+        """启动即加载显式选中的模型，这样第一句也不用等加载。
 
-        只有配置里真的选了 SenseVoice（或 auto）且模型装全了才预热它：
-        没下载的人没必要让一个 320MB 的模型常驻内存。预热失败就退回 Vosk。
+        规则：
+          - `--model` 显式给了目录 = 排障用的 Vosk，照旧加载；
+          - `engine=vosk` 显式选择 = 加载 Vosk（面板会警告慢）；
+          - `engine=auto|sensevoice` 且 SenseVoice 装全 = 预热 SenseVoice；
+          - 其余情况（没下载 SenseVoice / 用 HTTP/命令/mock）不加载任何本地
+            模型。尤其不再偷偷加载 Vosk：J3455 上它单句 7 秒，既不能兜底，
+            又白白占 150MB 内存。
         """
         if self.model_dir:
             kind, target = "vosk", self.model_dir
@@ -182,23 +198,31 @@ class AsrServer:
             cfg = read_voice_conf()
             engine = str(cfg.get("engine") or "auto")
             sense_dir = str(cfg.get("sense_model") or "").strip() or str(SENSE_MODEL)
-            if engine in ("auto", "sensevoice") and sense_ready(sense_dir):
-                kind, target = "sensevoice", sense_dir
-            elif DEFAULT_MODEL.is_dir():
-                kind, target = "vosk", str(DEFAULT_MODEL)
+            if engine == "vosk":
+                if DEFAULT_MODEL.is_dir():
+                    kind, target = "vosk", str(DEFAULT_MODEL)
+                else:
+                    log("engine=vosk 但默认 Vosk 模型不在，跳过预热")
+                    return
+            elif engine in ("auto", "sensevoice"):
+                if str(cfg.get("http_url") or "").strip():
+                    log("配置了 HTTP 识别接口，跳过本地模型预热")
+                    return
+                if sense_ready(sense_dir):
+                    kind, target = "sensevoice", sense_dir
+                else:
+                    log("SenseVoice 未下载，跳过预热；语音指令会提示去面板下载"
+                        "（Vosk 只留给唤醒词，不再兜底）")
+                    return
             else:
-                log("没有可用的默认模型目录，等请求里再指定")
+                log("engine=%s 不需要本地模型，跳过预热" % engine)
                 return
         try:
             self._load(kind, target)
         except Exception as exc:      # noqa: BLE001 — 加载失败不该拖死服务
             log("默认模型预热失败：%r" % (exc,))
-            if kind == "sensevoice" and DEFAULT_MODEL.is_dir():
-                try:
-                    self._load("vosk", str(DEFAULT_MODEL))
-                    log("SenseVoice 不可用，已回落到 Vosk")
-                except Exception as exc2:   # noqa: BLE001
-                    log("Vosk 兜底也失败：%r" % (exc2,))
+            # 刻意不落 Vosk：把 7 秒的兜底从「悄悄发生」变成「明确提示下载」，
+            # 否则用户只会觉得语音键坏了。显式 engine=vosk 才走 Vosk。
 
     # ---------------- 识别
 
@@ -242,6 +266,44 @@ class AsrServer:
             return self._transcribe_sense(wav_path, model_dir)
         return self._transcribe_vosk(wav_path, model_dir)
 
+    def resolve_request(self, engine, model_dir):
+        """把请求里的 engine/model 归一成 (engine, 实际目录)。
+
+        auto 只认 SenseVoice；没下载就返回 sensevoice_missing，**绝不**偷偷
+        落到 Vosk。Vosk 只在 engine=vosk 显式请求时使用。
+        """
+        engine = str(engine or "").strip().lower()
+        if engine == "sense":
+            engine = "sensevoice"
+        model_dir = str(model_dir or "").strip()
+        if engine in ("", "auto"):
+            target = model_dir or str(SENSE_MODEL)
+            if sense_ready(target):
+                return "sensevoice", target
+            alt = str(SENSE_MODEL)
+            if target != alt and sense_ready(alt):
+                return "sensevoice", alt
+            raise AsrRequestError(
+                "sensevoice_missing",
+                "语音指令需要 SenseVoice：请到面板「语音模型」下载（约253MB）。"
+                "Vosk 只用于唤醒词，不再兜底语音指令。")
+        if engine == "sensevoice":
+            target = model_dir or str(SENSE_MODEL)
+            if not sense_ready(target):
+                raise AsrRequestError(
+                    "sensevoice_missing",
+                    "SenseVoice 模型或推理库不完整：请到面板「语音模型」"
+                    "重新下载/校验")
+            return "sensevoice", target
+        if engine == "vosk":
+            target = model_dir or self.model_dir or str(DEFAULT_MODEL)
+            if not os.path.isdir(target):
+                raise AsrRequestError(
+                    "vosk_missing",
+                    "Vosk 模型没下载完：请等面板安装后自动下载，或改用 SenseVoice")
+            return "vosk", target
+        raise AsrRequestError("bad_engine", "不支持的识别引擎：%s" % engine)
+
     # ---------------- 服务
 
     def handle(self, conn):
@@ -266,28 +328,22 @@ class AsrServer:
             wav = str(req.get("wav") or "").strip()
             if not wav:
                 raise ValueError("缺少 wav")
-            model_dir = str(req.get("model") or "").strip() or self.model_dir
             engine = str(req.get("engine") or "").strip().lower()
-            if engine == "sense":
-                engine = "sensevoice"
-            if engine not in ("vosk", "sensevoice"):
-                engine = "sensevoice" if sense_ready(model_dir) else "vosk"
-            if not model_dir:
-                if engine == "sensevoice" and sense_ready(SENSE_MODEL):
-                    model_dir = str(SENSE_MODEL)
-                elif DEFAULT_MODEL.is_dir():
-                    model_dir, engine = str(DEFAULT_MODEL), "vosk"
-            if not model_dir:
-                raise RuntimeError("没有可用的默认模型目录")
+            model_dir = str(req.get("model") or "").strip() or self.model_dir
+            engine, model_dir = self.resolve_request(engine, model_dir)
             t0 = time.monotonic()
             text = self.transcribe(wav, engine, model_dir)
             log("转写完成 %s %.2fs：%s" % (engine, time.monotonic() - t0,
                                        text[:40] or "(空)"))
             self.last_active = time.monotonic()
             self._reply(conn, {"text": text})
+        except AsrRequestError as exc:
+            log("请求被拒（%s）：%s" % (exc.code, exc))
+            self._reply(conn, {"ok": False, "code": exc.code, "error": str(exc)})
         except Exception as exc:      # noqa: BLE001 — 单次请求失败只回错误
             log("请求失败：%r" % (exc,))
-            self._reply(conn, {"ok": False, "error": str(exc)})
+            self._reply(conn, {"ok": False, "code": "asr_failed",
+                               "error": str(exc)})
 
     @staticmethod
     def _reply(conn, obj):

@@ -47,3 +47,11 @@ def test_install_starts_desktop_only_when_enabled():
     # 2.2.0 装机真机停在登录框，日志里却写着「全部完成」。
     assert "wait_desktop_up(user)" in body
     assert "桌面已启动并接管显示器" in body
+
+
+def test_install_callback_initializes_wizard_user_before_logging():
+    """CLI/无人值守安装不传向导变量，set -u 下不能引用未定义的 wizard_user。"""
+    src = _read("cmd/install_callback")
+    init = src.index('wizard_user="${wizard_user:-}"')
+    use = src.index("沿用 user=")
+    assert init < use
