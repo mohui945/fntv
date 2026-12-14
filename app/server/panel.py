@@ -2102,7 +2102,8 @@ GATEWAY_PREFIX = "/app/fnos-desktop"
 
 
 
-APP_REKICK_UNIT = "fnos-tv-gwfix"
+# 网关路由重注册的固定单元（随包 app/packaging/fntv-gwfix.service，2.7.94）
+APP_REKICK_UNIT = "fntv-gwfix.service"
 APP_REKICK_STAMP = os.path.join(PKGVAR, "gateway-rekick.ts")
 
 

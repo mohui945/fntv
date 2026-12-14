@@ -45,7 +45,12 @@ PRIVD_MAX_THREADS = 6
 # /var/log/fntv-privileged.log 由安装脚本建成指向这里的软链，运维视角不变。
 LOG_PATH = "/var/lib/fnos-tv/privileged.log"
 SPOOL_DIR = "/run/fntv"
-APPCTL = "/usr/bin/appcenter-cli"
+# appcenter-cli 的落点随 fnOS 版本不同：真身在 /usr/trim/bin，/usr/local/bin
+# 是指向它的软链。固定候选列表逐个找，找不到才报错——不拼路径、不含变量。
+APPCTL_CANDIDATES = ("/usr/trim/bin/appcenter-cli",
+                     "/usr/local/bin/appcenter-cli",
+                     "/usr/bin/appcenter-cli")
+APPCTL = APPCTL_CANDIDATES[0]
 APP_ROOT = "/var/apps"
 GATEWAY_UNIT = "trim_http_cgi"
 
@@ -248,8 +253,9 @@ def act_app_start(conf, args):
     target = os.path.join(APP_ROOT, pkg)
     if not os.path.isdir(target) or os.path.realpath(target) != target:
         raise UsageError("应用未安装：%r" % (pkg,))
-    rc, out = run([APPCTL, "start", pkg], timeout=180)
-    src, _ = run([APPCTL, "status", pkg], timeout=30)
+    ctl = appctl()
+    rc, out = run([ctl, "start", pkg], timeout=180)
+    src, _ = run([ctl, "status", pkg], timeout=30)
     state = (src.decode("utf-8", "replace").strip().splitlines() or [""])[-1]
     return rc if rc == 0 else 1, json.dumps(
         {"ok": rc == 0, "pkg": pkg, "state": state,
@@ -257,20 +263,26 @@ def act_app_start(conf, args):
         ensure_ascii=False)
 
 
+def appctl():
+    """appcenter-cli 的绝对路径。固定候选列表，不存在的直接跳过。"""
+    for path in APPCTL_CANDIDATES:
+        if os.path.isfile(path):
+            return path
+    raise UsageError("appcenter-cli 找不到：%s" % " ".join(APPCTL_CANDIDATES))
+
+
 def act_rekick(conf, args):
     """让应用中心停再起本应用，促使网关重新注册 upstream。
 
-    用独立的 systemd 瞬时单元：它不在面板的 cgroup 里，面板被停掉也不会
-    把它一起带走（沿用面板里原实现的理由与参数）。
+    2.7.94 起走随包固定单元 fntv-gwfix.service：sleep/stop/start 三步写死在
+    单元的多条 ExecStart 里。此前是 `systemd-run /bin/sh -c "sleep 20; ..."`
+    ——内容虽是常量、无用户输入，但那是全文件唯一一处拼 shell 串，违反文件头
+    第 3 条「不经 shell、不拼命令字符串」。单元不在本应用 cgroup 里，停面板
+    不会把它一起带走（与原实现相同的理由）。
     """
     if args:
         raise UsageError("rekick 不接受参数")
-    rc, out = run(["systemd-run", "--unit", "fnos-tv-gwfix", "--collect",
-                   "--description", "fnos-tv 网关路由重注册",
-                   "/bin/sh", "-c",
-                   "sleep 20; appcenter-cli stop fnos-desktop; sleep 2; "
-                   "appcenter-cli start fnos-desktop"], timeout=30)
-    return rc, out.decode("utf-8", "replace")
+    return unit_start(conf, "fntv-gwfix.service")
 
 
 def act_gateway_restart(conf, args):

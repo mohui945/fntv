@@ -11,7 +11,8 @@
 | --- | --- | --- | --- |
 | 面板 HTTP 服务 | `fnos-desktop` | `fnos-desktop-panel.service` | 手工以 root 启动会被拒绝（退出码 2） |
 | 启动器 / 播放器 / 语音 / 插件 | 桌面用户 `mohui945` | 桌面会话 | 未改动 |
-| 特权 helper | root（仅一次调用） | 面板经 `sudo -n` | 只做固定动作，不做业务 |
+| 特权服务 `fntv-privd` + helper | root 常驻 | `fntv-privd.service` 拉起，面板经 unix socket 调用 | 2.7.83 起不再每次 sudo；只做固定动作，不做业务 |
+> 2.7.83 起本表第一行的 `sudo -n` 已废止（详见第 10 节）。
 | 桌面启停 / 安装 / 驱动 / 自启 / 登录器刷新 | root | 独立 systemd 一次性单元 | 面板进程不再 fork root 子进程 |
 
 面板进程的加固项（`app/packaging/fnos-desktop-panel.service`）：
@@ -74,11 +75,12 @@
 | `status` | 无 | `panel.py status-root`（root 是否设密、登录诊断、输出设备、声卡数） |
 | `mic-boost` | 无 | `panel.py mic-boost`（helper 兜底路径） |
 | `app-start saved` | 固定值 | 读 `/run/fntv/app.pkg` 校验后在 `/var/apps/<pkg>` 存在时 `appcenter-cli start` |
-| `rekick` | 无 | `systemd-run` 瞬时单元：停再起本应用，促使网关重注册 |
+| `rekick` | 无 | `systemctl start fntv-gwfix.service` 固定单元：sleep 20 → stop → sleep 2 → start，三步写在单元的顺序 ExecStart 里（2.7.94，见第 10.4 节） |
 | `gateway-restart` | 无 | `systemctl restart trim_http_cgi` |
 
-校验在两层都做：sudoers 只放行上表命令；helper 再校验动词、参数个数、长度、
-字符集（拒绝空格、`;|&$` 引号、通配符等），并对变量做枚举/正则检查。
+校验在两层做：**2.7.83 起是「socket 权限 + SO_PEERCRED 复核 uid」**（sudoers
+已删，见第 10 节）；helper 侧再校验动词、参数个数、长度、字符集（拒绝空格、
+`;|&$` 引号、通配符等），并对变量做枚举/正则检查。
 变参一律不走命令行，只从 `/run/fntv/*`（0700，归 `fnos-desktop`）读单行文件。
 
 ## 4. 数据库
@@ -181,3 +183,102 @@ sudoers 无通配符且通过 visudo、单元渲染无占位符、面板拒绝 r
 - 重启后核对：面板/桌面/语音/插件自起，插件日志有新文件。
 - 卸载演练：确认单元、helper、sudoers、`/run/fntv`、`fntv_gw` 角色都被清理。
 - 面板 UI 侧把「修改分辨率 / 保存 NAS 账号 / 保存影视TV 配置」各点一次，补齐第 6 项 helper 日志。
+
+## 10. privd 常驻服务与接口权限表（2.7.83 起的现状）
+
+本节是 2.7.83 特权重构后的**现状**记录，与第 1–7 节（2.7.76 sudoers 时代）
+冲突时以本节为准。第 1–9 节保留是因为它们记录了 2.7.76–2.7.79 的真机排障过程，
+其中 sudoers 相关内容均已过时。
+
+### 10.1 运行形状：一个 root 常驻进程 + 一张接口权限表
+
+```
+面板（fnos-desktop 用户，fnos-desktop-panel.service）
+   │  unix socket /run/fntv-privd/privd.sock（0600，属主=面板 uid）
+   ▼
+fntv-privd.service（root 常驻，app/privileged/fntv privd）
+   │  同一份 validate_verb / dispatch / ACTIONS 动词表
+   ▼
+固定 systemd 单元 或 固定参数面板子命令
+```
+
+- **为什么从「sudo per-call」换成常驻**：旧形状把提权点摊在用户会话里
+  （sudoers 名单上的命令面板用户自己就能调）、每次动作 fork 一个 root python
+  （pid/退出码语义被人拿去当「任务是否在跑」的判据，真机踩过）、面板一停
+  sudo 路径还留着（fail-open）。
+- **两层校验**：socket 文件 0600 + 目录 `RuntimeDirectory=fntv-privd`
+  root:root 0755，连不上就失败；连上的再用 `SO_PEERCRED` 复核 uid 必须等于
+  `fntv.conf` 里的 `PANEL_USER`。任何一层写错，口子都还是关的。
+- **fail-closed**：`panel.helper()` 拿不到 socket 直接返回 127，**不退回 sudo**
+  ——留着退回路径就等于第二条提权通道。`PANEL_USER` 认不出（缺配置、用户
+  不存在、居然是 root）时 privd 拒绝启动（rc=2），不退化成「谁都能连」。
+- **与第 1 节的差别**：面板单元的加固项不变，但 `NoNewPrivileges` 仍**故意
+  不设**这条已经过时的理由（「设了 sudo 就失效」）不再成立——sudo 已删，
+  该项是否可以补上，留作后续真机验证项。
+
+### 10.2 健壮性观察点（root 常驻是新的单点）
+
+设计上它比 sudo-per-call 更收紧（单一口子、双校验、fail-closed），但
+「一个 root 守护进程」值得盯这几处，出问题的表现与排查入口：
+
+| 观察点 | 现状实现 | 出问题时的表现 / 排查 |
+| --- | --- | --- |
+| 单点 | `fntv-privd.service`，socket 不在面板所有特权功能一起失败 | `journalctl -u fntv-privd`；面板日志「特权服务不可用」 |
+| 每连接一线程 | `threading.Thread(daemon=True)` + `BoundedSemaphore(6)` 上限 | 6 个慢动作占满后第 7 个连接排队等待（`sem.acquire()` 阻塞在 accept 循环里），表现为面板某个特权按钮变慢而非报错 |
+| 连接超时 | 读请求 `settimeout(10)`，收完请求改 `None`（动作可跑几十秒） | 卡死的动作占一个线程槽；`dispatch` 对 `TimeoutExpired` 回 rc=3 并记日志 |
+| 动作超时 | 每个动词 `run(..., timeout=30~180)` | 超时 rc=3，日志一行「超时」，不挂死 |
+| 响应上限 | `PRIVD_MAX_RESP=262144`，请求 `PRIVD_MAX_REQ=4096` | 超大输出被截断，不撑爆面板侧读循环 |
+| socket 生命周期 | 启动时 `unlink` 死 socket 再 bind；`chmod 0600` + `chown` 面板 uid | 启动顺序错会留旧 socket；`journalctl` 看「privd 就绪」行核对 uid |
+| 日志 | `/var/lib/fnos-tv/privileged.log`（>1MB 自滚动到 `.1`），`/var/log/fntv-privileged.log` 是软链 | 每次调用一行：谁（uid/pid）、何时、动词、rc、输出前 200 字 |
+| 进程崩溃 | `Restart=` 由单元决定；崩了面板立刻 fail-closed | 面板报「特权服务不可用」，不是静默降级 |
+
+**后续要盯的**：线程数上限是硬编码 6，慢动作（`mediatv-login` 90s、
+`app-start` 180s）叠加时会排队；若面板出现「特权动作偶发变慢」，先看这 6 个
+槽是不是被长动作占满，再考虑按动词分池或改异步任务表。
+
+### 10.3 接口权限表（`app/lib/fntv_contracts/api.py::ROUTES`）
+
+面板 HTTP 侧每个接口的权限声明在一张表里，判定只走一个入口
+`Handler._route_gate`。**没登记的路径一律 404，不「默认放行」**——新增接口
+忘了登记是「打不开」而不是「谁都能打开」，首装安装入口漏登记（2.7.90 修）
+就是这么暴露的。
+
+| 权限类 | 含义 | 典型接口 |
+| --- | --- | --- |
+| `public` | 无需登录 | `/`、`/login`、`/set-password`、`POST /api/login` |
+| `session` | 已登录的浏览器会话 | `/api/status`、`/api/config`(GET)、`/api/install`、应用清单与直播源 |
+| `session_or_local` | 已登录，**或**可信本机调用（回环 + `X-FNTV-Local` 口令） | `/api/remote/cmd`、`/api/ai/chat`、`/api/app-start`、`/api/tv-voice` |
+| `admin` | 已登录且请求不是转发进来的 | 改面板口令、AI/TTS 配置、影视TV 保存、`POST /api/config` |
+| `local` | 只接受可信本机调用 | `/api/remote/ping` |
+
+- 变更类接口除权限类外还声明 body：`json` 必须是 JSON（拦跨站表单），
+  `raw` 允许二进制上传（插件包）。
+- `session_or_local` 的「local」判定 = 回环地址 + `paths.LOCAL_TOKEN` 口令，
+  供桌面进程（启动器、遥控代理、语音）使用；两条路任一不满足就退回
+  「必须已登录」。
+- **测试**：`tests/test_audit_v3.py` 遍历 `ROUTES` 断言每个接口都在权限表里；
+  漏登记直接红。
+
+### 10.4 rekick 收编（2.7.94）：全文件最后一处拼 shell 串已移除
+
+`act_rekick` 原来是 helper 里唯一违反文件头第 3 条的动作：
+
+```python
+systemd-run --unit fnos-tv-gwfix ... /bin/sh -c \
+    "sleep 20; appcenter-cli stop fnos-desktop; sleep 2; appcenter-cli start fnos-desktop"
+```
+
+内容是写死的常量、无用户输入，实际风险低，但「不经 shell、不拼命令字符串」
+是自己定的规矩，全文件唯一一处例外就等于规矩没有约束力。2.7.94 收编方式：
+
+- 三步写进随包单元 `app/packaging/fntv-gwfix.service` 的多条顺序
+  `ExecStart`（`Type=oneshot`，systemd 本身就按顺序执行，不需要 shell）；
+- `act_rekick` 退化成 `unit_start(conf, "fntv-gwfix.service")`，与
+  `install` / `desktop-apply` 等动词同构；
+- 面板侧 `_schedule_app_rekick` 同步删掉 `systemd-run /bin/sh -c`，
+  root 分支只发 `systemctl start --no-block fntv-gwfix.service`，
+  非 root 分支走 privd 动词 `rekick`；
+- 单元进 `cmd/privileged_setup.sh` 安装清单与 `tools/build_fpk.sh` 必检清单；
+- 静态测试钉住：helper 可执行代码里不得出现 `/bin/sh` 与 `"-c"`
+  （tokenize 掉注释与 docstring 后断言），单元的 `ExecStart` 列表逐条精确匹配。
+

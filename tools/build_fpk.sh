@@ -238,6 +238,9 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "packaging/fntv-desktop@.service",
                  "packaging/fntv-autostart@.service",
                  "packaging/fntv-desktop-apply.service",
+                # 网关路由重注册的固定单元：helper rekick 动词直接 start 它，
+                # 漏了这个动词会静默失败（2.7.94 起不再 systemd-run 拼 shell 串）。
+                "packaging/fntv-gwfix.service",
                  # 特权 helper 已是独立 root 守护（fntv-privd），不再走 sudoers；
                  # 少了单元文件装出来就只剩一个 CLI，运维才发现，故必检。
                  "packaging/fntv-privd.service",

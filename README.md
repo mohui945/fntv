@@ -23,6 +23,23 @@
 
 ## 更新日志
 
+### 未发布（main，本体 2.7.94）
+
+特权面按自己定的设计约束收口，暂未发版。
+
+- **rekick 去掉 shell 串**：helper 文件头第 3 条写死「不经 shell、不拼命令字符串」，
+  而 `act_rekick` 是全文件唯一一处 `systemd-run /bin/sh -c "sleep 20; …"`。内容是
+  写死的常量、无用户输入，但规矩是自己定的。三步改写进随包固定单元
+  `fntv-gwfix.service` 的顺序 ExecStart，动词退化成 `systemctl start`，面板侧同步
+  去串；静态测试钉住 helper 可执行代码里不再出现 `/bin/sh` 与 `"-c"`。
+- **appcenter-cli 路径修复**：真身在 `/usr/trim/bin`，helper 写死的
+  `/usr/bin/appcenter-cli` 本机不存在，`app-start` 动作会直接 OSError。改为固定
+  候选列表逐个找（`/usr/trim/bin` → `/usr/local/bin` → `/usr/bin`）。
+- **文档**：`docs/privileged-separation.md` 新增第 10 节——privd 常驻服务的运行
+  形状、双校验与 fail-closed、健壮性观察点（每连接一线程、6 槽上限、超时、日志），
+  以及面板接口权限表 ROUTES 五类权限（public / session / session_or_local /
+  admin / local）的对照说明；同步改掉 2.7.76 时代已过时的 sudoers 表述。
+
 ### v0.0.9（2026-12-14）对比 v0.0.8
 
 本体从 2.7.92 升到 2.7.93。这一版只盯两件事：语音识别别再「看起来能用其实很差」，

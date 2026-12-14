@@ -128,6 +128,42 @@ def test_helper_has_no_shell_sink():
     src = open(HELPER_PATH, encoding="utf-8").read()
     for bad in ("shell=True", "os.system", "eval(", "os.exec", "popen("):
         assert bad not in src, "helper 出现危险调用：%s" % bad
+    # 设计约束第 3 条：动作一律「固定单元 or 固定参数子命令」，不拼命令串。
+    # 2.7.94 收编 act_rekick 前，这里是全文件唯一一处拼 shell 串；内容是
+    # 常量、无用户输入，但规矩是自己定的，静态断言把它钉住。注释与 docstring
+    # 里回顾历史的字样不算——只看真正会被执行的代码（tokenize 掉 STRING/COMMENT）。
+    import io
+    import tokenize
+    code = ""
+    for tok in tokenize.tokenize(io.BytesIO(src.encode("utf-8")).readline):
+        if tok.type in (tokenize.COMMENT, tokenize.STRING):
+            continue
+        code += tok.string
+    assert "/bin/sh" not in code, "helper 出现 shell 执行通道"
+    assert '"-c"' not in code, "helper 出现 -c 拼串参数"
+
+
+def test_rekick_uses_fixed_unit_not_shell():
+    """rekick 动词 = start 随包固定单元，三步写在单元的顺序 ExecStart 里。"""
+    unit = os.path.join(PKG_DIR, "fntv-gwfix.service")
+    text = open(unit, encoding="utf-8").read()
+    execs = [line.split("=", 1)[1].strip() for line in text.splitlines()
+             if line.startswith("ExecStart=")]
+    assert execs == [
+        "/bin/sleep 20",
+        "/usr/trim/bin/appcenter-cli stop fnos-desktop",
+        "/bin/sleep 2",
+        "/usr/trim/bin/appcenter-cli start fnos-desktop",
+    ], execs
+    src = open(HELPER_PATH, encoding="utf-8").read()
+    body = src.split("def act_rekick", 1)[1].split("\ndef ", 1)[0]
+    assert 'unit_start(conf, "fntv-gwfix.service")' in body
+    # 可执行部分（去掉 docstring）里不能再有 systemd-run / run([...])：
+    # 动作只有「start 固定单元」一条路，不自己拼命令。
+    parts = body.split('"""')
+    code = parts[0] + (parts[2] if len(parts) > 2 else "")
+    assert "systemd-run" not in code
+    assert "run(" not in code
 
 
 def test_no_sudoers_whitelist_remains():

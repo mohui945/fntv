@@ -1,0 +1,23 @@
+# 网关路由重注册：停再起本应用，促使 sac 重新推一次 upstream register。
+#
+# 为什么不用重启网关：实测 kankan 2026-12-09 重启 trim_http_cgi 不产生
+# register 事件；对 running 的应用只发 start 是 no-op；只有 stop + start
+# 会真的注册回来（详见 panel_install._schedule_app_rekick 的注释）。
+#
+# 为什么是固定单元而不是 systemd-run /bin/sh -c：helper 文件头第 3 条
+# 设计约束写死「动作全部写死在表里，不经 shell、不拼命令字符串」。三步
+# （sleep 20 / stop / sleep 2 / start）写成多条顺序 ExecStart，语义一样，
+# 但整条命令串不再由任何进程在运行时拼出来。
+#
+# 不设 PartOf / 不进本应用 cgroup：这个动作本身要把面板停掉，单元必须
+# 活在应用外面，否则停面板的第一步就把自己收走了。
+[Unit]
+Description=飞牛TV桌面 网关路由重注册（停再起本应用）
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sleep 20
+ExecStart=/usr/trim/bin/appcenter-cli stop fnos-desktop
+ExecStart=/bin/sleep 2
+ExecStart=/usr/trim/bin/appcenter-cli start fnos-desktop
+TimeoutStartSec=180

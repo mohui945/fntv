@@ -138,9 +138,11 @@ def test_restart_fail_schedules_app_rekick(monkeypatch):
     """
     calls, logs = _fake_env(monkeypatch, [REMOVE], restart_succeeds=False)
     panel.ensure_gateway_upstream()
-    assert any("systemd-run" in c[0] for c in calls), calls
-    unit_call = [c for c in calls if "systemd-run" in c[0]][0]
-    assert "fnos-tv-gwfix" in " ".join(unit_call)
+    # 2.7.94：不再 systemd-run /bin/sh -c 拼串，只 start 随包固定单元。
+    unit_call = [c for c in calls if "fntv-gwfix.service" in " ".join(c)]
+    assert unit_call, calls
+    assert unit_call[0][:2] == ["systemctl", "start"], unit_call
+    assert not any("-c" in c for c in calls), "不该出现拼 shell 串：%r" % calls
     assert any("已安排" in m for m in logs)
 
 
@@ -149,5 +151,5 @@ def test_rekick_respects_cooldown(monkeypatch):
     calls, logs = _fake_env(monkeypatch, [REMOVE], restart_succeeds=False)
     panel.ensure_gateway_upstream()
     panel.ensure_gateway_upstream()
-    assert len([c for c in calls if "systemd-run" in c[0]]) == 1
+    assert len([c for c in calls if "fntv-gwfix.service" in " ".join(c)]) == 1
     assert any("先等 sac 自己补" in m for m in logs)

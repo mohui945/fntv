@@ -647,15 +647,20 @@ def _gateway_upstream_state():
     return state
 
 
-def _schedule_app_rekick(delay=20, cooldown=900):
+def _schedule_app_rekick(cooldown=900):
     """安排一次「先停后起」本应用，让 sac 重新推一次 upstream register。
 
     为什么不是重启网关：实测 kankan 2026-12-09 上重启 trim_http_cgi 不产生
     register 事件（日志里最后一条还是 remove，网关里依旧没有这条路由）；
     对一个 running 的应用只发 start 也是 no-op（"is already started"）；
     只有 stop + start 会真的注册回来（20:33:18 那条 register 就是这么来的）。
-    这个动作会停掉面板本身，所以必须交给独立的 systemd 瞬时单元去做 ——
-    它不在本应用的 cgroup 里，面板被停掉不会把它一起带走。
+
+    动作本身写死在随包单元 fntv-gwfix.service（sleep 20 → stop → sleep 2 →
+    start，多条顺序 ExecStart），这里只 `systemctl start` 它：不拼命令串、
+    不走 shell。原实现是 `systemd-run /bin/sh -c "sleep %d; ..."`，虽然 delay
+    只有 20 一个取值、无用户输入，但拼串这条路本身违反 helper 的设计约束
+    （文件头第 3 条），面板侧不该留第二套写法。单元不在本应用 cgroup 里，
+    面板被停掉不会把它一起带走。
     """
     try:
         now = _P.time.time()
@@ -673,15 +678,14 @@ def _schedule_app_rekick(delay=20, cooldown=900):
         with open(_P.APP_REKICK_STAMP, "w", encoding="utf-8") as fh:
             fh.write("%.0f" % now)
         if _P.am_root():
-            rc, out = _P.run(["systemd-run", "--unit", _P.APP_REKICK_UNIT,
-                           "--description", "fnos-tv 网关路由重注册",
-                           "--collect", "/bin/sh", "-c",
-                           "sleep %d; appcenter-cli stop fnos-desktop; sleep 2; "
-                           "appcenter-cli start fnos-desktop" % delay], timeout=30)
+            # root（安装回调）直接 start 固定单元；面板侧 helper() 拒绝 root
+            # 调用，所以这里不绕 privd，但同样只发固定参数、不经 shell。
+            rc, out = _P.run(["systemctl", "start", "--no-block",
+                              _P.APP_REKICK_UNIT], timeout=30)
         else:
             rc, out = _P.helper("rekick", timeout=30)
-        _P.log("网关路由缺失：已安排 %d 秒后停/起本应用让 sac 重新注册（rc=%s %s）"
-            % (delay, rc, (out or "").strip()[:80]))
+        _P.log("网关路由缺失：已安排 20 秒后停/起本应用让 sac 重新注册"
+               "（rc=%s %s）" % (rc, (out or "").strip()[:80]))
         return rc == 0
     except Exception as exc:                   # noqa: BLE001
         _P.log("安排应用重拉失败：%r" % (exc,))

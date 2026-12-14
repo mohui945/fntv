@@ -92,7 +92,7 @@ render() {
 
 for u in fnos-desktop-panel.service fntv-install.service fntv-hw@.service \
          fntv-desktop@.service fntv-autostart@.service fntv-desktop-apply.service \
-         fntv-privd.service; do
+         fntv-privd.service fntv-gwfix.service; do
     [ -f "${SRC_UNITS}/${u}" ] || { plog "缺少单元模板 ${u}"; exit 1; }
     render "${SRC_UNITS}/${u}" > "/etc/systemd/system/${u}.tmp" || exit 1
     chmod 0644 "/etc/systemd/system/${u}.tmp"
