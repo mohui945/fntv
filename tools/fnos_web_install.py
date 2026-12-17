@@ -43,6 +43,17 @@ import urllib.parse
 import urllib.request
 
 CDP = os.environ.get("FNOS_WEB_CDP") or "http://127.0.0.1:9222"
+# 面板协议：老机器只开 http（5666 没有 TLS），新机器默认跳 https。
+# 以前这里写死 https://，在只有 http 的机器上必然「登录失败」，所以改成可按环境覆盖。
+SCHEME = os.environ.get("FNOS_WEB_SCHEME") or ""
+
+
+def _base(host):
+    """把 host 归一成带协议、不带尾斜杠的基地址。"""
+    host = (host or "").strip().rstrip("/")
+    if host.startswith("http://") or host.startswith("https://"):
+        return host
+    return "%s://%s" % (SCHEME or "https", host)
 
 
 def http_json(url, method="GET"):
@@ -86,7 +97,7 @@ def pick_target(host):
     for t in pages:
         if host in (t.get("url") or ""):
             return t
-    u = "https://%s/" % host
+    u = _base(host) + "/"
     t = http_json(CDP + "/json/new?" + urllib.parse.quote(u, safe=":/?=&"),
                   method="PUT")
     time.sleep(2)
@@ -112,14 +123,14 @@ def is_logged_in(c, host=None):
         return True
     if not host:
         return False
-    probe = api(c, "https://%s/app-center/v1/update/status" % host,
+    probe = api(c, _base(host) + "/app-center/v1/update/status",
                 {"taskId": "auth-probe"})
     return probe.get("code") == 0
 
 
 def do_login(c, host, user, pwd):
     """在登录页填表点登录。React 受控输入要用原生 setter 才会更新 state。"""
-    c.send("Page.navigate", {"url": "https://%s/login" % host})
+    c.send("Page.navigate", {"url": _base(host) + "/login"})
     time.sleep(4)
     js = """(function(){
       function setv(el,v){
@@ -217,7 +228,7 @@ def main():
             return 2
         print("登录成功")
 
-    base = "https://%s" % a.host
+    base = _base(a.host)
 
     r1 = api(c, base + "/app-center/v1/download/task",
              {"packageSourceType": "file", "path": a.fpk})

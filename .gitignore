@@ -7,9 +7,19 @@ __pycache__/
 *.pyc
 .kotlin/
 *.fpk
-# 语音资源只留必要的那一份（Vosk 中文小模型 66MB + vosk/srt/tqdm/cffi）。
-# SenseVoice（228MB 模型 + 44MB sherpa 推理库）已从精简版下线，别再加回来：
-# 它撑爆 GitHub 单文件限制，也只有在 J3455 上快一点。
+# 语音资源只留随包所需的运行时/小库；Vosk 中文小模型与 SenseVoice 模型不随仓、不随包，
+# 由面板「语音模型」在安装后下载到 /usr/local/share/fnos-tv-voice/（带 sha256 校验）。
+# 别把大模型加回来：会撑爆 GitHub 单文件限制，也会把安装包撑大。
 
 # 本机运行时产物
 .local/
+
+# 开发者证书材料（私钥绝不入库）
+certs/
+
+# 发布归档与发布记录（不提交）
+release-archive/
+release-*.txt
+
+# 发布门禁运行记录（本地/流水线生成，不提交）
+release-gates/

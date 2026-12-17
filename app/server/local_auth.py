@@ -39,13 +39,23 @@ _HOME = None
 
 
 def _read(path):
+    """读口令：不跟随符号链接，只接受普通文件（审计 V4-P1）。"""
     if not path:
         return ""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as fh:
             tok = fh.read(200).strip()
     except OSError:
         return ""
+    finally:
+        os.close(fd)
     return tok if 16 <= len(tok) <= 128 else ""
 
 
@@ -88,33 +98,76 @@ def _write(tok):
     安装脚本（root）会先把这份建好并设好属主/属组；面板侧只在缺失时兜底写。
     非 root 时 chown 到 root 一定失败（以前就是静默失败，留下 fnos-desktop:AppUsers
     的空组属组），所以这里不再假装能 chown 给 root：只有 root 才改属主。
+
+    审计 V4-P1（2026-12-14）：以前是固定名 `local.token.tmp` + O_CREAT|O_TRUNC，
+    没有任何 O_EXCL / O_NOFOLLOW，写完后还按**路径** chown / chmod。shared 目录
+    属主就是面板用户，于是面板 UID（或任何以面板 UID 执行的代码）可以预先把
+    `local.token.tmp` 做成指向别处的链接，再经合法的 local-token 动作让 root
+    跟随链接截断目标、写入令牌、把目标 chown 成面板 UID —— 目标是
+    /var/apps 里会被 root 执行的面板代码时就是 root 代码执行。
+
+    现在的做法：
+      * 目录用 O_DIRECTORY|O_NOFOLLOW 打开，之后所有动作都作用在这个 fd 上，
+        目录被换成链接只会让打开失败，不会顺着链接跑；
+      * 临时文件用随机名 + O_CREAT|O_EXCL|O_NOFOLLOW，不可能被预置成链接；
+      * fchown / fchmod / write / fsync 全在同一个 fd 上完成，最后
+        os.replace(src_dir_fd=, dst_dir_fd=) 原子替换，全程不碰路径字符串。
     """
     # 目录从 AUTH_PATH 推出来（而不是写死 SHARED_DIR）：测试/特殊部署把
     # AUTH_PATH 指到别处时，写盘必须跟着走，否则会出现「测试里永远写不进去」。
     directory = os.path.dirname(AUTH_PATH) or SHARED_DIR
+    name = os.path.basename(AUTH_PATH) or "local.token"
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    dfd = -1
     try:
-        os.makedirs(directory, exist_ok=True)
+        os.makedirs(directory, mode=0o755, exist_ok=True)
+        dfd = os.open(directory, os.O_RDONLY | o_dir | o_nofollow | o_cloexec)
         try:
-            os.chmod(directory, 0o755)
+            os.fchmod(dfd, 0o755)
         except OSError:
             pass
-        tmp = AUTH_PATH + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(tok + "\n")
         try:
-            owner = os.stat(directory).st_uid if os.geteuid() == 0 else -1
+            owner = os.fstat(dfd).st_uid if os.geteuid() == 0 else -1
         except OSError:
             owner = -1
+        gid = _shared_gid()
+        tmp = ".%s.%s.tmp" % (name, secrets.token_hex(8))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow
+                     | o_cloexec, 0o600, dir_fd=dfd)
         try:
-            os.chown(tmp, owner, _shared_gid())
-        except OSError:
-            pass                 # 安装脚本会再修一次；读不到时 ensure 会重试
-        os.replace(tmp, AUTH_PATH)
-        os.chmod(AUTH_PATH, 0o640)
+            data = (tok + "\n").encode("utf-8")
+            off = 0
+            while off < len(data):
+                off += os.write(fd, data[off:])
+            try:
+                os.fchown(fd, owner, gid)
+            except OSError:
+                pass             # 安装脚本会再修一次；读不到时 ensure 会重试
+            os.fchmod(fd, 0o640)
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        except BaseException:
+            os.close(fd)
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
         return True
     except OSError:
         return False
+    finally:
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
 
 
 def desktop_home():

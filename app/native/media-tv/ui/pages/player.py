@@ -58,26 +58,47 @@ def pulse_default_sink():
     return ""
 
 
-def sink_supports_spdif(sink):
-    """这个输出口能不能送 IEC61937（Dolby/DTS 原码）。
+def spdif_formats_in_sinks_text(sink, text):
+    """从 `pactl list sinks` 的输出判断这个 sink 到底能不能送 IEC61937 原码。
 
-    直通只对 HDMI 接功放/回音壁有意义。往 3.5mm 模拟口塞 EAC3 帧的结果是
-    **一声不响**，用户会以为「开了直通电视就没声音了」。判定故意放宽一点，
-    别把真能直通的机器误判成不支持。
+    不能只看名字里有没有 hdmi —— 真正决定能不能直通的是**对端在 EDID/ELD 里
+    声明了什么**。PulseAudio 把 sink 认得的编码写在 `Formats:` 段里：显示器
+    只声明 LPCM 2ch 时那里只有 `pcm`，这时送原码的后果不是「声音差点」，而是
+    mpv 的 pulse AO 直接起不来：真机 laomi + T270LG 屏实测日志
+    `requested format: 192000 Hz, stereo channels, spdif-eac3` →
+    `[ao/pulse] Stream failed` → `Failed to initialize audio driver 'pulse'`，
+    之后 14 秒一条 sink-input 都没有，整片静音。
     """
     if not sink:
         return False
-    if "hdmi" in sink.lower():
-        return True
+    blocks = [c for c in (str(text or "")).split("Sink #") if ("Name: " + sink) in c]
+    if not blocks:
+        return False
+    low = "\n".join(blocks).lower()
+    key = "formats:"
+    if key in low:
+        # Formats 段存在就以它为准：逐个编码行收集，遇到下一个不缩进行的字段停
+        tail = low.split(key, 1)[1].splitlines()
+        enc = []
+        for line in tail:
+            if line.strip() and not line.startswith((" ", "\t")):
+                break
+            enc.append(line.strip())
+        joined = " ".join(enc)
+        return "iec61937" in joined or "iec958" in joined
+    # 老 PulseAudio 没有 Formats 段，只能按名字猜（hdmi 出去通常能直通）
+    return "hdmi" in sink.lower()
+
+
+def sink_supports_spdif(sink):
+    """这个输出口能不能送 IEC61937（Dolby/DTS 原码）。"""
+    if not sink:
+        return False
     try:
         out = subprocess.run(["pactl", "list", "sinks"], capture_output=True, text=True, timeout=2)
     except Exception:
         return False
-    blocks = [c for c in (out.stdout or "").split("Sink #") if ("Name: " + sink) in c]
-    low = "\n".join(blocks).lower()
-    if not low:
-        return False
-    return "iec958" in low or "iec61937" in low or "active port: hdmi" in low
+    return spdif_formats_in_sinks_text(sink, out.stdout)
 # ---------------------------------------------------------------- 设计稿尺寸（1920x1080）
 # 全部取自原版截图 1280x720 * 1.5 的测量值，实际绘制统一经 T.S() 缩放。
 MARGIN = 80                   # 左右内容边距（原版 54@720）
@@ -796,10 +817,11 @@ class PlayerPage(Page):
                 if sink_supports_spdif(sink):
                     extra = ["--audio-spdif=" + SPDIF_FORMATS]
                 else:
-                    # 输出口不是 HDMI：真送原码只会静音。这里按 PCM 走，并说清楚原因，
-                    # 别让用户对着一片安静的画面猜。
+                    # 输出口送不了 IEC61937（显示器/功放没声明 AC3/DTS 解码能力，
+                    # 或干脆是 3.5mm 模拟口）：真送原码只会静音。按 PCM 走，并说
+                    # 清楚原因，别让用户对着一片安静的画面猜。
                     self.audio_spdif = False
-                    self.toast("当前输出口不支持源码直通，已按 PCM 输出", 3000)
+                    self.toast("当前输出不支持源码直通（显示器/功放没声明 AC3/DTS），已按 PCM 输出", 3200)
             self.mpv = MpvPlayer(int(self.video.winId()), self.play_url,
                                  self.ctx.api.token, hwdec="vaapi" if hw else "no",
                                  extra_args=extra or None)
@@ -1203,8 +1225,9 @@ class PlayerPage(Page):
         self._set_mpv_prop("audio-spdif", SPDIF_FORMATS if enabled else "")
         if self.audio_spdif and not sink_supports_spdif(pulse_default_sink()):
             # 允许用户设（可能正打算接功放），但先把后果说明白：
-            # 模拟口收到 EAC3/DTS 原码是没声音的，不是播放器坏了。
-            self.toast("当前输出口不是 HDMI，开了直通可能没声音", 3000)
+            # 输出口（或接在它上面的设备）不认 EAC3/DTS 原码时是没声音的，
+            # 不是播放器坏了。
+            self.toast("当前输出不支持源码直通（显示器/功放没声明 AC3/DTS），开了会没声音", 3200)
 
     # ---------------- OSD 显隐 / 布局 ----------------
     def title_text(self):

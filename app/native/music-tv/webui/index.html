@@ -1,0 +1,620 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音乐 tv · 设置</title>
+<style>
+:root{
+  --bg:#0a0c11; --card:#14171e; --field:#1b1f29; --line:rgba(255,255,255,.08);
+  --text:#e9edf2; --muted:#8d95a5; --accent:#f26a3d; --accent2:#ff8a5c;
+  --ok:#49cf8a; --err:#ff6b6b; --warn:#e9b44c;
+}
+*{box-sizing:border-box}
+html,body{min-height:100%}
+body{
+  margin:0; color:var(--text);
+  background:radial-gradient(1100px 560px at 50% -12%, #222a3a 0%, #0a0c11 58%) fixed;
+  font:15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  display:flex; align-items:flex-start; justify-content:center; padding:28px 16px 44px;
+}
+.card{
+  width:100%; max-width:660px; padding:28px 28px 20px;
+  background:linear-gradient(180deg, #171a22 0%, #12151b 100%);
+  border:1px solid var(--line); border-radius:20px;
+  box-shadow:0 24px 60px rgba(0,0,0,.45);
+}
+header{display:flex; align-items:center; gap:14px; margin-bottom:20px}
+.logo{
+  width:46px; height:46px; border-radius:14px; flex:0 0 auto;
+  display:grid; place-items:center; font-size:24px; color:#fff;
+  background:linear-gradient(135deg, var(--accent) 0%, #d94f27 100%);
+  box-shadow:0 8px 24px rgba(242,106,61,.35);
+}
+h1{margin:0; font-size:21px; font-weight:650; letter-spacing:.2px}
+.sub{margin:2px 0 0; color:var(--muted); font-size:12.5px}
+.status{
+  display:flex; align-items:center; gap:9px; min-height:42px; margin-bottom:16px;
+  padding:10px 13px; background:#10131a; border:1px solid var(--line);
+  border-radius:12px; font-size:13px; color:var(--muted);
+}
+.dot{width:9px; height:9px; border-radius:50%; background:#5a6170; flex:0 0 auto; transition:background .15s}
+.dot.ok{background:var(--ok); box-shadow:0 0 0 4px rgba(73,207,138,.12)}
+.dot.err{background:var(--err); box-shadow:0 0 0 4px rgba(255,107,107,.12)}
+.dot.warn{background:var(--warn); box-shadow:0 0 0 4px rgba(233,180,76,.12)}
+.status .txt{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.tabs{
+  display:flex; gap:6px; padding:5px; margin-bottom:20px; overflow-x:auto;
+  background:#10131a; border:1px solid var(--line); border-radius:14px;
+}
+.tab{
+  flex:1 0 auto; padding:9px 14px; border:0; border-radius:10px; cursor:pointer;
+  background:none; color:#9aa3b3; font:inherit; font-size:13.5px; font-weight:600; white-space:nowrap;
+  transition:background .15s, color .15s;
+}
+.tab.active{background:linear-gradient(135deg, var(--accent2), var(--accent)); color:#fff;
+  box-shadow:0 6px 18px rgba(242,106,61,.25)}
+.panel{display:none}
+.panel.active{display:block; animation:fade .18s ease}
+@keyframes fade{from{opacity:0; transform:translateY(4px)} to{opacity:1; transform:none}}
+form{display:flex; flex-direction:column; gap:15px}
+label{display:flex; flex-direction:column; gap:7px; font-size:13px; color:#b6bdcb}
+label .hint{font-size:12px; color:var(--muted); margin-top:-2px}
+input[type=text], input[type=password]{
+  width:100%; height:46px; padding:0 14px; font-size:15px; font-family:inherit;
+  color:var(--text); background:var(--field); border:1px solid var(--line);
+  border-radius:11px; outline:none; transition:border-color .15s, box-shadow .15s;
+}
+input::placeholder{color:#5c6373}
+input[type=text]:focus, input[type=password]:focus{border-color:rgba(242,106,61,.7); box-shadow:0 0 0 4px rgba(242,106,61,.13)}
+.row{display:flex; align-items:center; justify-content:space-between; gap:16px; padding:13px 0; border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.row .label{font-size:13.5px; color:#c6ccd6}
+.row .desc{font-size:12px; color:var(--muted); margin-top:2px}
+.actions{display:flex; gap:12px; margin-top:22px}
+button{font-family:inherit}
+.primary, .ghost{
+  height:46px; border-radius:11px; font-size:15px; font-weight:600; cursor:pointer;
+  transition:transform .08s, filter .15s, background .15s;
+}
+.primary:active, .ghost:active{transform:translateY(1px)}
+button:disabled{opacity:.55; cursor:default}
+.primary{
+  flex:1; border:0; color:#fff;
+  background:linear-gradient(135deg, var(--accent2), var(--accent));
+  box-shadow:0 10px 24px rgba(242,106,61,.28);
+}
+.primary:hover:not(:disabled){filter:brightness(1.06)}
+.ghost{flex:0 0 132px; color:#cfd5df; background:#1d222c; border:1px solid var(--line)}
+.ghost:hover:not(:disabled){background:#232935}
+.ghost.small{flex:none; height:38px; padding:0 16px; font-size:13.5px}
+.note{color:#7d8595; font-size:12.5px; line-height:1.7; margin:16px 0 0}
+.chips{display:flex; flex-wrap:wrap; gap:8px; margin-top:6px}
+.chip{
+  padding:9px 14px; border-radius:10px; cursor:pointer;
+  background:#1b1f29; border:1px solid var(--line); color:#c6ccd6;
+  font:inherit; font-size:13.5px; transition:background .12s, border-color .12s, color .12s;
+}
+.chip:hover{border-color:rgba(255,255,255,.18)}
+.chip.active{background:rgba(242,106,61,.16); border-color:rgba(242,106,61,.7); color:#ffb59a}
+.slider-row{display:flex; align-items:center; gap:14px; margin-top:14px}
+input[type=range]{
+  -webkit-appearance:none; appearance:none; width:100%; height:6px; border-radius:3px;
+  background:linear-gradient(90deg, var(--accent) 0%, var(--accent) 50%, #2a303c 50%, #2a303c 100%);
+  outline:none; cursor:pointer;
+}
+input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none; width:20px; height:20px; border-radius:50%;
+  background:#fff; border:3px solid var(--accent); box-shadow:0 2px 8px rgba(0,0,0,.4);
+}
+input[type=range]::-moz-range-thumb{
+  width:16px; height:16px; border-radius:50%; background:#fff; border:3px solid var(--accent);
+}
+.val{min-width:56px; text-align:right; font-variant-numeric:tabular-nums; color:#ffb59a; font-weight:600}
+.eq-grid{display:grid; grid-template-columns:repeat(10, minmax(0, 1fr)); gap:12px 4px; margin-top:16px}
+.eq-band{display:flex; flex-direction:column; align-items:center; gap:6px}
+.eq-band .freq{font-size:11.5px; color:var(--muted)}
+.eq-band .db{font-size:11.5px; color:#ffb59a; font-variant-numeric:tabular-nums}
+.eq-band input[type=range]{height:110px; width:6px; writing-mode:vertical-lr; direction:rtl;
+  background:linear-gradient(0deg, #2a303c 0%, #2a303c 50%, var(--accent) 50%, var(--accent) 100%)}
+.eq-band input[type=range]::-webkit-slider-thumb{width:18px; height:18px}
+.switch{
+  position:relative; width:52px; height:30px; border-radius:15px; flex:0 0 auto;
+  background:#2a303c; cursor:pointer; transition:background .15s;
+}
+.switch::after{
+  content:""; position:absolute; top:3px; left:3px; width:24px; height:24px; border-radius:50%;
+  background:#e6e9ee; transition:transform .15s;
+}
+.switch.on{background:var(--accent)}
+.switch.on::after{transform:translateX(22px)}
+.style-pick{display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:10px}
+.style-option{
+  padding:14px; border-radius:12px; cursor:pointer; text-align:left;
+  background:#1b1f29; border:1px solid var(--line); color:#c6ccd6; font:inherit;
+}
+.style-option.active{background:rgba(242,106,61,.14); border-color:rgba(242,106,61,.65); color:#ffb59a}
+.style-option strong{display:block; font-size:14px; margin-bottom:3px; color:#e9edf2}
+.style-option.active strong{color:#ffb59a}
+.style-option small{font-size:12px; color:var(--muted)}
+.meta{font-size:12.5px; color:var(--muted); line-height:1.9}
+.meta b{color:#c6ccd6; font-weight:600}
+.mono{font-family:ui-monospace, SFMono-Regular, Menlo, monospace; word-break:break-all; color:#8f97a6}
+.foot{
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  margin-top:18px; padding-top:16px; border-top:1px solid var(--line);
+  font-size:12.5px; color:#697082;
+}
+.foot .addr{font-family:ui-monospace, SFMono-Regular, Menlo, monospace}
+.link{
+  height:auto; padding:2px 0; border:0; background:none; color:#9aa3b3; font-size:12.5px;
+  text-decoration:underline; text-underline-offset:3px; cursor:pointer;
+}
+.link:hover{color:var(--accent2)}
+.toast{
+  position:fixed; left:50%; bottom:34px; max-width:88vw;
+  padding:11px 18px; border-radius:12px; font-size:13.5px;
+  background:#20242e; border:1px solid var(--line); color:#e9edf2;
+  box-shadow:0 12px 32px rgba(0,0,0,.5); pointer-events:none;
+  opacity:0; transform:translate(-50%,16px); transition:opacity .2s, transform .2s;
+}
+.toast.show{opacity:1; transform:translate(-50%,0)}
+.toast.err{border-color:rgba(255,107,107,.4)}
+.toast.ok{border-color:rgba(73,207,138,.4)}
+@media (max-width:520px){
+  body{padding:14px 10px 30px}
+  .card{padding:20px 16px 16px; border-radius:16px}
+  .actions{flex-direction:column-reverse}
+  .ghost{flex:auto}
+  .style-pick{grid-template-columns:1fr}
+  .eq-grid{grid-template-columns:repeat(5, 1fr)}
+}
+</style>
+</head>
+<body>
+<main class="card">
+  <header>
+    <div class="logo">♪</div>
+    <div>
+      <h1>音乐 tv · 设置</h1>
+      <p class="sub">全部设置都在这里改，电视上不用再拿遥控器输入</p>
+    </div>
+  </header>
+
+  <div id="status" class="status"><span class="dot"></span><span class="txt">正在读取当前配置…</span></div>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-tab="connect">连接</button>
+    <button class="tab" data-tab="play">播放</button>
+    <button class="tab" data-tab="eq">音效</button>
+    <button class="tab" data-tab="look">外观</button>
+    <button class="tab" data-tab="maint">维护</button>
+  </nav>
+
+  <!-- 连接 -->
+  <section class="panel active" id="panel-connect">
+    <form id="formConnect" autocomplete="off" onsubmit="return false">
+      <label>服务器地址
+        <input id="server" type="text" placeholder="192.168.5.17:5666/music" spellcheck="false">
+      </label>
+      <label>用户名
+        <input id="username" type="text" placeholder="飞牛账号" spellcheck="false">
+      </label>
+      <label>密码
+        <input id="password" type="password" placeholder="留空表示不修改">
+        <span class="hint" id="pwdhint">还没有保存密码</span>
+      </label>
+    </form>
+    <div class="actions">
+      <button class="primary" id="btnSaveConnect">保存并登录</button>
+      <button class="ghost" id="btnTest">测试连接</button>
+    </div>
+    <p class="note">保存时会先验证账号并拿到登录 token，再写进电视端配置；账号密码只存在电视机上。</p>
+  </section>
+
+  <!-- 播放 -->
+  <section class="panel" id="panel-play">
+    <div class="row">
+      <div><div class="label">播放模式</div><div class="desc">单曲播完后的行为</div></div>
+    </div>
+    <div class="chips" id="playModes"></div>
+    <div class="row" style="margin-top:8px">
+      <div><div class="label">应用内音量</div><div class="desc">播放器音量（不影响电视系统音量）</div></div>
+      <div class="val" id="volumeVal">100%</div>
+    </div>
+    <div class="slider-row">
+      <input id="volume" type="range" min="0" max="150" step="5" value="100">
+    </div>
+  </section>
+
+  <!-- 音效 -->
+  <section class="panel" id="panel-eq">
+    <div class="row">
+      <div><div class="label">音效预设</div><div class="desc">10 段均衡器，换歌和暂停都不会丢</div></div>
+    </div>
+    <div class="chips" id="eqPresets"></div>
+    <div id="eqCustomBox" style="display:none">
+      <div class="row" style="margin-top:12px">
+        <div><div class="label">自定义曲线</div><div class="desc">每段 ±12 dB，改动会随「保存设置」一起落盘</div></div>
+        <button class="ghost small" id="btnEqReset">全部归零</button>
+      </div>
+      <div class="eq-grid" id="eqGrid"></div>
+    </div>
+  </section>
+
+  <!-- 外观 -->
+  <section class="panel" id="panel-look">
+    <div class="row">
+      <div><div class="label">播放页样式</div><div class="desc">全屏播放器的主视觉</div></div>
+    </div>
+    <div class="style-pick" id="stylePick"></div>
+    <div class="row" style="margin-top:6px">
+      <div><div class="label">显示歌词</div><div class="desc">关闭后播放页只保留封面和控制</div></div>
+      <div class="switch" id="lyricsSwitch" role="switch" aria-checked="true"></div>
+    </div>
+  </section>
+
+  <!-- 维护 -->
+  <section class="panel" id="panel-maint">
+    <div class="row">
+      <div><div class="label">封面缓存</div><div class="desc" id="cacheDesc">统计中…</div></div>
+      <button class="ghost small" id="btnClearCache">清理</button>
+    </div>
+    <div class="row">
+      <div><div class="label">电视端应用</div><div class="desc" id="appDesc">状态未知</div></div>
+      <button class="ghost small" id="btnRestart">重启</button>
+    </div>
+    <div class="meta" id="about" style="margin-top:16px"></div>
+  </section>
+
+  <div class="actions" id="actionsSettings" style="display:none">
+    <button class="primary" id="btnSaveSettings">保存设置</button>
+    <button class="ghost" id="btnReload">重新读取</button>
+  </div>
+
+  <div class="foot">
+    <span class="addr" id="addr"></span>
+    <span>改动在电视端下次打开时生效</span>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var csrf = '';
+  var m = document.cookie.match(/(?:^|; )fnmt_csrf=([^;]*)/);
+  if (m) { csrf = m[1]; }
+
+  var state = null;
+  var cur = null;          // 当前编辑中的设置值
+
+  var toastTimer = null;
+  function toast(msg, kind) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (kind ? ' ' + kind : '');
+    if (toastTimer) { clearTimeout(toastTimer); }
+    toastTimer = setTimeout(function () { el.className = 'toast' + (kind ? ' ' + kind : ''); }, 4200);
+  }
+
+  function post(path, body) {
+    return fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF': csrf },
+      body: JSON.stringify(body || {})
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { throw new Error(j.error || ('请求失败 ' + r.status)); }
+        return j;
+      });
+    });
+  }
+
+  function busy(btn, on, text) {
+    if (on) {
+      btn.dataset.old = btn.textContent;
+      btn.textContent = text;
+      btn.disabled = true;
+    } else {
+      btn.textContent = btn.dataset.old || btn.textContent;
+      btn.disabled = false;
+    }
+  }
+
+  function setStatus(kind, text) {
+    var box = $('status');
+    box.querySelector('.dot').className = 'dot' + (kind ? ' ' + kind : '');
+    box.querySelector('.txt').textContent = text;
+    box.querySelector('.txt').title = text;
+  }
+
+  function fmtBytes(n) {
+    if (!n) { return '0 MB'; }
+    return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  // ---------- 渲染 ----------
+  function render(s) {
+    state = s;
+    $('server').value = s.server || '';
+    $('username').value = s.username || '';
+    $('password').value = '';
+    $('pwdhint').textContent = s.has_password ? '已保存密码，留空保持不变' : '还没有保存密码';
+    $('addr').textContent = location.protocol + '//' + location.host;
+
+    if (s.online) {
+      var parts = ['已连接 ' + (s.server_name || '服务器')];
+      if (s.server_version) { parts.push('v' + s.server_version); }
+      if (s.user_name) { parts.push('账号 ' + s.user_name); }
+      setStatus('ok', parts.join(' · '));
+    } else if (!s.server) {
+      setStatus('warn', '尚未配置服务器地址');
+    } else if (s.error) {
+      setStatus(s.has_password ? 'err' : 'warn', s.error);
+    } else {
+      setStatus('', '状态未知');
+    }
+
+    renderCache(s);
+    renderAbout(s);
+    if (s.settings) { loadSettings(s.settings); }
+  }
+
+  function renderCache(s) {
+    var c = s.cache || { bytes: 0, count: 0 };
+    $('cacheDesc').textContent = fmtBytes(c.bytes) + ' · ' + c.count + ' 张封面';
+    $('appDesc').textContent = s.app_running ? '正在电视上运行，改动需重启后生效' : '当前没在运行，下次打开读取新配置';
+  }
+
+  function renderAbout(s) {
+    var rows = [];
+    rows.push('<div>服务器：<b>' + (s.server_name || '未连接') +
+      (s.server_version ? ' · v' + s.server_version : '') + '</b></div>');
+    if (s.media_version) { rows.push('<div>媒体服务：<b>v' + s.media_version + '</b></div>'); }
+    if (s.config_path) { rows.push('<div class="mono">' + s.config_path + '</div>'); }
+    rows.push('<div>音效范围：<b>±' + (s.limits ? s.limits.gain : 12) + ' dB</b> · 音量上限 <b>' +
+      (s.limits ? s.limits.volume_max : 150) + '%</b></div>');
+    $('about').innerHTML = rows.join('');
+  }
+
+  function loadSettings(st) {
+    cur = {
+      play_mode: st.play_mode,
+      volume: st.volume,
+      player_style: st.player_style,
+      show_lyrics: st.show_lyrics,
+      eq_preset: st.eq_preset,
+      eq_custom: (st.eq_custom || []).slice(0, 10)
+    };
+    while (cur.eq_custom.length < 10) { cur.eq_custom.push(0); }
+    syncPlay();
+    syncEq();
+    syncLook();
+  }
+
+  // ---------- 播放 ----------
+  function syncPlay() {
+    var modes = state.play_modes || {};
+    var box = $('playModes');
+    box.innerHTML = '';
+    Object.keys(modes).forEach(function (k) {
+      var b = document.createElement('button');
+      b.className = 'chip' + (cur.play_mode === k ? ' active' : '');
+      b.textContent = modes[k];
+      b.onclick = function () { cur.play_mode = k; syncPlay(); };
+      box.appendChild(b);
+    });
+    $('volume').value = cur.volume;
+    $('volumeVal').textContent = cur.volume + '%';
+    paintRange($('volume'), cur.volume, 0, 150);
+  }
+
+  // ---------- 音效 ----------
+  var bands = ['31', '62', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'];
+
+  function syncEq() {
+    bands = state.bands || bands;
+    var presets = state.eq_presets || [];
+    var box = $('eqPresets');
+    box.innerHTML = '';
+    presets.forEach(function (p) {
+      var b = document.createElement('button');
+      b.className = 'chip' + (cur.eq_preset === p.key ? ' active' : '');
+      b.textContent = p.label;
+      b.onclick = function () { cur.eq_preset = p.key; syncEq(); };
+      box.appendChild(b);
+    });
+    var cb = document.createElement('button');
+    cb.className = 'chip' + (cur.eq_preset === 'custom' ? ' active' : '');
+    cb.textContent = '自定义';
+    cb.onclick = function () { cur.eq_preset = 'custom'; syncEq(); };
+    box.appendChild(cb);
+
+    var customOn = cur.eq_preset === 'custom';
+    $('eqCustomBox').style.display = customOn ? '' : 'none';
+    if (!customOn) { return; }
+    var grid = $('eqGrid');
+    grid.innerHTML = '';
+    bands.forEach(function (label, i) {
+      var wrap = document.createElement('div');
+      wrap.className = 'eq-band';
+      var db = document.createElement('div');
+      db.className = 'db';
+      db.textContent = fmtDb(cur.eq_custom[i]);
+      var sl = document.createElement('input');
+      sl.type = 'range';
+      sl.min = '-12'; sl.max = '12'; sl.step = '1';
+      sl.value = cur.eq_custom[i];
+      var freq = document.createElement('div');
+      freq.className = 'freq';
+      freq.textContent = label;
+      sl.oninput = function () {
+        cur.eq_custom[i] = Number(sl.value);
+        db.textContent = fmtDb(sl.value);
+      };
+      wrap.appendChild(db);
+      wrap.appendChild(sl);
+      wrap.appendChild(freq);
+      grid.appendChild(wrap);
+    });
+  }
+
+  function fmtDb(v) {
+    var n = Math.round(Number(v) || 0);
+    return (n > 0 ? '+' : '') + n;
+  }
+
+  // 横向 range 的已选进度条
+  function paintRange(el, value, lo, hi) {
+    var pct = ((value - lo) / (hi - lo)) * 100;
+    el.style.background = 'linear-gradient(90deg, var(--accent) 0%, var(--accent) ' + pct +
+      '%, #2a303c ' + pct + '%, #2a303c 100%)';
+  }
+
+  // ---------- 外观 ----------
+  function syncLook() {
+    var styles = state.player_styles || { cover: 'CD 封面', poster: '大海报' };
+    var desc = { cover: '转盘 + 封面，像一台 CD 机', poster: '整屏海报，视觉更沉浸' };
+    var box = $('stylePick');
+    box.innerHTML = '';
+    Object.keys(styles).forEach(function (k) {
+      var b = document.createElement('button');
+      b.className = 'style-option' + (cur.player_style === k ? ' active' : '');
+      b.innerHTML = '<strong>' + styles[k] + '</strong><small>' + (desc[k] || '') + '</small>';
+      b.onclick = function () { cur.player_style = k; syncLook(); };
+      box.appendChild(b);
+    });
+    var sw = $('lyricsSwitch');
+    sw.className = 'switch' + (cur.show_lyrics ? ' on' : '');
+    sw.setAttribute('aria-checked', cur.show_lyrics ? 'true' : 'false');
+  }
+
+  $('lyricsSwitch').addEventListener('click', function () {
+    cur.show_lyrics = !cur.show_lyrics;
+    syncLook();
+  });
+
+  $('volume').addEventListener('input', function () {
+    cur.volume = Number(this.value);
+    $('volumeVal').textContent = cur.volume + '%';
+    paintRange(this, cur.volume, 0, 150);
+  });
+
+  $('btnEqReset').addEventListener('click', function () {
+    cur.eq_custom = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    syncEq();
+  });
+
+  // ---------- 标签切换 ----------
+  var tabs = Array.prototype.slice.call($('tabs').querySelectorAll('.tab'));
+  function showTab(name) {
+    tabs.forEach(function (t) { t.classList.toggle('active', t.dataset.tab === name); });
+    Array.prototype.forEach.call(document.querySelectorAll('.panel'), function (p) {
+      p.classList.toggle('active', p.id === 'panel-' + name);
+    });
+    $('actionsSettings').style.display = (name === 'connect') ? 'none' : 'flex';
+  }
+  tabs.forEach(function (t) { t.addEventListener('click', function () { showTab(t.dataset.tab); }); });
+
+  // ---------- 读取 ----------
+  function loadState() {
+    return fetch('/api/music/state', { credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(render)
+      .catch(function (e) { setStatus('err', '读取配置失败：' + e.message); });
+  }
+
+  // ---------- 保存：连接 ----------
+  $('btnTest').addEventListener('click', function () {
+    var btn = this;
+    busy(btn, true, '测试中…');
+    post('/api/music/test', {
+      server: $('server').value.trim(),
+      username: $('username').value.trim(),
+      password: $('password').value
+    }).then(function (j) {
+      toast('连接成功：' + (j.server_name || '服务器') +
+        (j.server_version ? ' v' + j.server_version : '') + ' · 账号 ' + j.user_name, 'ok');
+      setStatus('ok', '测试通过：' + (j.server_name || '服务器') +
+        (j.server_version ? ' v' + j.server_version : '') + ' · ' + j.user_name);
+    }).catch(function (e) {
+      toast(e.message, 'err');
+      setStatus('err', '测试失败：' + e.message);
+    }).then(function () { busy(btn, false); });
+  });
+
+  $('btnSaveConnect').addEventListener('click', function () {
+    var btn = this;
+    busy(btn, true, '保存中…');
+    post('/api/music/save', {
+      server: $('server').value.trim(),
+      username: $('username').value.trim(),
+      password: $('password').value
+    }).then(function (j) {
+      toast('已保存：' + (j.result.server_name || '服务器') +
+        (j.result.server_version ? ' v' + j.result.server_version : '') + ' · ' + j.result.user_name, 'ok');
+      if (j.state) { render(j.state); }
+    }).catch(function (e) {
+      toast('保存失败：' + e.message, 'err');
+      setStatus('err', '保存失败：' + e.message);
+    }).then(function () { busy(btn, false); });
+  });
+
+  // ---------- 保存：其余设置 ----------
+  $('btnSaveSettings').addEventListener('click', function () {
+    var btn = this;
+    var body = {
+      play_mode: cur.play_mode,
+      volume: cur.volume,
+      player_style: cur.player_style,
+      show_lyrics: cur.show_lyrics,
+      eq_preset: cur.eq_preset,
+      eq_custom: cur.eq_custom
+    };
+    busy(btn, true, '保存中…');
+    post('/api/music/settings', body).then(function (j) {
+      if (j.settings) { loadSettings(j.settings); }
+      $('appDesc').textContent = j.app_running ? '正在电视上运行，改动需重启后生效' : '当前没在运行，下次打开读取新配置';
+      toast(j.app_running ? '已保存。电视端正在运行，点「维护 → 重启」立即生效' : '已保存，下次打开「音乐tv」生效', 'ok');
+    }).catch(function (e) {
+      toast('保存失败：' + e.message, 'err');
+    }).then(function () { busy(btn, false); });
+  });
+
+  $('btnReload').addEventListener('click', function () {
+    loadState().then(function () { toast('已重新读取', 'ok'); });
+  });
+
+  // ---------- 维护 ----------
+  $('btnClearCache').addEventListener('click', function () {
+    var btn = this;
+    busy(btn, true, '清理中…');
+    post('/api/music/cache-clear', {}).then(function (j) {
+      var c = j.cache || { bytes: 0, count: 0 };
+      $('cacheDesc').textContent = fmtBytes(c.bytes) + ' · ' + c.count + ' 张封面';
+      toast('封面缓存已清理', 'ok');
+    }).catch(function (e) { toast(e.message, 'err'); })
+      .then(function () { busy(btn, false); });
+  });
+
+  $('btnRestart').addEventListener('click', function () {
+    var btn = this;
+    busy(btn, true, '处理中…');
+    post('/api/music/restart', {}).then(function (j) {
+      toast(j.was_running ? '已结束电视端应用，下次打开会读取新配置' :
+        '电视端应用当前没在运行，下次打开会读取新配置', 'ok');
+      $('appDesc').textContent = '当前没在运行，下次打开读取新配置';
+    }).catch(function (e) { toast(e.message, 'err'); })
+      .then(function () { busy(btn, false); });
+  });
+
+  loadState();
+})();
+</script>
+</body>
+</html>

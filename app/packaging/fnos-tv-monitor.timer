@@ -1,0 +1,11 @@
+[Unit]
+Description=飞牛TV桌面 本地探活与告警定时器
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=fnos-tv-monitor.service
+
+[Install]
+WantedBy=timers.target

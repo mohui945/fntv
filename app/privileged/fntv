@@ -21,6 +21,7 @@ import grp
 import pwd
 import re
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -38,12 +39,17 @@ PRIVD_SOCK = "/run/fntv-privd/privd.sock"
 PRIVD_MAX_REQ = 4096          # 请求很小（动词 + 一个枚举参数）
 PRIVD_MAX_RESP = 262144       # 响应上限；状态类动作最多几十 KB
 PRIVD_MAX_THREADS = 6
-# 日志落在 /var/lib/fnos-tv（面板单元的 ReadWritePaths 里），不放 /var/log：
-# helper 是面板经 sudo 起的子进程，**继承面板的挂载命名空间**，而面板单元
+# 日志落在 /var/lib/fnos-tv/logs（面板单元的 ReadWritePaths 里），不放 /var/log：
+# 2.7.80 时 helper 还是面板经 sudo 起的子进程，**继承面板的挂载命名空间**，而面板单元
 # 是 ProtectSystem=full → /var/log 只读，helper 写日志会静默失败（2.7.80
 # 真机实测：面板触发的 display-set / mediatv-apply 全都没留下日志）。
+# 2.7.83 起 helper 由 root 常驻的 fntv-privd 经 unix socket 调起，但日志路径不变；
 # /var/log/fntv-privileged.log 由安装脚本建成指向这里的软链，运维视角不变。
-LOG_PATH = "/var/lib/fnos-tv/privileged.log"
+# 2026-12-14（审计）：以前日志直接放 /var/lib/fnos-tv 根下，而那个目录连同
+# 日志文件在真机上是面板用户所有 —— 面板可以把它换成指向别处的链接，下次
+# root 记一行日志就写到任意文件去了。现在独占一个 root:root 0755 的
+# logs/ 子目录，日志本身也归 root，面板连目录项都动不了。
+LOG_PATH = "/var/lib/fnos-tv/logs/privileged.log"
 SPOOL_DIR = "/run/fntv"
 # appcenter-cli 的落点随 fnOS 版本不同：真身在 /usr/trim/bin，/usr/local/bin
 # 是指向它的软链。固定候选列表逐个找，找不到才报错——不拼路径、不含变量。
@@ -65,19 +71,34 @@ class UsageError(Exception):
 
 
 def log(msg):
-    """每次调用一行。写失败不影响动作本身。"""
+    """每次调用一行。写失败不影响动作本身。
+
+    用 O_NOFOLLOW|O_APPEND 打开并校验是普通文件：日志目录虽然已经是 root
+    独占，仍不假设它一定没被动过——跟随链接写文件对 root 来说代价太大。
+    """
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
         d = os.path.dirname(LOG_PATH)
         if d and not os.path.isdir(d):
-            os.makedirs(d, exist_ok=True)
+            os.makedirs(d, mode=0o755, exist_ok=True)
         try:
-            if os.path.getsize(LOG_PATH) > 1024 * 1024:
+            st = os.lstat(LOG_PATH)
+            if not stat.S_ISREG(st.st_mode):
+                return
+            if st.st_size > 1024 * 1024:
                 os.replace(LOG_PATH, LOG_PATH + ".1")
         except OSError:
             pass
-        with open(LOG_PATH, "a", encoding="utf-8") as fh:
-            fh.write("%s uid=%d pid=%d %s\n"
-                     % (time.strftime("%F %T"), os.geteuid(), os.getpid(), msg))
+        fd = os.open(LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                     | o_nofollow | getattr(os, "O_CLOEXEC", 0), 0o644)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return
+            os.write(fd, ("%s uid=%d pid=%d %s\n"
+                          % (time.strftime("%F %T"), os.geteuid(),
+                             os.getpid(), msg)).encode("utf-8"))
+        finally:
+            os.close(fd)
     except OSError:
         pass
 
@@ -224,6 +245,15 @@ def act_mediatv_apply(conf, args):
     return rc, out.decode("utf-8", "replace")
 
 
+def act_music_web(conf, args):
+    if args:
+        raise UsageError("music-web 不接受参数")
+    # 音乐TV 设置动作：读 /run/fntv/musicweb.json 投递，root 侧 panel.py
+    # music-web 里降权到桌面用户执行（见 panel.py cmd_music_web）。
+    rc, out = run(panel_cmd(conf, "music-web"), timeout=120)
+    return rc, out.decode("utf-8", "replace")
+
+
 def act_local_token(conf, args):
     if args:
         raise UsageError("local-token 不接受参数")
@@ -312,6 +342,7 @@ ACTIONS = {
     "display-set": act_display_set,
     "user-files": act_user_files,
     "mediatv-apply": act_mediatv_apply,
+    "music-web": act_music_web,
     "mediatv-state": act_mediatv_state,
     "mediatv-login": act_mediatv_login,
     "local-token": act_local_token,

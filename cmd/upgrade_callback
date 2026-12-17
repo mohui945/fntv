@@ -10,13 +10,22 @@ touch "${TRIM_PKGVAR}/install.log" 2>/dev/null
 
 # 升级同样重做特权分离部署（helper/sudoers/单元/目录属主），不能依赖旧包留下的。
 HERE="$(cd "$(dirname "$0")" && pwd)"
+step() { [ -f "${HERE}/record_step.py" ] && python3 "${HERE}/record_step.py" "$@" >/dev/null 2>&1 || true; }
+step upgrade start 1 "upgrade_callback 开始"
 if ! bash "${HERE}/privileged_setup.sh"; then
+    step upgrade privileged_setup 0 "特权分离部署失败"
     echo "[upgrade_callback] 特权分离部署失败：面板仍会以旧方式（root）运行" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+else
+    step upgrade privileged_setup 1 "特权分离部署完成"
 fi
-bash "${HERE}/db_setup.sh" >/dev/null 2>&1 \
-    || echo "[upgrade_callback] 数据库专用角色未就绪" \
+if bash "${HERE}/db_setup.sh" >/dev/null 2>&1; then
+    step upgrade db_setup 1 "数据库角色就绪"
+else
+    step upgrade db_setup 0 "数据库专用角色未就绪"
+    echo "[upgrade_callback] 数据库专用角色未就绪" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+fi
 if [ ! -f "${TRIM_PKGETC}/desktop.conf" ] && [ -f "${APPDEST}/server/panel.py" ]; then
     # 配置意外丢失时按 TV 桌面的默认值重建。
     python3 "${APPDEST}/server/panel.py" apply --de tv --audio 1 \
@@ -29,7 +38,7 @@ fi
 # 或者面板刚被重启），重启桌面时 /etc/X11/Xsession 找不到 fnos-tv-session，
 # 屏幕上就是一句「Failed to start session」。部署只花几秒，不必等后台。
 if [ -f "${APPDEST}/server/panel.py" ]; then
-    python3 -c "
+    if python3 -c "
 import sys; sys.path.insert(0, '${APPDEST}/server')
 import panel
 try:
@@ -48,7 +57,11 @@ except Exception as exc:
 ok, msg = panel.start_install_async()
 if not ok:
     print('[upgrade_callback] 后台安装未排队：%s' % (msg or '未知原因'))
-" >> "${TRIM_PKGVAR}/install.log" 2>&1
+" >> "${TRIM_PKGVAR}/install.log" 2>&1; then
+        step upgrade session_manifest 1 "会话、应用清单与后台安装已同步"
+    else
+        step upgrade session_manifest 0 "会话/清单同步命令返回失败，详见 install.log"
+    fi
 fi
 
 # 升级同样要把应用切成网关 socket 式：应用中心重建 app_service 行时写的是
@@ -58,9 +71,11 @@ fi
 # shellcheck source=gateway_fix.sh
 . "$(dirname "$0")/gateway_fix.sh"
 if fix_gateway; then
+    step upgrade gateway_fix 1 "入口已写为网关 socket/端口"
     echo "[upgrade_callback] 入口已写为明文端口 http://<host>:${FNTV_PANEL_PORT}/" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 else
+    step upgrade gateway_fix 0 "网关改写失败"
     echo "[upgrade_callback] 网关改写失败（不影响局域网使用）" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 fi
@@ -92,5 +107,16 @@ if [ -f "${APPDEST}/server/panel.py" ]; then
         python3 "${APPDEST}/server/panel.py" desktop start \
             >> "${TRIM_PKGVAR}/install.log" 2>&1
     fi
+    # 探活定时器在升级收尾才启动/复位；启动后清掉升级维护窗口。
+    python3 -c "
+import sys; sys.path.insert(0, '${APPDEST}/server')
+import panel
+try:
+    ok = panel.start_monitor_timer()
+    print('[upgrade_callback] 本地探活定时器：%s' % ('已启动' if ok else '未启动'))
+except Exception as exc:
+    print('[upgrade_callback] 本地探活定时器启动失败：%r' % (exc,))
+" >> "${TRIM_PKGVAR}/install.log" 2>&1
 fi
+step upgrade callback_done 1 "upgrade_callback 完成"
 exit 0

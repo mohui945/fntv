@@ -7,7 +7,7 @@
 
 本项目以 fnOS 应用包（`.fpk`）形式发布，安装后出现在飞牛桌面的应用列表里。
 
-> **版本**：当前 **v0.0.10**（2026-12-14），对应桌面本体内部版本 2.7.94。仓库里的源码
+> **版本**：当前 **v0.0.13**（2026-12-17），对应桌面本体内部版本 2.7.118。仓库里的源码
 > 仍沿用内部版本号，两者是「发布线」与「开发线」的关系：对外发布按 0.0.x 起算，内部迭代照旧 2.x。
 
 ## 功能
@@ -22,6 +22,35 @@
 - **只装一个桌面**：安装器只提供 TV 电视桌面（X + lightdm + openbox + Qt6 WebEngine），不再提供 XFCE / GNOME 等通用桌面，也不装输入法、系统浏览器、VNC。依赖随包离线附带，断网也能装完。
 
 ## 更新日志
+
+### v0.0.13（2026-12-17）对比 v0.0.12
+
+本体从 2.7.109 升到 2.7.118。这一版把「依赖有台账、代码按域拆开、运行时可观测可回滚」
+三件事落地，并把默认入口补齐为四个应用。
+
+**依赖治理（2.7.111–2.7.113）**
+
+- 新增依赖台账 `docs/dependencies.md` 与单一来源 `app/lib/fntv_contracts/deps.py`，面板提供运行时依赖自检与缺项提示。
+- 离线 deb 包名单由 `tools/bundle_debs_manifest.py` 统一生成并做 sha256/版本基线校验；新增 `cmd/fntv-purge-pkgs.txt` 明确不再随包/安装的依赖。
+- 补充第三方组件许可声明与 `THIRD_PARTY_NOTICES.md`，安装后依赖状态可由面板直接查看。
+
+**代码拆分（2.7.114–2.7.115）**
+
+- 面板路由按业务域拆为 `panel_routes_{ai,media,system,tv}.py`，音乐TV 面板设置独立到 `panel_musicweb.py`。
+- 启动器 `MainWindow` 按业务域拆分 Mixin 与大方法，模块边界见 `docs/panel-modules.md`、`docs/launcher-modules.md`；行为与接口保持不变。
+
+**运维监控与回滚（2.7.116–2.7.118）**
+
+- P0：升级前自动保存配置/应用清单回滚快照，落地主动探活告警、`tools/release_check.sh` 发布检查、`tools/release_gate.py` 发布门禁与 `docs/rollback-runbook.md` 回滚手册。
+- P1：`panel_ops.py` 新增 `status.jsonl` 状态历史（20MB 轮转）与事件计数；新增 `session_lost` P0 告警规则；面板增加告警条、最近历史、计数与可选 Webhook；安装/升级步骤写入 `install_steps.json`；新增 `fnos-tv-monitor.service/.timer` 输出公开摘要 `ops_public.json` 与 `metrics.prom`。
+- P2：自动回滚默认关闭，开启需 `ops_auto_rollback=1` 与 `ops_auto_rollback_confirm=1` 双重确认，且只恢复最近配置快照并标记 `package_rollback=manual_app_center`，不自动装卸 fpk。
+- 真机修正：监控定时器单元补 `ReadWritePaths=/var/lib/fnos-desktop /usr/local/share/fnos-tv`；`cmd/record_step.py` 按装机目录优先定位 `server`，修复升级步骤静默丢失；`tests/test_ops_p1.py` 增加对应回归。
+
+**默认应用新增音乐TV（2.7.117–2.7.118）**
+
+- 默认首页入口由「影视TV / 相册 / 直播」扩为四个，第三排坐标 `[0,2] [1,2] [2,2] [3,2]` 加入「音乐TV」。
+- 新增 `TV_DEFAULTS_REV = 2` 与 `ensure_default_music_tv()`：只对仍保留旧默认三件套的清单一次性补入，用户主动删除后不重复添加；面板保存通过 `_tv_apps_write()` 保留 `defaults_rev`。
+- 2.7.118 在 kankan 真机完成 Web UI 应用中心安装验证：四磁贴无重叠、音乐TV 可打开并返回首页、监控定时器与公开摘要/指标/安装步骤文件可读，单测 692 项通过。
 
 ### v0.0.10（2026-12-14）对比 v0.0.9
 
@@ -514,22 +543,21 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 ## 下载安装包
 
 所有安装包都挂在 [Releases](https://github.com/mohui945/fntv/releases) 的附件里：
-本体最新版在 [v0.0.8](https://github.com/mohui945/fntv/releases/tag/v0.0.8)（2.7.92）；
-音乐TV 用 [v0.0.6](https://github.com/mohui945/fntv/releases/tag/v0.0.6) 里的 1.1.20，
-其余配套应用仍沿用 [v0.0.2](https://github.com/mohui945/fntv/releases/tag/v0.0.2) 的包。
+本体最新版在 [v0.0.13](https://github.com/mohui945/fntv/releases/tag/v0.0.13)（2.7.118）；
+音乐TV 已并入桌面本体随包分发，不再单独发 `fn-music-tv`；
+其余配套应用沿用 [v0.0.12](https://github.com/mohui945/fntv/releases/tag/v0.0.12) / [v0.0.2](https://github.com/mohui945/fntv/releases/tag/v0.0.2) 的包。
 仓库本身只放源码，不提交二进制（避免仓库随每次发版无限膨胀）。
 
-> 请只下最新那一版。v0.0.2（2.5.49）／v0.0.3（2.7.17）／v0.0.4（2.7.45）／v0.0.5（2.7.49）／v0.0.6（2.7.75）的桌面本体还挂在旧 Release 里，
-> 装旧包会遇到「从飞牛应用入口打开只剩 nginx 405」「从 App 点开只有拒绝连接」「语音点歌说了没反应」这类
-> 已经在 2.7.2 / 2.7.48 / 2.7.72 修掉的问题；桌面本体请直接用 v0.0.8。
+> 请只下最新那一版。旧 Release 里的桌面本体仍可下载，但会错过后续修复；
+> 桌面本体请直接用 v0.0.13（2.7.118）。
 
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [fnos-tv-desktop_2.7.92_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.8/fnos-tv-desktop_2.7.92_x86.fpk) | 飞牛TV桌面（本体） | 2.7.92 | 电视桌面 + 面板 + 内置入口；**2.7.83–2.7.92 架构收口**（会话交给 systemd 用户单元、面板降权 `fnos-desktop` + `fntv-privd` 特权 helper、公共契约包、接口权限表）；修首装三处硬故障（`/api/install` 漏登记、安装进度把 `EPERM` 判成退出、`plymouth-quit` 依赖成环） |
-| [fn-music-tv_1.1.20_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.6/fn-music-tv_1.1.20_x86.fpk) | 音乐TV | 1.1.20 | 音乐播放，对接 fnOS 音乐库；**修「语音点歌后整屏冻死」**（图片解码回 GUI 线程）、控制口一连接一线程、全库曲名索引；4K 下列表两列、播放页按设计画布排版 |
+| [fnos-tv-desktop_2.7.118_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.13/fnos-tv-desktop_2.7.118_x86.fpk) | 飞牛TV桌面（本体） | 2.7.118 | 电视桌面 + 面板 + 内置入口（含音乐TV）；**依赖治理 + 路由/启动器拆分 + 运维监控 P0/P1/P2 + 默认四应用**；升级前回滚快照、主动探活告警、公开摘要/指标与发布门禁 |
+| 已并入本体 | 音乐TV | 内置 | 从 2.7.109 起并入桌面本体随包分发，不再需要单独安装 `fn-music-tv` |
 | [guangyapan-tv_2.9.2_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/guangyapan-tv_2.9.2_x86.fpk) | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
-| [fn-hongguo-tv_1.3.1_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fn-hongguo-tv_1.3.1_x86.fpk) | 红果短剧 TV | 1.3.1 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
-| [quarkdrive_1.13.24_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/quarkdrive_1.13.24_x86.fpk) | 夸克网盘 | 1.13.24 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
+| [fn-hongguo-tv_1.4.0_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.12/fn-hongguo-tv_1.4.0_x86.fpk) | 红果短剧 TV | 1.4.0 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
+| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.12/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
 | [fnos-tv-remote_0.3-m12_debug.apk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fnos-tv-remote_0.3-m12_debug.apk) | 安卓遥控器 | 0.3-m12 | 手机当遥控器（debug 签名，安装时需允许未知来源） |
 
 安装方式同上：应用中心「手动安装应用」选对应的 `.fpk`。这些配套应用都依赖本仓库的 TV 桌面提供磁贴与焦点/返回约定，

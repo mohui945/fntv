@@ -1,0 +1,18 @@
+[Unit]
+Description=飞牛TV桌面 本地探活与告警（单次）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=HOME=/root
+Environment=TRIM_PKGETC=@@ETC@@
+Environment=TRIM_PKGVAR=@@VAR@@
+Environment=TRIM_APPDEST=@@DEST@@
+ExecStart=@@PY@@ @@PANEL@@ ops-monitor --once
+TimeoutStartSec=25
+Nice=5
+ProtectSystem=full
+ReadWritePaths=/var/lib/fnos-desktop /usr/local/share/fnos-tv
+# 不能开 PrivateTmp：探活需要连接桌面用户的 /tmp/fnos-tv-ctl-<uid>。

@@ -76,7 +76,7 @@ def test_both_engines_exist_in_code():
 def test_sensevoice_failure_falls_back_to_mock():
     """老配置 engine=sensevoice、机器上没模型时，语音键不能变成「未知引擎」。"""
     vi = _load("voice_input_under_test", "app/server/voice_input.py")
-    vi.DEFAULT_VOSK_MODEL = type(vi.DEFAULT_VOSK_MODEL)("/no/such/model")
+    vi.DEFAULT_VOSK_MODELS = (type(vi.VOICE_STORE_DIR)("/no/such/model"),)
     cfg = dict(vi.DEFAULTS, engine="sensevoice", asr_daemon=False,
                mock_text="打开相册")
     text, engine = vi.transcribe("/tmp/none.wav", cfg)
@@ -173,7 +173,7 @@ def test_auto_without_sensevoice_never_falls_back_to_vosk(tmp_path):
     """Vosk 在 J3455 上单句 7 秒，auto 模式不许再拿它兜指令。"""
     vi = _load("voice_input_no_vosk_fallback", "app/server/voice_input.py")
     vi.DEFAULT_SENSE_MODEL = type(vi.DEFAULT_SENSE_MODEL)("/no/such/sense")
-    vi.DEFAULT_VOSK_MODEL = type(vi.DEFAULT_VOSK_MODEL)(str(tmp_path))
+    vi.DEFAULT_VOSK_MODELS = (type(vi.VOICE_STORE_DIR)(str(tmp_path)),)
     cfg = dict(vi.DEFAULTS, engine="auto", asr_daemon=False,
                sense_model="/no/such/sense", vosk_model=str(tmp_path))
     with pytest.raises(vi.AsrError) as caught:
@@ -258,3 +258,33 @@ def test_vosk_download_uses_transient_unit_even_as_root():
     fn = src.split("def start_vosk_ensure_async():", 1)[1].split("\ndef ", 1)[0]
     assert 'cmd = [_P.HELPER, "voice-vosk"]' in fn
     assert "_python_exe(), panel_py, \"voice-vosk-ensure\"" not in fn
+
+
+def test_vosk_model_also_looked_up_in_download_store():
+    """面板把 Vosk 模型下到 fnos-tv-voice，唤醒/识别必须也去那儿找。
+
+    2.7.93 起模型不再随包，下载目录是 /usr/local/share/fnos-tv-voice，而
+    wake_word 只认老的 /usr/local/share/fnos-tv —— 于是模型明明下好了、唤醒
+    每 3 秒抛一次「没有可用的 Vosk 中文模型」，插拔麦克风也没用。
+    """
+    for rel, attr in (("app/server/wake_word.py", "DEFAULT_VOSK_MODELS"),
+                      ("app/server/voice_input.py", "DEFAULT_VOSK_MODELS"),
+                      ("app/server/voice_asr_server.py", "DEFAULT_MODELS")):
+        mod = _load("mod_" + os.path.basename(rel).replace("-", "_").replace(".", "_"), rel)
+        models = getattr(mod, attr)
+        assert any("/fnos-tv-voice/" in str(m) for m in models), \
+            "%s 的候选里没有面板下载目录：%r" % (rel, models)
+        assert any("/fnos-tv/" in str(m) and "/fnos-tv-voice/" not in str(m)
+                   for m in models), \
+            "%s 丢了老路径兜底（早前随包的机器还在用）" % rel
+
+
+def test_wake_word_imports_vosk_from_both_runtime_dirs():
+    """vosk 包在新目录、cffi/srt/tqdm 只在老目录，两条 sys.path 都得挂上。"""
+    mod = _load("wake_word_runtime_paths", "app/server/wake_word.py")
+    dirs = [str(p) for p in mod.VOICE_PY_DIRS]
+    assert any("/fnos-tv-voice/voice-py" in d for d in dirs), dirs
+    assert any(d.endswith("/fnos-tv/voice-py") for d in dirs), dirs
+    src = _read("app/server/wake_word.py")
+    fn = src.split("def load_model(self):", 1)[1].split("def new_recognizer", 1)[0]
+    assert "for _p in VOICE_PY_DIRS" in fn, "load_model 只挂了一条 sys.path"

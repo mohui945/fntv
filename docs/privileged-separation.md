@@ -1,6 +1,10 @@
-# TV 面板特权分离：实施记录（2.7.76）
+# TV 面板特权分离：实施记录（2.7.76 历史 + 2.7.83 后现状）
 
-日期：2026-12-13　　分支：slim　　状态：代码完成、单测通过、已出包；尚未真机安装验证
+> **状态说明**：第 1–9 节是 2.7.76–2.7.79 逐步演进的实施记录，其中 sudoers、`sudo -n` 调 helper、
+> `--nosign` 出包、面板加固项等描述已在 2.7.83 之后过时；**当前现状以第 10 节和源码为准**。
+> 2.7.79 已在 kankan 真机安装验证，2.7.95/2.7.96 的装机验证见 `docs/security-review-2794.md` 第 7 节。
+
+日期：2026-12-13（初始）　分支：slim　当前源码版本：2.7.109
 
 本文记录**实际改成了什么样**。设计推演与取舍见《TV面板特权分离改造与测试方案.md》，
 逐位置调查见《TV面板特权分离改动位置调查报告.md》。三份文档冲突时，以本文（源码现状）为准。
@@ -12,14 +16,16 @@
 | 面板 HTTP 服务 | `fnos-desktop` | `fnos-desktop-panel.service` | 手工以 root 启动会被拒绝（退出码 2） |
 | 启动器 / 播放器 / 语音 / 插件 | 桌面用户 `mohui945` | 桌面会话 | 未改动 |
 | 特权服务 `fntv-privd` + helper | root 常驻 | `fntv-privd.service` 拉起，面板经 unix socket 调用 | 2.7.83 起不再每次 sudo；只做固定动作，不做业务 |
-> 2.7.83 起本表第一行的 `sudo -n` 已废止（详见第 10 节）。
 | 桌面启停 / 安装 / 驱动 / 自启 / 登录器刷新 | root | 独立 systemd 一次性单元 | 面板进程不再 fork root 子进程 |
 
-面板进程的加固项（`app/packaging/fnos-desktop-panel.service`）：
-`PrivateTmp=yes`、`ProtectSystem=strict`、`ProtectKernelTunables=yes`、
-`ProtectControlGroups=yes`、`RestrictSUIDSGID=yes`、`CapabilityBoundingSet=` 清空；
-**故意不设** `NoNewPrivileges=yes`（设了 sudo 就失效）。
-`ProtectHome` 暂未开启：本机口令镜像要写进桌面用户家目录，等真机确认后再逐条加。
+> 2.7.83 起 `sudo -n` 与 sudoers 已废止（详见第 10 节），上表已是现状剖面。
+
+当前面板单元（`app/packaging/fnos-desktop-panel.service`）实际加固项：
+`PrivateTmp=yes`、`ProtectSystem=full`、`ProtectControlGroups=yes`，并显式配置
+`ReadWritePaths`；`ProtectHome` 仍关闭（本机口令镜像要写进桌面用户家目录）。
+历史文档曾写 `ProtectSystem=strict`、`ProtectKernelTunables=yes`、`RestrictSUIDSGID=yes`、
+`CapabilityBoundingSet=` 清空，这些**当前并未开启**；`NoNewPrivileges=yes` 也尚未开启。
+旧理由「设了 sudo 就失效」在 2.7.83 删除 sudo/sudoers 后已不成立，收紧项待真机逐项验证后再补。
 
 ## 2. 新增/修改的文件
 
@@ -32,8 +38,8 @@
 - `app/packaging/fntv-hw@.service` —— 驱动 install/rollback/check（`hw-op %i`）
 - `app/packaging/fntv-autostart@.service` —— 开机自启 on/off
 - `app/packaging/fntv-desktop-apply.service` —— 登录管理器配置刷新
-- `app/packaging/fnos-desktop.sudoers` —— 逐条命令、无通配符的白名单
-- `cmd/privileged_setup.sh` —— 部署 helper / 单元 / sudoers / 目录属主（幂等）
+- `app/packaging/fnos-desktop.sudoers` —— 逐条命令、无通配符的白名单（**2.7.83 已删除并清理，仅存档**）
+- `cmd/privileged_setup.sh` —— 部署 helper / 单元 / 目录属主（幂等；同时清理旧 sudoers）
 - `cmd/db_setup.sh` —— 建/更新数据库专用角色 `fntv_gw` 并做列级授权（幂等）
 - `tests/test_privileged_separation.py` —— 23 条单测
 
@@ -78,6 +84,9 @@
 | `rekick` | 无 | `systemctl start fntv-gwfix.service` 固定单元：sleep 20 → stop → sleep 2 → start，三步写在单元的顺序 ExecStart 里（2.7.94，见第 10.4 节） |
 | `gateway-restart` | 无 | `systemctl restart trim_http_cgi` |
 
+> 2.7.83 之后 `ACTIONS` 又增加了 `local-token`、`music-web`、`voice-vosk` 等动词；
+> 完整清单以 `app/privileged/fntv::ACTIONS` 为准（本节上表保留的是 2.7.76–2.7.94 的记录）。
+
 校验在两层做：**2.7.83 起是「socket 权限 + SO_PEERCRED 复核 uid」**（sudoers
 已删，见第 10 节）；helper 侧再校验动词、参数个数、长度、字符集（拒绝空格、
 `;|&$` 引号、通配符等），并对变量做枚举/正则检查。
@@ -92,6 +101,8 @@
 - 面板运行期不再 `su - postgres`；`su - postgres` 只保留在「首次安装、角色尚未建出」的一次性兜底
 
 ## 5. 测试
+
+以下为 2.7.76 当时的测试记录（后续用例已继续增补）：
 
 ```
 python3 -m pytest tests/test_privileged_separation.py -q   # 23 passed
@@ -116,7 +127,8 @@ sudoers 无通配符且通过 visudo、单元渲染无占位符、面板拒绝 r
    app.tgz 关键文件齐全
 ```
 
-未配置开发证书，按 `--nosign` 出包，**仅限本机安装验证**。
+2.7.76 出包时未配置开发证书，按 `--nosign` 出包，**仅限本机安装验证**。
+后续已配置开发证书，`tools/build_fpk.sh` 在 `fnpack cert status` 就绪时正常签名；`--nosign` 仍只用于无证书的本机测试，不得用于发布。
 
 ## 7. 真机验证清单（安装后逐条核对）
 
@@ -124,14 +136,14 @@ sudoers 无通配符且通过 visudo、单元渲染无占位符、面板拒绝 r
 
 1. `systemctl status fnos-desktop-panel` 应为 active，`ps -o user= -p $(systemctl show -p MainPID --value fnos-desktop-panel)` 输出 `fnos-desktop`
 2. 端口 18620 可访问、需登录（默认 `admin` / `123456789`，首登强制改密）
-3. `sudo -u fnos-desktop sudo -n /usr/lib/fntv/privileged/fntv status` 返回 JSON 四项；同身份执行 `helper desktop start` 有反应，执行 `helper shell` 必须被拒（rc=2）并记日志 `/var/log/fntv-privileged.log`
+3. 2.7.83 后不再经 `sudo -n` 调 helper：核对面板进程以 `fnos-desktop` 运行，特权动作经 `/run/fntv-privd/privd.sock` 交给 `fntv-privd`；未知动词（如 `shell`）必须被拒（rc=2）并记日志 `/var/log/fntv-privileged.log`（2.7.76 历史清单中的 `sudo -n` 命令已失效）
 4. 面板里点「启动桌面 / 停止桌面」：`systemctl status 'fntv-desktop@*'` 有对应一次性单元记录；电视画面随之启停
 5. 面板点「安装/修复」：`systemctl status fntv-install` 有运行记录，安装日志在 `@appdata` 下
 6. 改分辨率、保存 NAS 账号、保存影视TV 配置、开关开机自启：分别对应 `display-set`、`user-files`、`mediatv-apply`、`autostart` 出现在 helper 日志
 7. `mohui945` 名下无 `python3 ... panel.py serve`；面板日志无「拒绝以 root 运行」
 8. `psql -U fntv_gw -d appcenter -c "select service_name,url from app_service"` 能读；用其他列（如 `select *`）应被拒绝
 9. 重启整机：面板、桌面、语音、插件均正常起来；`/var/lib/fnos-tv/plugin-logs` 有新日志且面板能读
-10. 升级/卸载：单元、helper、sudoers、`/run/fntv`、数据库角色都被正确替换/清理
+10. 升级/卸载：单元、helper、旧 sudoers（应已清理）、`/run/fntv`、数据库角色都被正确替换/清理
 
 回滚：装回 2.7.75 包，并手工执行
 `systemctl disable --now fnos-desktop-panel; rm -f /etc/systemd/system/fnos-desktop-panel.service /etc/sudoers.d/fnos-desktop; rm -rf /usr/lib/fntv; systemctl daemon-reload`

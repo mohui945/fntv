@@ -6,6 +6,6 @@
 （与各入口脚本同目录）以及 /usr/lib/fntv/python/。
 """
 
-from . import api, apps, nav, paths, ports, state   # noqa: F401
+from . import api, apps, deps, nav, paths, ports, state   # noqa: F401
 
-__all__ = ["api", "apps", "nav", "paths", "ports", "state"]
+__all__ = ["api", "apps", "deps", "nav", "paths", "ports", "state"]

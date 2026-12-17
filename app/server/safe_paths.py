@@ -72,17 +72,22 @@ def _open_component(parent_fd, name, path):
 
 
 def open_dir(path, create=False, mode=0o755, uid=None, gid=None,
-             fix_existing=False, log=None):
+             fix_existing=False, log=None, fix_ancestors=False):
     """逐级打开绝对路径 path，返回目录 fd（调用方负责 os.close）。
 
     create=True：缺的层级用 mkdir 建（只建缺的），新建的那一级立即
                  fchown / fchmod。
-    fix_existing=True：已存在的真实目录若属主不是 uid，用 fchown 修（作用在
-                 已打开的 fd 上，路径上不会有链接可跟）。创建时同样修正。
+    fix_existing=True：只修**最后一级**（真正要写进去的那个目录）。审计 V4-2
+                 （2026-12-14）：以前对每一级已存在目录都 fchown，于是 root 在
+                 /home/<user>/.cache 里写东西会顺手把 /home（或卷根）改给这个
+                 用户——属主一变，对方 chmod 一下就能改别人的家目录。现在的
+                 规矩是「祖先只解析不修改」，需要连祖先一起修的调用方显式传
+                 fix_ancestors=True（目前没有这种调用方）。
     """
+    comps = _components(path)
     fd = os.open("/", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
     try:
-        for name, full in _components(path):
+        for idx, (name, full) in enumerate(comps):
             created = False
             try:
                 child = _open_component(fd, name, full)
@@ -92,7 +97,8 @@ def open_dir(path, create=False, mode=0o755, uid=None, gid=None,
                 os.mkdir(name, mode, dir_fd=fd)
                 created = True
                 child = _open_component(fd, name, full)
-            if created or fix_existing:
+            last = idx == len(comps) - 1
+            if created or (fix_existing and (last or fix_ancestors)):
                 _fix_fd(child, full, uid, gid, mode if created else None, log)
             os.close(fd)
             fd = child

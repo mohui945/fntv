@@ -6,7 +6,162 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['_usb_alsa_cards', '_mic_boost_impl', 'boost_mic_capture_gain', 'read_screen_idle', 'write_screen_idle', 'ensure_audio', 'audio_ready', 'audio_state', 'ensure_audio_group', 'ensure_tv_volume', 'cmd_mic_boost']
+__all__ = ['_usb_alsa_cards', '_mic_boost_impl', 'boost_mic_capture_gain', 'read_screen_idle', 'write_screen_idle', 'ensure_audio', 'audio_ready', 'audio_state', 'ensure_audio_group', 'ensure_tv_volume', 'cmd_mic_boost', '_audio_env', 'parse_sinks_text', 'audio_manual_sink', 'set_audio_sink', 'cmd_audio_sink']
+
+
+def _audio_env(user):
+    """以桌面用户身份跑 pactl 的环境前缀。
+
+    面板进程是 root，自己连不上用户的 PulseAudio（XDG_RUNTIME_DIR 属于 uid
+    1000），必须经 runuser 换身份。
+    """
+    try:
+        uid = _P.pwd.getpwnam(user).pw_uid
+    except KeyError:
+        uid = _P.os.getuid()
+    return ["runuser", "-u", user, "--", "env",
+            "XDG_RUNTIME_DIR=/run/user/%d" % uid,
+            "HOME=%s" % (_P.user_home(user) or "/")]
+
+
+def parse_sinks_text(text):
+    """把 `pactl list sinks` 的输出解析成结构化列表。
+
+    用全量 list 而不是 `list short`：面板要给人看「显示器 HDMI」「内置 3.5mm
+    音频」，而 sink 的名字是 `alsa_output.pci-0000_04_00.1.hdmi-stereo` 这种
+    机器名，没人认得出。Description 和端口可用性只在全量输出里。
+
+    字段值可能被本地化（中文环境下是 `Mute: 否`），所以按词表认，不做
+    `== "yes"` 的硬比 —— 这个坑在启动器那边已经踩过一次。
+    """
+    rows = []
+    cur = None
+    in_ports = False
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.startswith("Sink #"):
+            cur = {"index": s.split("#", 1)[1].strip(), "name": "", "desc": "",
+                   "port": "", "ports": [], "mute": False, "volume": 0}
+            rows.append(cur)
+            in_ports = False
+            continue
+        if cur is None:
+            continue
+        if s.startswith("Name:"):
+            cur["name"] = s.split(":", 1)[1].strip()
+            continue
+        if s.startswith("Description:"):
+            cur["desc"] = s.split(":", 1)[1].strip()
+            continue
+        if s.startswith("Mute:"):
+            val = s.split(":", 1)[1].strip().lower()
+            cur["mute"] = val.startswith("yes") or val == "是"
+            continue
+        if s.startswith("Volume:") and not cur["volume"]:
+            m = _P.re.search(r"(\d+)%", s)
+            if m:
+                cur["volume"] = int(m.group(1))
+            continue
+        if s.startswith("Active Port:"):
+            cur["port"] = s.split(":", 1)[1].strip()
+            continue
+        if s == "Ports:":
+            in_ports = True
+            continue
+        if in_ports:
+            if not s:
+                in_ports = False
+                continue
+            if ":" in s and "(" in s:
+                pname = s.split(":", 1)[0].strip()
+                avail = ("available" in s) and ("not available" not in s)
+                cur["ports"].append({"name": pname, "available": avail})
+            continue
+    out = []
+    for row in rows:
+        if not row["name"]:
+            continue
+        # 当前端口在不在可用状态：三态，None 表示对不上（没有活动端口）。
+        # 手动选设备时要用它提示「选了但口子空着」。
+        row["available"] = next(
+            (p["available"] for p in row["ports"] if p["name"] == row["port"]), None)
+        # 与启动器的 _is_junk_sink 对齐：蜂鸣器和回声消除自己造的那条都不是
+        # 给人听的输出。列在面板上让用户选，选了就是「声音绕一圈再出来」，
+        # 或者跑进机箱小喇叭里。
+        _n = row["name"].lower()
+        row["junk"] = ("pcspkr" in _n or "snd_pcsp" in _n or _n.endswith(".beep")
+                       or _n.endswith(".echo-cancel"))
+        out.append(row)
+    return out
+
+
+def audio_manual_sink():
+    """面板上手动指定的输出；空串表示自动。"""
+    try:
+        data = _P.C_STATE.AUDIO.read() or {}
+    except Exception:                          # noqa: BLE001
+        return ""
+    return str(data.get("sink") or "").strip()
+
+
+def set_audio_sink(sink, user=None):
+    """设置（或清空 = 恢复自动）手动输出，返回 (ok, 说明)。
+
+    只写配置是不够的：用户点了按钮就要立刻听到声音换过去，所以这里顺手
+    把默认输出也设了；搬正在播的流、解除静音、自动重挑交给桌面那边复核
+    （它会读到同一份配置，见 launcher 的 ensure_audio）。
+    """
+    conf = _P.read_conf()
+    user = user or conf.get("user") or _P.detect_user()
+    sink = (sink or "").strip()
+    detail = []
+    if sink:
+        # 必须校验设备名：手输错一个字符，配置就会把桌面永久指向一个不存在的
+        # 输出，用户看到的现象是「点了保存，之后一直没声音」。
+        try:
+            env = _audio_env(user)
+            rc, raw = _P.run(env + ["pactl", "list", "sinks"], timeout=5)
+            if rc == 0:
+                detail = parse_sinks_text(raw)
+        except Exception as exc:               # noqa: BLE001
+            _P.log("读取输出设备失败：%r" % (exc,))
+        names = [d["name"] for d in detail]
+        if not names:
+            return False, "读不到输出设备（声音服务没在跑？）"
+        if sink not in names:
+            return False, "没有这个输出设备：%s" % sink
+        # 蜂鸣器 / 回声消除这类虚拟 sink 选中了也没声音，桌面端的自动规则
+        # 本来就把它们排除在外；手动也不能绕过去，否则用户会得到「选了、
+        # 保存成功、但一直没声」这种最难查的状态。
+        for d in detail:
+            if d["name"] == sink and d.get("junk"):
+                return False, "这是系统虚拟输出（蜂鸣器/回声消除），不能作为声音出口"
+    old = audio_manual_sink()
+    # last_manual 只在「从手动切回自动」时记一笔：让启动器的自动规则别把
+    # 刚清掉的那个设备当成「用户上次的选择」继续黏着，否则点回自动永远
+    # 回不到 HDMI。手动选设备时一律清空它。
+    last = old if (not sink and old) else ""
+    data = {"sink": sink, "manual": bool(sink), "last_manual": last,
+            "updated": _P.time.strftime("%Y-%m-%d %H:%M:%S")}
+    try:
+        _P.C_STATE.publish("audio", data)
+    except OSError as exc:
+        return False, "写入配置失败：%s" % exc
+    _AUDIO_STATE_CACHE["data"] = None      # 立刻重读，别让界面停在旧状态
+    _P.log("音频输出：%s" % ("手动指定 %s" % sink if sink else "恢复自动选择"))
+    if sink:
+        try:
+            env = _audio_env(user)
+            _P.run(env + ["pactl", "set-default-sink", sink], timeout=5)
+            _P.run(env + ["pactl", "set-sink-mute", sink, "0"], timeout=5)
+        except Exception as exc:               # noqa: BLE001
+            _P.log("设置默认输出失败：%r" % (exc,))
+    # 桌面那边复核：搬走正在播的流、补画量、必要时按自动规则重挑。
+    try:
+        _P.ctl_cmd({"t": "audio_apply"})
+    except Exception as exc:                   # noqa: BLE001
+        _P.log("通知桌面复核音频输出失败：%r" % (exc,))
+    return True, ""
 
 def _usb_alsa_cards():
     """`/proc/asound/cards` 里 USB 声卡的索引。
@@ -253,7 +408,25 @@ def audio_ready():
     return _P.os.path.exists("/etc/pulse/default.pa")
 
 
+# 音频实况的短缓存。状态页每 2 秒轮询一次，而这个函数要跑 5 次 pactl
+# （每次都是一次 runuser 换身份），全实跑等于每 2 秒起 5 个子进程。
+# 3 秒足够「点完按钮立刻看到结果」，又不至于把 NAS 的 CPU 耗在这里。
+_AUDIO_STATE_CACHE = {"at": 0.0, "key": "", "data": None}
+
+
 def audio_state(user):
+    """音频实况（带 3 秒缓存；写配置后由 set_audio_sink 主动失效）。"""
+    now = _P.time.time()
+    hit = _AUDIO_STATE_CACHE
+    if (hit["data"] is not None and hit["key"] == (user or "")
+            and now - hit["at"] < 3):
+        return dict(hit["data"])
+    out = _audio_state_impl(user)
+    _AUDIO_STATE_CACHE.update({"at": now, "key": user or "", "data": dict(out)})
+    return out
+
+
+def _audio_state_impl(user):
     """音频实况：服务在不在、有没有输出设备、用户能不能碰声卡。
 
     「装了 pavucontrol」不等于「有声音」——实测 fnOS 上 pulseaudio.socket
@@ -266,8 +439,13 @@ def audio_state(user):
     这两行错误信息被当成两个「输出设备」，面板反而报「声音正常，共 2 个输出
     设备」——正是最不该出现的那种虚假安全感。必须先看退出码，再校验字段结构。
     """
-    out = {"running": False, "sinks": [], "in_audio_group": False,
-           "cards": 0, "note": ""}
+    out = {"running": False, "sinks": [], "sink_detail": [], "mics": [],
+           "in_audio_group": False, "manual_sink": "",
+           "cards": 0, "note": "", "default_sink": "", "default_source": ""}
+    try:
+        out["manual_sink"] = audio_manual_sink()
+    except Exception:                          # noqa: BLE001
+        pass
     if not user:
         out["note"] = "未指定登录用户"
         return out
@@ -291,30 +469,57 @@ def audio_state(user):
             return out
     except Exception:
         pass
-    env = ["runuser", "-u", user, "--", "env",
-           "XDG_RUNTIME_DIR=/run/user/%d" % uid, "HOME=%s" % (_P.user_home(user) or "/")]
-    rc, raw = _P.run(env + ["pactl", "list", "short", "sinks"], timeout=4)
+    env = _audio_env(user)
+    # 全量 list 一次拿到「名字 + 描述 + 端口可用性 + 音量」，面板的音频输出
+    # 切换列表要用的就这些；`list short` 只有机器名，界面上没法给人选。
+    rc, raw = _P.run(env + ["pactl", "list", "sinks"], timeout=5)
     if rc == 0:
-        # `pactl list short sinks` 每行形如： 0 <名字> <模块> <格式> <状态>
-        for line in raw.splitlines():
+        out["sink_detail"] = parse_sinks_text(raw)
+        out["sinks"] = [d["name"] for d in out["sink_detail"]]
+    # 输入侧：面板以前只报输出，于是「唤醒听不见」时用户只能猜。这里把真
+    # 麦克风数出来（排除 .monitor 回环和回声消除自己造的 fnos_tv_ec），
+    # 0 个就说 0 个，别让界面显得一切正常。
+    rc_mic, mics = _P.run(env + ["pactl", "list", "short", "sources"], timeout=4)
+    if rc_mic == 0:
+        for line in mics.splitlines():
             f = line.split()
             if len(f) >= 2 and f[0].isdigit():
-                out["sinks"].append(f[1])
+                name = f[1]
+                if name.endswith(".monitor") or name == "fnos_tv_ec" \
+                        or "echo-cancel" in name:
+                    continue
+                out["mics"].append(name)
+    for key, cmd in (("default_sink", "get-default-sink"),
+                     ("default_source", "get-default-source")):
+        rc_d, val = _P.run(env + ["pactl", cmd], timeout=4)
+        if rc_d == 0:
+            out[key] = val.strip()
     rc2, cards = _P.run(env + ["pactl", "list", "short", "cards"], timeout=4)
     if rc2 == 0:
         out["cards"] = len([ln for ln in cards.splitlines()
                             if len(ln.split()) >= 2 and ln.split()[0].isdigit()])
     rc3, proc = _P.run(["pgrep", "-u", str(uid), "-x", "pulseaudio"], timeout=10)
     out["running"] = rc3 == 0 and bool(proc.strip())
-    if out["sinks"]:
+    real_sinks = [n for n in out["sinks"] if "pcspkr" not in n.lower()]
+    if out["sinks"] and not real_sinks:
+        # 只剩蜂鸣器：声卡在、但一条真正的输出都没有（kankan 这类虚拟机默认
+        # 就是这样）。别报「声音正常」，用户会以为是自己电视的问题。
+        out["note"] = "只识别到蜂鸣器，没有真正的输出设备（虚拟机/声卡未接）"
+    elif out["sinks"]:
         out["note"] = "声音正常，共 %d 个输出设备（默认 %s）" % (
-            len(out["sinks"]), out["sinks"][0])
+            len(out["sinks"]), out["default_sink"] or out["sinks"][0])
     elif not out["running"]:
         out["note"] = "声音服务未运行，桌面里不会有声音"
     elif out["cards"]:
         out["note"] = "声音服务在运行、声卡已识别，但没有任何输出设备（检查接线）"
     else:
         out["note"] = "声音服务在运行，但没识别到声卡"
+    if out["running"]:
+        if out["mics"]:
+            out["note"] += "；麦克风 %d 个（默认 %s）" % (
+                len(out["mics"]), out["default_source"] or out["mics"][0])
+        else:
+            out["note"] += "；没有可用麦克风，语音唤醒和语音键会提示没听清"
     if not out["in_audio_group"]:
         out["note"] += "；用户不在 audio 组，非图形会话下可能无权访问声卡"
     return out
@@ -378,3 +583,23 @@ def cmd_mic_boost(_args):
     wrote = _P._mic_boost_impl(force=True)
     print(_P.json.dumps({"ok": True, "wrote": int(wrote or 0)}, ensure_ascii=False))
     return 0
+
+
+def cmd_audio_sink(args):
+    """命令行排障入口：panel.py audio-sink [设备名]，留空 = 恢复自动。
+
+    面板按钮走的是同一个 set_audio_sink，这条命令用来在 ssh 里直接验一遍
+    （或者面板登不上时救急），不用非得开浏览器。
+    """
+    sink = str(getattr(args, "sink", "") or "").strip()
+    ok, err = set_audio_sink(sink)
+    payload = {"ok": ok, "error": err, "manual": audio_manual_sink()}
+    try:
+        payload["sinks"] = [d["name"] for d in
+                            (_audio_state_impl(_P.read_conf().get("user")
+                                               or _P.detect_user()).get("sink_detail")
+                             or [])]
+    except Exception:                        # noqa: BLE001
+        pass
+    print(_P.json.dumps(payload, ensure_ascii=False))
+    return 0 if ok else 1

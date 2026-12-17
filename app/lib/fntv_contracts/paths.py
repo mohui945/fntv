@@ -35,7 +35,9 @@ PRIVD_SOCK = PRIVD_DIR + "/privd.sock"
 
 # 日志
 LOG_DIR = "/var/lib/fnos-tv"
-PRIV_LOG = LOG_DIR + "/privileged.log"
+# 特权日志单独占一个 root 独占的子目录（2026-12-14 审计）：root 的写入路径
+# 不能落在面板用户能替换目录项的目录里。
+PRIV_LOG = LOG_DIR + "/logs/privileged.log"
 PANEL_LOG = VAR_DIR + "/panel.log"
 TOKEN_LOG = LOG_DIR + "/local-token.log"
 

@@ -6,7 +6,7 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['_path_exists', 'de_runtime_missing', '_owner_pkg_of', 'precheck_de_install', 'repair_de_runtime', 'de_session_ready', 'de_session_id', 'session_runtime_ok', 'bundle_debs', '_deb_name_version', 'installed_versions', 'bundle_pending', 'install_bundle_debs', 'tail_log', 'apt_update', '_explain_apt_failure', 'apt_install', 'dpkg_state_installed', 'pkg_files_intact', 'dpkg_status_abbrev', 'pkg_unconfigured', 'pkg_installed', '_pkg_foreign_dependents', 'purge_legacy_optional', '_legacy_unit_is_ours', 'purge_legacy_remote_units', '_gateway_upstream_state', '_schedule_app_rekick', '_gateway_restart', 'ensure_gateway_upstream', '_path_owner', 'find_file_conflicts', 'hold_conflicts', 'release_stale_holds', 'ensure_default_locale', 'ensure_locale', 'user_home_writable', 'ensure_user_home', 'ensure_user_xdg_dirs', 'ensure_xdg_env', 'ensure_user_files', 'ensure_root_audio_quiet', '_pid_alive', '_read_ops_raw', 'get_ops', '_spawn_priv_task', 'desktop_action_async', 'cmd_desktop_op', '_hw_idle', 'get_hw_state', 'hw_action_async', 'cmd_hw_op', 'ensure_hw_drivers', 'start_install_async', '_proc_cmdline', 'desktop_running', 'wait_desktop_up', 'lightdm_last_words', 'install_now', 'cmd_splash', 'cmd_purge_plan', 'stop_all_fntv_user_sessions', 'remove_privileged_integration', 'purge', 'setup', 'fix_runtime_ownership', 'ensure_live_native', 'ensure_tv_assets', 'sync_icons_now', 'ensure_media_tv', '_write_media_tv_user_config', 'media_tv_state', 'media_tv_login', 'media_tv_login_via_helper', 'record_ship_paths', 'start_vosk_ensure_async', 'cmd_voice_vosk_ensure']
+__all__ = ['_path_exists', 'bundle_manifest_entries', 'verify_bundle_debs', 'de_runtime_missing', '_owner_pkg_of', 'precheck_de_install', 'repair_de_runtime', 'de_session_ready', 'de_session_id', 'session_runtime_ok', 'bundle_debs', '_deb_name_version', 'installed_versions', 'bundle_pending', 'install_bundle_debs', 'tail_log', 'apt_update', '_explain_apt_failure', 'apt_install', 'dpkg_state_installed', 'pkg_files_intact', 'dpkg_status_abbrev', 'pkg_unconfigured', 'pkg_installed', '_pkg_foreign_dependents', 'purge_legacy_optional', '_legacy_unit_is_ours', 'purge_legacy_remote_units', '_gateway_upstream_state', '_schedule_app_rekick', '_gateway_restart', 'ensure_gateway_upstream', '_path_owner', 'find_file_conflicts', 'hold_conflicts', 'release_stale_holds', 'ensure_default_locale', 'ensure_locale', 'user_home_writable', 'ensure_user_home', 'ensure_user_xdg_dirs', 'ensure_xdg_env', 'ensure_user_files', 'ensure_root_audio_quiet', '_pid_alive', '_read_ops_raw', 'get_ops', '_spawn_priv_task', 'desktop_action_async', 'cmd_desktop_op', '_hw_idle', 'get_hw_state', 'hw_action_async', 'cmd_hw_op', 'ensure_hw_drivers', 'start_install_async', '_proc_cmdline', 'desktop_running', 'wait_desktop_up', 'lightdm_last_words', 'install_now', 'cmd_splash', 'cmd_purge_plan', 'stop_all_fntv_user_sessions', 'remove_privileged_integration', 'purge', 'setup', 'fix_runtime_ownership', 'ensure_live_native', 'ensure_tv_assets', 'sync_icons_now', 'ensure_media_tv', '_write_media_tv_user_config', 'ensure_music_tv', '_write_music_tv_user_config', 'migrate_music_tv_cmd', 'media_tv_state', 'media_tv_login', 'media_tv_login_via_helper', 'record_ship_paths', 'start_vosk_ensure_async', 'cmd_voice_vosk_ensure']
 
 def _path_exists(pattern):
     """支持 glob 的存在性判断（部分组件装在私有目录，如 xfconfd）。
@@ -199,15 +199,134 @@ def session_runtime_ok():
     return missing
 
 
-def bundle_debs():
+def _bundle_manifest_path():
+    """离线 deb 清单路径：与 bundle/debs 同级的 debs.sha256。"""
+    p = getattr(_P, "BUNDLE_DEBS_MANIFEST", "") or ""
+    if p:
+        return p
+    return _P.os.path.join(_P.os.path.dirname(_P.BUNDLE_DEBS_DIR),
+                           "debs.sha256")
+
+
+def bundle_manifest_entries(path=None):
+    """解析 debs.sha256，返回 (entries, errors)。
+
+    标准 sha256sum 格式：`<64位hex>  <文件名>`（也接受 `*文件名` 二进制标记）。
+    只允许 debs 目录下的普通 .deb 文件名单，拒绝绝对路径/子目录/重复项。
+    """
+    path = path or _bundle_manifest_path()
+    entries = {}
+    errors = []
     try:
-        if not _P.os.path.isdir(_P.BUNDLE_DEBS_DIR):
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError as exc:
+        return {}, ["无法读取离线依赖清单 %s：%s" % (path, exc)]
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            errors.append("第 %d 行格式错误" % lineno)
+            continue
+        digest, name = parts[0].strip().lower(), parts[1].strip()
+        if name.startswith("*"):
+            name = name[1:]
+        if not _P.re.fullmatch(r"[0-9a-f]{64}", digest):
+            errors.append("第 %d 行不是 sha256：%r" % (lineno, digest))
+            continue
+        if (not name or "/" in name or "\\" in name or name in (".", "..")
+                or not name.endswith(".deb")):
+            errors.append("第 %d 行文件名不合法：%r" % (lineno, name))
+            continue
+        if name in entries:
+            errors.append("第 %d 行重复：%s" % (lineno, name))
+            continue
+        entries[name] = digest
+    if not entries and not errors:
+        errors.append("离线依赖清单为空：%s" % path)
+    return entries, errors
+
+
+def _bundle_sha256(path):
+    h = _P.hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_bundle_debs(debs=None, manifest=None):
+    """按 debs.sha256 校验包内离线 .deb；任何异常都 fail-closed 返回 []。
+
+    离线包只是加速项：清单缺失、hash 不符、多出未登记文件时拒绝使用这些
+    deb（后续照旧走在线 apt），绝不把未校验的包交给 dpkg。
+    """
+    try:
+        if debs is None:
+            if not _P.os.path.isdir(_P.BUNDLE_DEBS_DIR):
+                return []
+            debs = sorted(_P.os.path.join(_P.BUNDLE_DEBS_DIR, n)
+                          for n in _P.os.listdir(_P.BUNDLE_DEBS_DIR)
+                          if n.endswith(".deb"))
+        debs = list(debs)
+        if not debs:
             return []
-        return sorted(_P.os.path.join(_P.BUNDLE_DEBS_DIR, n)
-                      for n in _P.os.listdir(_P.BUNDLE_DEBS_DIR)
-                      if n.endswith(".deb"))
-    except OSError:
+        mpath = manifest or _bundle_manifest_path()
+        entries, errors = bundle_manifest_entries(mpath)
+        if errors:
+            for e in errors:
+                _P.log("离线依赖校验失败：%s" % e)
+            _P.log("离线依赖清单不完整（%s），拒绝使用包内 .deb，改走在线 apt。" % mpath)
+            return []
+        actual = {}
+        for path in debs:
+            base = _P.os.path.basename(path)
+            actual[base] = path
+        missing = sorted(set(entries) - set(actual))
+        extra = sorted(set(actual) - set(entries))
+        if missing or extra:
+            if missing:
+                _P.log("离线依赖校验失败：清单登记但目录缺少 %s" % "、".join(missing))
+            if extra:
+                _P.log("离线依赖校验失败：目录里有未登记文件 %s" % "、".join(extra))
+            _P.log("离线依赖与清单不一致，拒绝使用包内 .deb，改走在线 apt。")
+            return []
+        verified = []
+        bad = []
+        for name in sorted(entries):
+            path = actual[name]
+            if _P.os.path.islink(path) or not _P.os.path.isfile(path):
+                bad.append("%s（不是普通文件）" % name)
+                continue
+            try:
+                got = _bundle_sha256(path)
+            except OSError as exc:
+                bad.append("%s（读取失败：%s）" % (name, exc))
+                continue
+            if got != entries[name]:
+                bad.append("%s（sha256 不符）" % name)
+                continue
+            verified.append(path)
+        if bad:
+            for item in bad:
+                _P.log("离线依赖校验失败：%s" % item)
+            _P.log("离线依赖校验未通过，拒绝使用包内 .deb，改走在线 apt。")
+            return []
+        _P.log("离线依赖清单校验通过：%d 个 deb" % len(verified))
+        return verified
+    except Exception as exc:              # noqa: BLE001 — 校验异常也走在线 apt
+        try:
+            _P.log("离线依赖校验异常，拒绝使用包内 .deb：%r" % (exc,))
+        except Exception:                 # noqa: BLE001
+            pass
         return []
+
+
+def bundle_debs():
+    """返回通过 debs.sha256 校验的离线 .deb 列表（未通过返回空）。"""
+    return verify_bundle_debs()
 
 
 def _deb_name_version(path):
@@ -1099,22 +1218,14 @@ def ensure_user_files(user):
     except KeyError:
         return False
     xsessionrc = _P.os.path.join(home, ".xsessionrc")
-    _P.atomic_write(xsessionrc, _P.TV_XSESSIONRC, mode=0o644)
-    try:
-        _P.os.chown(xsessionrc, owner, -1)
-    except OSError:
-        pass
+    _P.atomic_write(xsessionrc, _P.TV_XSESSIONRC, mode=0o644, uid=owner)
     # im-config（/etc/X11/Xsession.d/70im-config_launch）按 ~/.xinputrc 决定
     # 是否拉起输入法；run_im none 才是官方「不启用」的写法，否则系统级
     # fcitx 自启仍会生效。
     xinputrc = _P.os.path.join(home, ".xinputrc")
     _P.atomic_write(xinputrc,
                  "# 由 fnos-desktop 生成：电视桌面不启用输入法\nrun_im none\n",
-                 mode=0o644)
-    try:
-        _P.os.chown(xinputrc, owner, -1)
-    except OSError:
-        pass
+                 mode=0o644, uid=owner)
     _P.log("已写入用户桌面环境变量：%s" % user)
     # 必须显式返回：cmd_user_files 用它的返回值拼 {"ok": ...}，早先这里漏了
     # return，None 恒为假 → helper 每次都 rc=1「失败」，而其实文件已写好。
@@ -1571,6 +1682,10 @@ def install_now():
             _P.log("入口改写异常：%r" % (exc,))
     else:
         _P.set_state("failed", "安装失败", 0, err)
+    try:
+        _P.start_monitor_timer()
+    except Exception as exc:                       # noqa: BLE001
+        _P.log("本地探活定时器启动失败：%r" % (exc,))
     return 0 if ok else 1
 
 
@@ -1603,14 +1718,10 @@ def cmd_purge_plan():
     """输出彻底卸载要清理的软件包列表，每行一个。
 
     供 uninstall_init 在应用文件被删除前读取并固化到独立执行器中。
-    配置缺失或 de 不可识别时输出全量清单——宁可多卸也不要什么都不卸。
+    名单唯一来源是 fntv_contracts.deps.PURGE_PKGS（经 panel.PURGE_PKGS）。
     """
-    seen = list(_P.DE_MAP["tv"][1])
-    for pkg in seen + _P.AUDIO_PKGS:
+    for pkg in _P.PURGE_PKGS:
         print(pkg)
-    for pkg in _P.DE_EXTRA_PKGS:
-        if pkg not in seen:
-            print(pkg)
     return 0
 
 
@@ -1853,11 +1964,14 @@ def fix_runtime_ownership():
     # /var/lib/fnos-tv/shared 归本机口令专用：属组必须是「桌面用户真能读」的组，
     # 不能跟着包用户主组（AppUsers 在真机上是空组）。下面单独修，walk 跳过它。
     shared_dir = "/var/lib/fnos-tv/shared"
+    # 特权 helper 的日志目录同理：root 往这里写，绝不能归包用户（否则可被换链）。
+    priv_log_dir = "/var/lib/fnos-tv/logs"
+    keep_root = (shared_dir, priv_log_dir)
     for base in dirs:
         if not base or not _P.os.path.isdir(base):
             continue
         for dirpath, _dirnames, filenames in _P.os.walk(base):
-            if dirpath == shared_dir or dirpath.startswith(shared_dir + _P.os.sep):
+            if any(dirpath == d or dirpath.startswith(d + _P.os.sep) for d in keep_root):
                 _dirnames[:] = []
                 continue
             try:
@@ -1916,6 +2030,19 @@ def fix_runtime_ownership():
             _P.os.chown(d, duid, agid)
             _P.os.chmod(d, 0o775)
     except (KeyError, OSError):
+        pass
+    # helper 日志目录与日志文件必须留在 root：安装脚本虽然已经建好，但上面那轮
+    # walk 会把它连同文件一起交给包用户（真机 2.7.95 首装即复现：logs/ 变成
+    # fnos-desktop:AppUsers）。这里再钉一次，两处都做，任何一条路径先跑都不会漏。
+    try:
+        if _P.os.path.isdir(priv_log_dir):
+            _P.os.chown(priv_log_dir, 0, 0)
+            _P.os.chmod(priv_log_dir, 0o755)
+        lp = _P.os.path.join(priv_log_dir, "privileged.log")
+        if _P.os.path.isfile(lp):
+            _P.os.chown(lp, 0, 0)
+            _P.os.chmod(lp, 0o644)
+    except OSError:
         pass
     _P.log("运行期目录属主已交给 %s（%d 项）" % (_P.BUNDLE_USER, changed))
     return True
@@ -2099,6 +2226,119 @@ def _write_media_tv_user_config():
     except (OSError, KeyError) as exc:
         _P.log("影视TV 用户配置写入失败：%r" % (exc,))
         return False
+
+
+def ensure_music_tv():
+    """部署「音乐TV」原生客户端到 /usr/local/bin，升级不丢。
+
+    与 ensure_media_tv 同一批并入本包（源码 app/native/music-tv/），理由相同：
+    桌面用户读不到 /var/apps 下的包目录。之前它是独立 fpk（fn-music-tv），
+    入口壳靠 fpk 的 usr-local-linker 软链到应用中心目录；并入后不再单独发包，
+    整份拷到 /usr/local/bin/fnos-tv-music，入口壳写到 /usr/local/bin/
+    fn-music-tv-run（名字不变，启动器白名单与旧磁贴 cmd 都认它）。
+
+    源缺失只降级这一个入口，不影响 TV 桌面其余功能，所以这里不抛异常。
+    """
+    src_dir = _P.os.path.join(_P.APPDEST, "native", "music-tv")
+    if not _P.os.path.isdir(src_dir):
+        _P.log("音乐TV 源缺失：%s（该入口将不可用）" % src_dir)
+        return False
+    try:
+        if _P.os.path.isdir(_P.MUSIC_TV_DIR):
+            _P.shutil.rmtree(_P.MUSIC_TV_DIR)
+        _P.shutil.copytree(src_dir, _P.MUSIC_TV_DIR,
+                        ignore=_P.shutil.ignore_patterns("__pycache__", "*.pyc",
+                                                         "tests"))
+        for root, _dirs, files in _P.os.walk(_P.MUSIC_TV_DIR):
+            _P.os.chmod(root, 0o755)
+            for f in files:
+                _P.os.chmod(_P.os.path.join(root, f), 0o644)
+        _P.atomic_write(_P.MUSIC_TV_RUN, _P.MUSIC_TV_RUN_BODY, mode=0o755)
+        _P._write_music_tv_user_config()
+        _P.log("音乐TV 已部署：%s（入口 %s）" % (_P.MUSIC_TV_DIR, _P.MUSIC_TV_RUN))
+        return True
+    except OSError as exc:
+        _P.log("音乐TV 部署失败：%r" % (exc,))
+        return False
+
+
+def _write_music_tv_user_config():
+    """给桌面用户兜底一份音乐TV 配置（0600、属主为本人）。
+
+    音乐TV 的凭据历来存 ~/.config/fn-music-tv/config.json（独立 fpk 时代就
+    在这里，卸载应用也不删），且包内 config.default.json 会跟用户配置合并，
+    所以这里只做「缺文件才落默认」：已有配置一个字节都不动，避免覆盖用户
+    在网页设置里改过的服务器/账号。
+    """
+    conf = _P.read_conf()
+    user = conf.get("user") or _P.detect_user()
+    home = _P.user_home(user)
+    if not home or not _P.os.path.isdir(home):
+        _P.log("音乐TV 用户配置跳过：找不到桌面用户 %r 的家目录" % user)
+        return False
+    cfg_dir = _P.os.path.join(home, ".config", "fn-music-tv")
+    path = _P.os.path.join(cfg_dir, "config.json")
+    if _P.os.path.isfile(path):
+        return True
+    default_src = _P.os.path.join(_P.MUSIC_TV_DIR, "config.default.json")
+    try:
+        with open(default_src, encoding="utf-8") as fh:
+            body = fh.read()
+    except OSError as exc:
+        _P.log("音乐TV 默认配置缺失，跳过：%r" % (exc,))
+        return False
+    try:
+        pw = _P.pwd.getpwnam(user)
+        _P.safe_paths.write_file(path, body, mode=0o600,
+                              uid=pw.pw_uid, gid=pw.pw_gid, dir_mode=0o700,
+                              log=_P.log)
+        _P.log("音乐TV 用户配置已兜底：%s" % path)
+        return True
+    except _P.safe_paths.UnsafePath as exc:
+        _P.log("音乐TV 用户配置目录不安全，已拒绝写入：%s" % exc)
+        return False
+    except (OSError, KeyError) as exc:
+        _P.log("音乐TV 用户配置写入失败：%r" % (exc,))
+        return False
+
+
+def migrate_music_tv_cmd():
+    """把独立 fpk 时代的音乐TV 磁贴改指向随包入口，返回改了几条。
+
+    独立 fpk（fn-music-tv）退役后，老磁贴 cmd 还指着
+    /usr/local/apps/@appcenter/fn-music-tv/bin/fn-music-tv-run——应用一卸载
+    就变成点了没反应的死链。这里就地改写到 /usr/local/bin/fn-music-tv-run
+    （随包入口壳，名字不变），名字/图标/voice 注册全保留。
+    """
+    try:
+        with open(_P.TV_APPS_CONF, encoding="utf-8") as fh:
+            data = _P.json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    apps = data.get("apps")
+    if not isinstance(apps, list):
+        return 0
+    fixed = 0
+    for app in apps:
+        if not isinstance(app, dict):
+            continue
+        cmd = str(app.get("cmd") or "")
+        if "/@appcenter/fn-music-tv" not in cmd:
+            continue
+        app["cmd"] = _P.MUSIC_TV_RUN
+        fixed += 1
+    if fixed:
+        try:
+            _P.atomic_write(_P.TV_APPS_CONF,
+                         _P.json.dumps(data, ensure_ascii=False, indent=2),
+                         mode=0o644)
+            _P.sync_tv_conf_mirror()
+            _P.log("音乐TV 磁贴：%d 条 cmd 从应用中心目录改到随包入口 %s"
+                % (fixed, _P.MUSIC_TV_RUN))
+        except OSError as exc:
+            _P.log("音乐TV 磁贴迁移写回失败：%r" % (exc,))
+            return 0
+    return fixed
 
 
 def media_tv_state():

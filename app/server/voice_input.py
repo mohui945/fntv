@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -56,7 +57,8 @@ VOICE_PY_DIR = Path("/usr/local/share/fnos-tv/voice-py")
 # SenseVoice 的推理库和模型由面板下载到独立目录：/usr/local/share/fnos-tv
 # 每次安装都会重铺，250MB 的下载成果放那儿等于每次升级重下。
 VOICE_STORE_DIR = Path("/usr/local/share/fnos-tv-voice")
-DEFAULT_VOSK_MODEL = Path("/usr/local/share/fnos-tv/vosk-model-small-cn-0.22")
+DEFAULT_VOSK_MODELS = (VOICE_STORE_DIR / "vosk-model-small-cn-0.22",
+                       Path("/usr/local/share/fnos-tv/vosk-model-small-cn-0.22"))
 DEFAULT_SENSE_MODEL = VOICE_STORE_DIR / "sense-voice"
 # 常驻识别服务（voice_asr_server.py）的默认 socket：模型只在桌面会话里加载
 # 一次，语音键不再每次等 0.8 秒。连不上就回退成原来的本地加载，不影响可用性。
@@ -365,8 +367,11 @@ def transcribe_sense(wav_path, cfg):
 
 def transcribe_vosk(wav_path, cfg):
     model_dir = str(cfg.get("vosk_model") or "").strip()
-    if not model_dir and DEFAULT_VOSK_MODEL.is_dir():
-        model_dir = str(DEFAULT_VOSK_MODEL)
+    if not model_dir:
+        for _m in DEFAULT_VOSK_MODELS:
+            if _m.is_dir():
+                model_dir = str(_m)
+                break
     if not model_dir:
         raise AsrError("vosk_missing", "Vosk 模型没下载完：请等面板自动下载，"
                                       "或改用 SenseVoice")
@@ -408,7 +413,7 @@ def transcribe(wav_path, cfg):
             # J3455 上 Vosk 单句 7 秒，做指令兜底只会让用户以为按键坏了。
             # Vosk 只保留给唤醒词；这里明确要求 SenseVoice，并把下载入口告诉用户。
             if (str(cfg.get("vosk_model") or "").strip()
-                    or DEFAULT_VOSK_MODEL.is_dir()):
+                    or any(m.is_dir() for m in DEFAULT_VOSK_MODELS)):
                 raise AsrError(
                     "sensevoice_missing",
                     "语音指令需要 SenseVoice：请到面板「语音模型」下载（约253MB）。"
@@ -719,6 +724,23 @@ def strip_wake_word(text, cfg):
     return text
 
 
+def has_meaning(text):
+    """识别结果里有没有实义字符（字母/数字/汉字）。
+
+    SenseVoice 碰到只有环境噪声的片段会回一个「。」或「.」。以前这也算识别
+    成功，接着去解析指令、解析不出就丢给 AI 助手：白跑一次大模型，屏幕上
+    只闪一个句号，用户看到的就是「唤醒了但说什么都没反应」。纯标点/空白
+    一律当没听清。
+    """
+    for ch in str(text or ""):
+        try:
+            if unicodedata.category(ch)[0] in ("L", "N"):
+                return True
+        except TypeError:
+            continue
+    return False
+
+
 def run_record(cfg):
     global _STOP
     _STOP = False
@@ -751,7 +773,7 @@ def run_record(cfg):
         except OSError:
             pass
     text = strip_wake_word(text, cfg)
-    if not text:
+    if not text or not has_meaning(text):
         return fail("empty_text", "识别结果为空，请再说一次")
     emit({"event": "text", "text": text, "engine": engine})
     return 0
@@ -787,7 +809,7 @@ def run_wav(path, cfg):
         except OSError:
             pass
     text = strip_wake_word(text, cfg)
-    if not text:
+    if not text or not has_meaning(text):
         return fail("empty_text", "识别结果为空")
     emit({"event": "text", "text": text, "engine": engine})
     return 0

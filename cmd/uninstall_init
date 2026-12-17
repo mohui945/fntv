@@ -119,25 +119,17 @@ if ! printf '%s' "${DESKTOP_USER}" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$'; then
 fi
 PKGS=$(printf '%s' "${PKGS}" | tr -cd 'a-zA-Z0-9.+- ')
 if [ -z "${PKGS}" ]; then
-    # 兜底：配置读不到就写死全量清单，宁可多卸也不要什么都不卸
-    PKGS="xfce4 xfce4-goodies fcitx5 fcitx5-chinese-addons fcitx5-pinyin \
-fcitx5-config-qt fcitx5-frontend-gtk3 fcitx5-frontend-qt5 \
-fonts-wqy-microhei fonts-wqy-zenhei pulseaudio pavucontrol alsa-utils firefox-esr \
-lxde lxde-core lxde-common lxpanel lxsession pcmanfm openbox lxpolkit lxrandr lxscreenshot \
-lxde-icon-theme lxde-settings-daemon \
-lightdm lightdm-gtk-greeter liblightdm-gobject-1-0 \
-lxqt-core lxqt-panel lxqt-session lxqt-config lxqt-sudo qterminal pcmanfm-qt \
-plasma-workspace plasma-workspace-wayland plasma-workspace-common plasma-desktop \
-kwin-x11 kwin-common sddm-theme-breeze sddm-theme-debian-breeze \
-xdg-desktop-portal-kde systemsettings kde-config-sddm \
-gnome-session gnome-shell gnome-control-center \
-mate-desktop-environment mate-desktop-environment-core mate-desktop-environment-extras \
-kde-plasma-desktop gnome-core gnome-shell task-gnome-desktop \
-gnome-colors gnome-disk-utility gnome-system-tools \
-python3-pyqt6 python3-pyqt6.qtwebengine python3-pyqt6.qtqml python3-pyqt6.qtwebchannel unclutter xdotool \
-xfwm4 xfdesktop4 xfce4-panel xfce4-session xfce4-settings xfce4-terminal \
-xfce4-notifyd xfce4-helpers xfce4-appfinder thunar thunar-data thunar-volman"
+    # 兜底：面板不可用时读取打包时从 fntv_contracts.deps.PURGE_FALLBACK_PKGS
+    # 生成的清单（不再在本脚本里手抄包名），宁可多卸也不要什么都不卸。
+    for _pf in "$(dirname "$0")/fntv-purge-pkgs.txt" \
+               "${TRIM_APPDEST}/../cmd/fntv-purge-pkgs.txt"; do
+        [ -f "${_pf}" ] || continue
+        PKGS=$(grep -v '^[[:space:]]*#' "${_pf}" 2>/dev/null | tr '\n' ' ')
+        [ -n "${PKGS}" ] && break
+    done
 fi
+PKGS=$(printf '%s' "${PKGS}" | tr -cd 'a-zA-Z0-9.+- ')
+
 log "待卸载软件包：${PKGS}"
 log "登录用户：${DESKTOP_USER:-未记录}"
 
@@ -191,7 +183,10 @@ systemctl disable --now fnos-desktop-panel.service >/dev/null 2>&1
 rm -f /etc/systemd/system/fnos-desktop-panel.service 2>/dev/null
 rm -f /etc/systemd/system/fntv-install.service /etc/systemd/system/fntv-hw@.service \
       /etc/systemd/system/fntv-desktop@.service /etc/systemd/system/fntv-autostart@.service \
-      /etc/systemd/system/fntv-desktop-apply.service /etc/sudoers.d/fnos-desktop 2>/dev/null
+      /etc/systemd/system/fntv-desktop-apply.service \
+      /etc/systemd/system/fnos-tv-monitor.service /etc/systemd/system/fnos-tv-monitor.timer \
+      /etc/sudoers.d/fnos-desktop 2>/dev/null
+systemctl disable --now fnos-tv-monitor.timer >/dev/null 2>&1
 rm -rf /usr/lib/fntv /run/fntv 2>/dev/null
 systemctl daemon-reload >/dev/null 2>&1
 su - postgres -c "psql -d postgres -q -c 'DROP ROLE IF EXISTS fntv_gw;'" >/dev/null 2>&1

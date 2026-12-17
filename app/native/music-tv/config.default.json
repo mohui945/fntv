@@ -1,0 +1,12 @@
+{
+  "server": "",
+  "token": "",
+  "username": "",
+  "device_id": "",
+  "play_mode": "list_loop",
+  "player_style": "cover",
+  "show_lyrics": true,
+  "volume": 100,
+  "last_track": "",
+  "password": ""
+}

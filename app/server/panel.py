@@ -11,17 +11,18 @@
 
 import os, sys
 # 公共契约包（端口/路径/接口名/内置应用清单只在这里定义一次）。
-# 仓库布局从 ../lib 找，装机布局从 /usr/local/bin 找，两条都不需要 PYTHONPATH。
+# 仓库布局从 ../lib 找，装机布局同样先看应用目录里的 ../lib（随包更新、
+# 与同目录 server 版本一致），再退到 /usr/local/bin 的铺开副本。
 _REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
-for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB):
+for _cand in (_REPO_LIB, "/usr/local/bin", "/usr/lib/fntv/python"):
     if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
         if _cand not in sys.path:
             sys.path.insert(0, _cand)
         break
 else:                                            # 契约包缺失就不启动，不猜默认值
     raise SystemExit("fntv_contracts 缺失：安装不完整（面板无法确定端口与路径）")
-from fntv_contracts import api as C_API, apps as C_APPS, paths as C_PATHS, ports as C_PORTS
-from fntv_contracts import state as C_STATE
+from fntv_contracts import api as C_API, apps as C_APPS, deps as C_DEPS
+from fntv_contracts import paths as C_PATHS, ports as C_PORTS, state as C_STATE
 
 import argparse
 import glob
@@ -51,7 +52,7 @@ import zipfile
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import UnixStreamServer, ThreadingMixIn
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlsplit
 
 
 # 视频/音频驱动体检模块（同目录 hw_driver.py）。这里用 try 包住是刻意的：
@@ -364,6 +365,29 @@ DEFAULT_PANEL_USER = "admin"
 DEFAULT_PANEL_PWD = "123456789"
 PWD_MIN_LEN = 8
 
+
+def pwd_policy_error(pwd):
+    """写面板口令的统一策略（审计 V4-A1，2026-12-14）。
+
+    以前「专用改密接口」要旧密码、要 8～64 位、不许还是默认口令，而通用
+    POST /api/config 只看长度上限 —— 同一条策略在两条入口上不一致，会话被
+    借走（XSS、无人值守的浏览器）时可以把口令改成 1 位。现在两条入口都调
+    这个函数，空串 / "__KEEP__" 由调用方先判掉。
+
+    validate() 不走这里：CLI apply / 读盘校验要能接受老机器上已有的短口令，
+    否则升级后连配置都读不出来。
+    """
+    p = str(pwd or "")
+    if len(p) < PWD_MIN_LEN:
+        return "新密码至少 %d 位" % PWD_MIN_LEN
+    if len(p) > 64:
+        return "新密码最多 64 位"
+    if re.search(r"[\r\n]", p):
+        return "新密码不能包含换行"
+    if p == DEFAULT_PANEL_PWD:
+        return "新密码不能还是默认密码"
+    return ""
+
 _LOGIN_MAX_KEYS = 4096         # 字典键上限（见 _login_prune）
 _LOGIN_LOCK = threading.Lock()
 
@@ -653,6 +677,7 @@ _PRIVD_MOD = None
 _PRIVD_MOD_ERR = ""
 SPOOL_DIR = "/run/fntv"                    # 归 fnos-desktop 所有，root 只读不写
 MEDIATV_SPOOL = os.path.join(SPOOL_DIR, "mediatv.json")
+MUSIC_SPOOL = os.path.join(SPOOL_DIR, "musicweb.json")
 DB_PASS_FILE = "/var/lib/fnos-tv/db.pass"  # 数据库专用角色口令（0600）
 DB_ROLE = "fntv_gw"
 BUNDLE_USER = "fnos-desktop"          # 应用中心为本包建的用户（uid 每机不同）
@@ -723,6 +748,52 @@ fi
     echo "    uid=$(id -u) user=$(id -un) cwd=$(pwd) args=$*"
     echo "    DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}"
 } >> "$LOG" 2>&1 || true
+
+cd "$APP_DIR" 2>/dev/null || true
+exec python3 "$ENTRY" "$@" >> "$LOG" 2>&1
+"""
+
+# 音乐TV（原生音乐客户端，PyQt6 + mpv）：和影视TV 同一批并入本包，源码在
+# app/native/music-tv/。之前它是独立 fpk（fn-music-tv，入口壳由 fpk 的
+# usr-local-linker 软链），并入后不再单独发包：安装/升级时整份拷到
+# /usr/local/bin/fnos-tv-music，入口壳写死成 /usr/local/bin/fn-music-tv-run
+# ——启动器白名单（/usr/local/bin/fn- 前缀）和旧磁贴 cmd 都认这个名字，
+# 磁贴不用换名就能切到新路径。
+MUSIC_TV_DIR = "/usr/local/bin/fnos-tv-music"
+MUSIC_TV_RUN = "/usr/local/bin/fn-music-tv-run"
+MUSIC_TV_LOG = "/tmp/fn-music-tv.log"
+MUSIC_TV_WEB_PORT = 18631
+MUSIC_TV_RUN_BODY = """#!/bin/sh
+# 音乐TV 入口壳（由 fnos-desktop 生成，勿手改）。职责与 fnos-tv-media-run 相同：
+# 显式环境、日志落盘（4MB 轮转）、exec 接管。
+APP_DIR="/usr/local/bin/fnos-tv-music"
+ENTRY="$APP_DIR/main.py"
+LOG="/tmp/fn-music-tv.log"
+
+: "${DISPLAY:=:0}"
+: "${XAUTHORITY:=$HOME/.Xauthority}"
+[ -z "${XDG_RUNTIME_DIR:-}" ] && export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+# TV 全屏应用按物理像素 1:1 渲染。Xft.dpi=144 的机器上 Qt 默认按 1.5 倍逻辑
+# 缩放会把 1920 设计布局挤进 1280 逻辑宽度（播放页封面挤掉歌词列）。
+export QT_ENABLE_HIGHDPI_SCALING="${QT_ENABLE_HIGHDPI_SCALING:-0}"
+export DISPLAY XAUTHORITY
+export PATH="/usr/local/bin:/usr/bin:/bin"
+export PYTHONUNBUFFERED=1
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 4194304 ]; then
+    mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+fi
+{
+    echo "=== $(date '+%F %T') 启动 entry=$ENTRY"
+    echo "    uid=$(id -u) user=$(id -un) args=$*"
+    echo "    DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}"
+} >> "$LOG" 2>&1 || true
+
+# 网页设置服务：2.7.106 起设置页整体并入面板（页面 /music，API /api/music/*），
+# 18631 端口退役，入口壳不再拉 webconfig。这里只留一句日志说明，删了怕排查
+# 时有人在 18631 上等半天没反应。
+echo "    设置页已并入面板 /music（18631 已退役）" >> "$LOG" 2>&1 || true
 
 cd "$APP_DIR" 2>/dev/null || true
 exec python3 "$ENTRY" "$@" >> "$LOG" 2>&1
@@ -1074,8 +1145,8 @@ TV_LOGIN_HELPER_PATH = "/usr/local/bin/tv_login_helper.js"    # 登录页自动�
 # 页面渲染靠 Qt6 WebEngine，遥控键靠 xdotool —— 这四样是硬依赖，
 # 其余通用桌面（XFCE / GNOME / LXDE / LXQt / KDE）以及输入法、浏览器、
 # VNC 全部移除，安装体积与失败面一起降下来。
-TV_DE_PKGS = ["openbox", "python3-pyqt6", "python3-pyqt6.qtwebengine",
-              "unclutter", "x11-xserver-utils", "xdotool"]
+# 包名单统一来自 fntv_contracts.deps（P1）：安装、卸载、文档与构建脚本只认这一份。
+TV_DE_PKGS = list(C_DEPS.TV_DE_PKGS)
 DE_LIST = [("tv", "fnos TV 电视桌面", TV_DE_PKGS, "遥控器操作，大屏看影视/相册")]
 DE_MAP = {k: (label, pkgs, note) for k, label, pkgs, note in DE_LIST}
 # lightdm 用 xsessions 下的文件名（去掉 .desktop）作为会话 ID。
@@ -1108,12 +1179,12 @@ DE_FILE_PKG = {"/usr/bin/openbox-session": "openbox"}
 
 # X 服务与登录管理器：TV 会话的底座。dbus-x11 提供 dbus-launch，
 # 缺它则整个会话拿不到 D-Bus，Qt/WebEngine 直接起不来，所以显式列出。
-BASE_PKGS = ["xorg", "lightdm", "lightdm-gtk-greeter", "accountsservice",
-             "dbus-x11", "dbus-user-session"]
+BASE_PKGS = list(C_DEPS.BASE_PKGS)
 
 # 包内自带的离线依赖（.deb）。电视桌面（xorg/lightdm/openbox/PyQt6/QtWebEngine
 # 等）全部随包发布，安装时优先用它们，不依赖外网 apt 源。
-BUNDLE_DEBS_DIR = os.path.join(APPDEST, "bundle", "debs")
+BUNDLE_DEBS_DIR = os.path.join(APPDEST, *C_DEPS.BUNDLE_DEBS_DIRNAME.split("/"))
+BUNDLE_DEBS_MANIFEST = os.path.join(APPDEST, "bundle", C_DEPS.BUNDLE_DEBS_MANIFEST_NAME)
 
 
 
@@ -1127,11 +1198,10 @@ BUNDLE_DEBS_DIR = os.path.join(APPDEST, "bundle", "debs")
 # 彻底卸载时要显式清掉的包。
 # apt 会把直装的 Python 包标成「手动安装」，autoremove 不碰，必须列出来；
 # lightdm 由 BASE_PKGS 装上，不在桌面必装包里，不显式清会留下登录管理器。
-DE_EXTRA_PKGS = ["openbox", "python3-pyqt6", "python3-pyqt6.qtwebengine",
-                 "python3-pyqt6.qtqml", "python3-pyqt6.qtwebchannel",
-                 "unclutter", "x11-xserver-utils", "xdotool",
-                 "lightdm", "lightdm-gtk-greeter", "liblightdm-gobject-1-0"]
-AUDIO_PKGS = ["pulseaudio", "pavucontrol", "alsa-utils"]
+DE_EXTRA_PKGS = list(C_DEPS.DE_EXTRA_PKGS)
+AUDIO_PKGS = list(C_DEPS.AUDIO_PKGS)
+# 彻底卸载当前安装的包清单（panel.py purge-plan 输出，与 uninstall_init 共用）
+PURGE_PKGS = list(C_DEPS.PURGE_PKGS)
 
 DEFAULTS = {
     "de": "tv",
@@ -1158,6 +1228,10 @@ DEFAULTS = {
     # 回答语音的音色（edge-tts 的 ShortName）。留空=默认 zh-CN-XiaoxiaoNeural。
     # 只有播音腔用得上；克隆声线/机械音的配置不在这里。
     "tts_voice": "",
+    # 运维监控（P1/P2）：可选告警 Webhook（含密钥，脱敏不回显）与自动回滚开关。
+    "ops_webhook_url": "",
+    "ops_auto_rollback": "0",
+    "ops_auto_rollback_confirm": "0",
 }
 
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
@@ -1203,13 +1277,25 @@ def log(msg):
     print(line, flush=True)
 
 
-def atomic_write(path, text, mode=0o644):
+def atomic_write(path, text, mode=0o644, uid=None, gid=None):
+    """原子写小文件。uid/gid 给定时，属主/属组在**临时文件的 fd 上**改好再
+    replace（审计 V4-3，2026-12-14）：以前先 replace 再按路径 os.chown，
+    home 目录的拥有者可以在这两步之间把最终路径换成链接，让 root 去 chown
+    任意文件。fd 上操作则与路径无关。
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        os.chmod(tmp, mode)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+            if uid is not None or gid is not None:
+                try:
+                    os.fchown(fh.fileno(), -1 if uid is None else uid,
+                              -1 if gid is None else gid)
+                except OSError:
+                    pass         # 非 root 改不了别人的文件，保持原样
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -1575,7 +1661,7 @@ def read_conf():
 # /api/status 直接把 `dict({k: conf[k] for k in DEFAULTS})` 序列化出去，
 # NAS 账号密码原样回显。默认空密码时就等于"内网谁都能读到 NAS 口令"。
 # 现在两条响应共用这一处脱敏，新增敏感键只要加进 SECRET_CONF_KEYS。
-SECRET_CONF_KEYS = ("panel_pwd", "nas_pass")
+SECRET_CONF_KEYS = ("panel_pwd", "nas_pass", "ops_webhook_url")
 
 
 def redact_conf(conf):
@@ -1842,8 +1928,20 @@ def validate(values):
     else:
         conf["user"] = detect_user() or ""
 
-    for key in ("root_login", "audio", "autostart", "stop_deps"):
+    for key in ("root_login", "audio", "autostart", "stop_deps",
+                "ops_auto_rollback", "ops_auto_rollback_confirm"):
         conf[key] = norm_bool(conf[key], DEFAULTS[key])
+    hook = str(conf.get("ops_webhook_url") or "").strip()
+    if len(hook) > 512 or re.search(r"[\r\n\s]", hook):
+        return None, "告警 Webhook 地址不合法（最多 512 字符、不能含空白或换行）"
+    if hook:
+        try:
+            sp = urlsplit(hook)
+        except ValueError:
+            sp = None
+        if not sp or sp.scheme not in ("http", "https") or not sp.hostname:
+            return None, "告警 Webhook 只支持 http:// 或 https:// 地址"
+    conf["ops_webhook_url"] = hook
     # 面板账号：默认 admin。只当登录标识，不做权限分级，所以允许字母数字和
     # 少量符号，长度受限，且不能含控制字符（会破坏逐行配置格式）。
     user_val = str(conf.get("panel_user") or "").strip() or DEFAULT_PANEL_USER
@@ -2041,21 +2139,7 @@ def login_diagnostics(user):
 # 引用它们并不等于卸载，会一直躺在系统里（真机升级到 2.0.0 后实测残留：
 # fcitx5-frontend-gtk2、libfcitx5gclient2、x11vnc、novnc、websockify）。
 # 这里做一次性清理，只动写死的白名单。
-LEGACY_OPTIONAL_PKGS = (
-    "firefox-esr",
-    "x11vnc",
-    "novnc",
-    "websockify",
-    "python3-websockify",
-    "fcitx5",
-    "fcitx5-chinese-addons",
-    "fcitx5-config-qt",
-    "fcitx5-module-wayland",
-    "fcitx5-frontend-gtk2",
-    "fcitx5-frontend-gtk3",
-    "fcitx5-frontend-qt5",
-    "libfcitx5gclient2",
-)
+LEGACY_OPTIONAL_PKGS = tuple(C_DEPS.LEGACY_OPTIONAL_PKGS)
 
 
 
@@ -2600,24 +2684,27 @@ TV_OPENBOX_RC = "/usr/local/bin/fnos-tv-openbox-rc.xml"
 # 30 多条）；2 = 精简版，只认用户手动添加的三个默认项。升级时按 1→2 收敛一次。
 TV_APPS_SCHEMA = 2
 
-# 精简版默认只给三个应用：这是「电视一开机就能用」的最小集合。
-# 音乐 / 光鸭云盘 / 文件管理 / 桌面面板都不再占磁贴（面板本体照旧自启）。
-DEFAULT_TV_APP_NAMES = ("影视TV", "直播", "相册")
+# 精简版默认给四个应用：影视TV / 直播 / 相册 / 音乐TV，这是「电视一开机就能用」
+# 的集合；光鸭云盘、文件管理、桌面面板仍不占磁贴（面板本体照旧自启）。
+DEFAULT_TV_APP_NAMES = ("影视TV", "直播", "相册", "音乐TV")
+# 默认集合修订号：1 = 三个默认，2 = 新增音乐TV。老清单只补一次，用户删掉后不重复加。
+TV_DEFAULTS_REV = 2
 
-# 三个默认应用的首装位置（5×4 网格的左上角坐标）：第三排，左上起依次是
-# 影视TV、相册、直播。这是用户 2026-12-12 定下的首装观感——片子居中偏下，
-# 视线落点舒服。以前三个默认项都不带 pos，plan_home_grid 按行优先把它们
-# 塞到第一排，真机首装一打开就是「贴着屏幕顶，下面空一大片」。
-DEFAULT_TV_APP_POS = {"影视TV": [0, 2], "相册": [1, 2], "直播": [2, 2]}
+# 四个默认应用的首装位置（5×4 网格的左上角坐标）：第三排，左上起依次是
+# 影视TV、相册、直播、音乐TV。这是用户 2026-12-12 定下的首装观感——片子居中偏下，
+# 视线落点舒服。以前默认项都不带 pos，plan_home_grid 按行优先把它们塞到第一排，
+# 真机首装一打开就是「贴着屏幕顶，下面空一大片」。
+DEFAULT_TV_APP_POS = {"影视TV": [0, 2], "相册": [1, 2], "直播": [2, 2],
+                      "音乐TV": [3, 2]}
 
-# 每条记录的来源：default = 随包自带的三个；user = 用户在面板里点「添加」的。
+# 每条记录的来源：default = 随包自带的默认应用；user = 用户在面板里点「添加」的。
 # 清单是用户的记录，扫描 / 重启 / 升级都不许自己加、也不许自己删。
 TV_ENTRY_DEFAULT = "default"
 TV_ENTRY_USER = "user"
 
 
 def default_tv_app_entries():
-    """三个默认应用的清单条目（每次返回新对象，调用方可随意改）。"""
+    """默认应用的清单条目（每次返回新对象，调用方可随意改）。"""
     # 影视TV 是我们自己发的原生客户端（遥控器手感 / 硬解 / 直连原画）；
     # 直播是原生内嵌窗口（mpv --wid 进窗口 + 复刻网页菜单），不走 8765 网页版；
     # 相册是本地后端。三者的部署都在 ensure_tv_session() 里完成。
@@ -2633,6 +2720,10 @@ def default_tv_app_entries():
         {"name": "相册", "url": "http://127.0.0.1:%d/" % C_PORTS.ALBUM,
          "icon": "photos.png", "added_by": TV_ENTRY_DEFAULT,
          "pos": list(DEFAULT_TV_APP_POS["相册"])},
+        {"name": "音乐TV", "type": "native", "cmd": MUSIC_TV_RUN,
+         "icon": "music.png", "added_by": TV_ENTRY_DEFAULT,
+         "pos": list(DEFAULT_TV_APP_POS["音乐TV"]),
+         "voice": default_voice_decl("音乐tv")},
     ]
 
 
@@ -2816,13 +2907,14 @@ def default_tv_apps():
         "slim_migrated": True,
         "nas_url": "",
         "hwaccel": True,
+        "defaults_rev": TV_DEFAULTS_REV,
         "home": list(DEFAULT_TV_APP_NAMES),
         "apps": default_tv_app_entries(),
     }
 
 
 def migrate_tv_apps_schema():
-    """把老清单（schema<2）收敛成默认三个应用，只做一次。
+    """把老清单（schema<2）收敛成默认应用，只做一次。
 
     老清单里的条目几乎都是 discover 自动扫进来的：用户装个应用就在电视上多
     一块磁贴，卸了又少一块，名字和图标还会随应用升级变化。精简版改成「只有
@@ -2857,9 +2949,9 @@ def migrate_tv_apps_schema():
         log("收敛老清单失败：%r" % (exc,))
         return False
     dropped = [n for n in old_names if n not in DEFAULT_TV_APP_NAMES]
-    log("电视清单已收敛为默认三个应用（%d -> 3），移除 %d 条：%s%s" % (
-        len(old_names), len(dropped), "、".join(dropped[:12]),
-        " 等" if len(dropped) > 12 else ""))
+    log("电视清单已收敛为默认应用（%d -> %d），移除 %d 条：%s%s" % (
+        len(old_names), len(DEFAULT_TV_APP_NAMES), len(dropped),
+        "、".join(dropped[:12]), " 等" if len(dropped) > 12 else ""))
     log("老清单已备份：%s（要找回某个应用，在面板「电视桌面应用」里重新添加）" % bak)
     return True
 
@@ -2897,11 +2989,109 @@ def apply_default_positions():
         atomic_write(TV_APPS_CONF, json.dumps(data, ensure_ascii=False, indent=2),
                      mode=0o644)
         sync_tv_conf_mirror()
-        log("默认应用补排位：%d 条（影视TV/相册/直播 落在第三排）" % fixed)
+        log("默认应用补排位：%d 条（影视TV/相册/直播/音乐TV 落在第三排）" % fixed)
     except OSError as exc:
         log("默认应用补排位写盘失败：%r" % (exc,))
         return 0
     return fixed
+
+
+def _is_music_tv_entry(app):
+    """判断一条记录是不是音乐TV（兼容老名字「音乐tv」与随包入口）。"""
+    if not isinstance(app, dict):
+        return False
+    name = re.sub(r"\s+", "", str(app.get("name") or "")).lower()
+    if name in ("音乐tv", "音乐"):
+        return True
+    cmd = str(app.get("cmd") or "")
+    return "fn-music-tv-run" in cmd or "fnos-tv-music" in cmd
+
+
+def _free_default_pos(apps, want):
+    """默认项排位若被用户占用，在同排向右找空位；找不到返回 None（交给自动落位）。"""
+    occupied = set()
+    for a in apps or []:
+        if not isinstance(a, dict) or _is_music_tv_entry(a):
+            continue
+        pos = a.get("pos")
+        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+            try:
+                occupied.add((int(pos[0]), int(pos[1])))
+            except (TypeError, ValueError):
+                pass
+    x0, y0 = int(want[0]), int(want[1])
+    for x in range(x0, 5):
+        if (x, y0) not in occupied:
+            return [x, y0]
+    return None
+
+
+def ensure_default_music_tv():
+    """2.7.117：把音乐TV 作为第四个默认应用补进老清单（一次性）。
+
+    只在 `defaults_rev < TV_DEFAULTS_REV` 时执行；补完写标记，之后用户自己删掉
+    也不会再被加回来。已有 音乐TV/音乐tv 条目的机器只补标记、不重复添加；
+    首页还有空位才追加，不挤掉用户已经选好的 5 格。
+    """
+    try:
+        with open(TV_APPS_CONF, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    try:
+        rev = int(data.get("defaults_rev") or 1)
+    except (TypeError, ValueError):
+        rev = 1
+    if rev >= TV_DEFAULTS_REV:
+        return 0
+    apps = data.get("apps")
+    if not isinstance(apps, list):
+        apps = []
+        data["apps"] = apps
+    home = data.get("home")
+    if not isinstance(home, list):
+        home = []
+        data["home"] = home
+    added = 0
+    # 只给仍保留旧版三件套默认布局的机器补音乐TV；用户已经自定义过清单
+    # （删过默认应用/换过首页）就不强行塞回去，避免破坏用户的记录。
+    old_defaults = ("影视TV", "直播", "相册")
+    app_names = {str(a.get("name") or "") for a in apps if isinstance(a, dict)}
+    keep_custom = not all(n in app_names for n in old_defaults)
+    if not keep_custom and not any(_is_music_tv_entry(a) for a in apps):
+        entry = next((e for e in default_tv_app_entries()
+                      if e.get("name") == "音乐TV"), None)
+        if entry:
+            pos = _free_default_pos(apps, DEFAULT_TV_APP_POS["音乐TV"])
+            if pos is None:
+                entry.pop("pos", None)
+            else:
+                entry["pos"] = pos
+            apps.append(entry)
+            added = 1
+    if not keep_custom and not any(
+            re.sub(r"\s+", "", str(n or "")).lower() in ("音乐tv", "音乐")
+            for n in home):
+        if len(home) < 5:
+            home.append("音乐TV")
+            added = 1
+    data["defaults_rev"] = TV_DEFAULTS_REV
+    try:
+        atomic_write(TV_APPS_CONF, json.dumps(data, ensure_ascii=False, indent=2),
+                     mode=0o644)
+        sync_tv_conf_mirror()
+        if added:
+            log("默认应用升级：补入 音乐TV（第 %d 个默认应用）" % len(DEFAULT_TV_APP_NAMES))
+        elif keep_custom:
+            log("默认应用升级：当前清单已自定义，跳过补入 音乐TV")
+        else:
+            log("默认应用升级：音乐TV 已在清单中，仅更新默认修订号")
+    except OSError as exc:
+        log("默认应用升级写盘失败：%r" % (exc,))
+        return 0
+    return added
 
 
 def ensure_tv_apps_conf():
@@ -2922,13 +3112,18 @@ def ensure_tv_apps_conf():
             apply_default_positions()
         except Exception as exc:                     # noqa: BLE001
             log("补默认排位异常：%r" % (exc,))
+        try:
+            # 2.7.117：第四个默认应用 音乐TV（一次性补齐，用户删掉后不再加）。
+            ensure_default_music_tv()
+        except Exception as exc:                     # noqa: BLE001
+            log("补默认音乐TV异常：%r" % (exc,))
         sync_tv_conf_mirror()
         return True
     default = default_tv_apps()
     os.makedirs(os.path.dirname(TV_APPS_CONF), exist_ok=True)
     atomic_write(TV_APPS_CONF, json.dumps(default, ensure_ascii=False, indent=2),
                  mode=0o644)
-    log("已生成 TV 应用清单：%s（默认三个应用）" % TV_APPS_CONF)
+    log("已生成 TV 应用清单：%s（默认四个应用）" % TV_APPS_CONF)
     sync_tv_conf_mirror()
     return True
 
@@ -2960,6 +3155,12 @@ for _app in BUILTIN_TV_APPS:
 # trim.media：1.11.31 起网页版「影视」退役，影视TV 原生客户端接管点播；
 # 不跳过的话 discover_installed_apps 每次都会把 /v/ 重新扫回「全部应用」。
 TV_APPS_SKIP_PKGS = set(C_APPS.SKIP_PKGS)
+# 音乐TV 已并入本包随包分发（native/music-tv -> /usr/local/bin/fnos-tv-music），
+# 独立 fpk「fn-music-tv」退役。过渡期（独立应用还没卸载）不让它进「电视桌面
+# 应用」候选列表，避免 discover 又把应用中心入口扫回来。这个包名不进
+# contracts：契约包按装机副本优先加载（/usr/local/bin），新常量得装包后才
+# 生效，单测会先在这里炸——本地写死更省事。
+TV_APPS_SKIP_PKGS.add("fn-music-tv")
 
 # 电视入口是否真的可用：NAS 页面按包名查安装目录；本地代理查上游应用。
 # 面板里「电视桌面应用」此前是写死清单，装了没有的应用也照列（用户反馈
@@ -4036,7 +4237,8 @@ PRIV_FILE_PATHS = [
 PRIV_UNITS = ["fnos-desktop-panel.service", "fntv-install.service",
               "fntv-desktop@.service", "fntv-hw@.service",
               "fntv-autostart@.service", "fntv-desktop-apply.service",
-              "fntv-privd.service"]
+              "fntv-privd.service", "fnos-tv-monitor.service",
+              "fnos-tv-monitor.timer"]
 # 桌面会话内的服务（2.7.83）：装在 /etc/systemd/user，由 fntv-session.target
 # 分组启停。卸载时要先把各用户的会话组停下再删文件——它们没有 [Install]，
 # 删了文件不等于停掉正在跑的进程。
@@ -4180,10 +4382,18 @@ def collect_status():
         "root_has_password": root_has_pw,
         "locale_ok": "zh_CN.utf8" in run(["locale", "-a"], timeout=10)[1],
         "home_ok": user_home_writable(conf["user"]),
-        "audio_state": root_st.get("audio_state") or {},
+        # 这里刻意不用 root_status 的 30 秒缓存：面板上「音频输出」点一下就
+        # 要看到结果，缓存会把界面卡在旧设备上最多半分钟，用户以为按钮没生效。
+        # audio_state 自己带 3 秒短缓存，成本可控。
+        "audio_state": audio_state(conf["user"]),
         "install": get_state(),
+        # 依赖台账自检摘要：只做 which/exists/find_spec，不起子进程
+        #（台账在 fntv_contracts.deps，明细用 `panel.py deps` 看）。
+        "deps": deps_summary(),
         "apt_issue": tail_apt_issue(),
         "ops": get_ops(),
+        "ops_monitor": read_public_snapshot(),
+        "install_steps": read_install_steps(limit=20),
         # 驱动体检结果很贵（子进程 + dpkg -V 约 1 秒），绝不放进这个每 2 秒
         # 轮询一次的接口；这里只回「上一次体检的缓存」和后台动作的状态。
         "hw": get_hw_state(),
@@ -4410,6 +4620,66 @@ def cmd_mediatv_login(_args):
     return 0
 
 
+def music_tv_config_info():
+    """找桌面用户的音乐TV 配置：返回 (用户名, 家目录, 配置文件路径)。
+
+    配置属于桌面用户（~/.config/fn-music-tv/config.json，0600），面板用户
+    读不了也写不了；root 侧动作必须降权到该用户执行（否则 root 一写，文件
+    属主变成 root，应用下次就写不动了）。用户枚举与影视TV 同一份清单。
+    """
+    for name in media_tv_users():
+        try:
+            home = pwd.getpwnam(name).pw_dir
+        except KeyError:
+            continue
+        p = os.path.join(home, ".config", "fn-music-tv", "config.json")
+        if os.path.isfile(p) or os.path.isdir(os.path.dirname(p)):
+            return name, home, p
+    return "", "", ""
+
+
+def cmd_music_web(_args):
+    """root 侧执行音乐TV 设置动作（helper 动词 music-web 落到这里）。
+
+    读 /run/fntv/musicweb.json 的 {"op":..., "payload":...}，setuid 到桌面
+    用户后加载随包 webconfig 的逻辑层执行，结果 JSON 打 stdout，带 "_code"
+    （HTTP 语义状态码，面板侧原样回给浏览器）。
+    """
+    req = _read_spool_json(MUSIC_SPOOL) or {}
+    op = str(req.get("op") or "").strip()
+    payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+    allowed = ("state", "test", "save", "settings", "cache-clear", "restart")
+    if op not in allowed:
+        print(json.dumps({"ok": False, "_code": 400,
+                          "error": "未知动作：%r" % op}, ensure_ascii=False))
+        return 1
+    try:
+        user, home, cfg_path = music_tv_config_info()
+        if not user:
+            raise RuntimeError("没找到音乐TV 的配置目录：先在电视上打开一次「音乐TV」再回来")
+        ent = pwd.getpwnam(user)
+        # 降权：先组后用户，顺序错了就回不去了（本进程一次性，不回去）。
+        os.initgroups(user, ent.pw_gid)
+        os.setgid(ent.pw_gid)
+        os.setuid(ent.pw_uid)
+        os.environ["HOME"] = home
+        os.environ["USER"] = user
+        try:
+            os.chdir(home)
+        except OSError:
+            os.chdir("/tmp")
+        # webconfig 的逻辑层在面板 part 里（root 路径同一份实现，别复制）。
+        code, result = music_web_root_execute(op, payload, cfg_path)
+        result = dict(result)
+        result["_code"] = code
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if code < 400 else 1
+    except Exception as exc:                       # noqa: BLE001
+        print(json.dumps({"ok": False, "_code": 500, "error": str(exc)},
+                         ensure_ascii=False))
+        return 1
+
+
 def cmd_local_token_sync(_args):
     """装/升级时生成唯一那份口令，并清掉旧副本（root 动作）。
 
@@ -4570,6 +4840,11 @@ def build_parser():
     p.add_argument("--enable", required=True)
     p.set_defaults(func=cmd_autostart)
 
+    # 音频输出手动切换的命令行入口（面板按钮走同一个实现）：留空 = 恢复自动
+    p = sub.add_parser("audio-sink")
+    p.add_argument("sink", nargs="?", default="")
+    p.set_defaults(func=cmd_audio_sink)
+
     # ---- 特权侧子命令：只由 /usr/lib/fntv/privileged/fntv 以 root 调用，
     #      不在面板命令行里对外暴露成任意参数入口。
     p = sub.add_parser("desktop-apply")
@@ -4594,6 +4869,9 @@ def build_parser():
     p = sub.add_parser("mediatv-login")
     p.set_defaults(func=cmd_mediatv_login)
 
+    p = sub.add_parser("music-web")
+    p.set_defaults(func=cmd_music_web)
+
     p = sub.add_parser("local-token-sync")
     p.set_defaults(func=cmd_local_token_sync)
 
@@ -4605,6 +4883,23 @@ def build_parser():
 
     p = sub.add_parser("status")
     p.set_defaults(func=cmd_status)
+
+    # 运行时依赖自检：按 fntv_contracts.deps 台账逐项探测，只读不改。
+    p = sub.add_parser("deps")
+    p.add_argument("--json", action="store_true", help="输出 JSON")
+    p.add_argument("--strict", action="store_true", help="缺硬依赖时退出码 1")
+    p.set_defaults(func=cmd_deps)
+
+    # 本地主动探活与告警（fnos-tv-monitor.timer 调用；--once 只跑一轮）
+    p = sub.add_parser("ops-monitor")
+    p.add_argument("--once", action="store_true", default=True)
+    p.add_argument("--state-dir", default="")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--maintenance", type=float, default=0,
+                   help="设置维护窗口秒数（抑制预期重启类告警）")
+    p.add_argument("--reason", default="manual")
+    p.add_argument("--clear-maintenance", action="store_true")
+    p.set_defaults(func=cmd_ops_monitor)
 
     p = sub.add_parser("desktop-op")
     p.add_argument("action", choices=["start", "stop"])
@@ -4853,7 +5148,8 @@ def main():
 # ---------------------------------------------------------------- 模块装配
 # panel.py 只保留配置/状态/CLI 这些粘合层；路由、安装、音频、显示、语音、
 # 前端静态文件分别在 panel_routes / panel_install / panel_audio /
-# panel_display / panel_voice / panel_static。每个部分都注入同一个面板模块
+# panel_display / panel_voice / panel_static；路由处理再按业务域拆在
+# panel_routes_{system,media,ai,tv}，由 panel_routes.Handler 继承。每个部分都注入同一个面板模块
 # 实例（_P），因此 monkeypatch panel.<name> 与直接调用行为完全一致。
 import importlib.util as _importlib_util
 
@@ -4884,9 +5180,13 @@ def _load_part(_stem):
 
 
 _spec_holder = object()
+_PARTS = {}                                      # stem -> module（供运维/测试取回）
 for _stem in ("panel_static", "panel_voice", "panel_install", "panel_audio",
-              "panel_display", "panel_routes"):
+              "panel_display", "panel_routes_system", "panel_routes_media",
+              "panel_routes_ai", "panel_routes_tv", "panel_routes",
+              "panel_musicweb", "panel_deps", "panel_ops"):
     _part = _load_part(_stem)
+    _PARTS[_stem] = _part
     for _name in _part.__all__:
         globals()[_name] = getattr(_part, _name)
 

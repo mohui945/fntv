@@ -101,10 +101,14 @@ rm -f /etc/systemd/system/fnos-desktop-panel.service \
       /etc/systemd/system/fntv-desktop@.service \
       /etc/systemd/system/fntv-autostart@.service \
       /etc/systemd/system/fntv-desktop-apply.service \
+      /etc/systemd/system/fnos-tv-monitor.service \
+      /etc/systemd/system/fnos-tv-monitor.timer \
       /etc/sudoers.d/fnos-desktop.tmp 2>/dev/null
+systemctl disable --now fnos-tv-monitor.timer >/dev/null 2>&1
 [ -f /etc/sudoers.d/fnos-desktop ] && rm -f /etc/sudoers.d/fnos-desktop
 rm -rf /usr/lib/fntv /run/fntv 2>/dev/null
 [ -L /var/log/fntv-privileged.log ] && rm -f /var/log/fntv-privileged.log
+rm -rf /var/lib/fnos-tv/logs 2>/dev/null
 # 凭据类文件跟着角色一起走；插件日志是用户数据，保留模式下不动。
 rm -f /var/lib/fnos-tv/db.pass /var/lib/fnos-tv/local.token 2>/dev/null
 systemctl daemon-reload >/dev/null 2>&1

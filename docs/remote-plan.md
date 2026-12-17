@@ -1,5 +1,10 @@
 # 飞牛 TV 桌面 · 手机遥控器（Android 原生）实现方案
 
+> **历史方案 + 追加开发日志**：起始稿 v0.1（2026-12-01），后续追加记录到 §12.32。
+> 前几节“现状盘点”中的 `panel.py` 行号以及 `tv_control.py`、`voice_intent.py` 等文件已与当前源码不符，
+> 文中早期 noVNC/x11vnc 等方案也已退役。当前手机遥控接口请以
+> `app/lib/fntv_contracts/api.py`（`P_REMOTE_*`）及面板 `panel_routes.py` 实现为准。
+
 > 目标：给 `fnos-tv-desktop` 配一个安卓原生遥控 App。手机上的按键、方向盘、触控板、语音都落到电视桌面上，
 > 能读电视的应用清单并一键在电视上打开；支持局域网自动发现、手动填 IP、FN Connect。
 >

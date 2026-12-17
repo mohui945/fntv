@@ -56,6 +56,20 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 .card[data-tab]{display:none}
 .card[data-tab].on{display:block}
 
+/* 音频输出列表：设备名是 alsa_output.pci-... 这种机器名，一行放不下，
+   描述又长——所以主标签用「HDMI 输出 / 3.5mm 模拟输出」这类人话，设备名
+   压成第二行小字截断，按钮固定不换行，否则 flex 一折行按钮就跑到下一行去。 */
+.au-item{display:flex;align-items:center;gap:10px;padding:9px 2px;
+  border-bottom:1px solid #f0f0f0}
+.au-item:last-child{border-bottom:0}
+.au-main{flex:1;min-width:0}
+.au-name{font-weight:600;color:#222;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.au-sub{color:#9aa0a6;font-size:11px;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.au-tags{color:#777;font-size:12px;white-space:nowrap}
+.au-item button{flex:none}
+
 /* 首页 5×4 网格（拖动摆放）：比例跟电视一样，拖完松手即存 */
 .ly-grid{position:relative;width:100%;max-width:720px;aspect-ratio:5/4;margin:10px 0 4px;
   background:#0d1520;border:1px solid #2a3242;border-radius:14px;padding:8px;
@@ -77,7 +91,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="tabs" id="tabs">
   <button class="tab on" data-tab="basic">基础与桌面</button>
-  <button class="tab" data-tab="media">影视TV</button>
+  <button class="tab" data-tab="media">影视 / 音乐TV</button>
   <button class="tab" data-tab="apps">应用 / 直播 / 语音</button>
   <button class="tab" data-tab="plugins">插件</button>
   <button class="tab" data-tab="diag">诊断</button>
@@ -101,6 +115,11 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <label>当前会话</label><span id="sess" class="sub">-</span>
   </div>
   <div id="msg"></div>
+  <div id="opsAlert"></div>
+  <details id="opsBox" style="margin-top:8px">
+    <summary class="sub" style="cursor:pointer">监控历史与最近事件</summary>
+    <pre id="opsHist" class="sub" style="white-space:pre-wrap;max-height:240px;overflow:auto">-</pre>
+  </details>
 </div>
 
 <div class="card" data-tab="basic">
@@ -117,6 +136,20 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <p class="hint">默认「自动」：只在 16:9 里选，且刷新率 ≥50Hz 的档位中取面积最大的一个 —— 4K60 的屏自动上 4K，4K 只有 30Hz 的屏自动退回 1080p60（低刷下光标和翻页会明显拖）。
     切换立即生效，下次开机也照这个走；选「不调整」则谁都不许改当前模式。想回到以前的画面就选 <code>1920x1080 @ 60Hz</code>。</p>
+</div>
+
+<div class="card" data-tab="basic">
+  <h2>音频输出</h2>
+  <div class="row">
+    <label>当前</label><span id="auCur" class="badge b-off">读取中</span>
+    <span id="auAutoTip" class="sub"></span>
+  </div>
+  <div id="auList" class="hint">读取中…</div>
+  <p id="auMsg" class="sub"></p>
+  <p class="hint">默认按优先级自动选：3.5mm 插着音箱/耳机 &gt; HDMI（接显示器）&gt; 端口优先级最高的可用输出。
+    在这里手动选一个后，就一直用它 —— 插拔 HDMI、插音箱都不会再被抢走；点「恢复自动」回到上面的规则。
+    手动选的设备拔掉后会暂时按自动走，插回来自动回到手动那个。
+    蜂鸣器、回声消除这类虚拟设备别选（点了没声音）。</p>
 </div>
 
 <div class="card" data-tab="apps">
@@ -244,6 +277,10 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <label></label>
     <span class="hint" id="nasState" style="max-width:620px;line-height:1.6"></span>
   </div>
+  <div class="row"><label>告警 Webhook</label><input type="text" id="opsWebhook" placeholder="https://…（留空=仅本地告警）"><span class="hint">可选：发生告警/恢复时 POST JSON，地址不回显明文</span></div>
+  <div class="row"><label></label><input type="checkbox" id="opsWebhookClear" style="width:auto"><span class="hint">清除已保存的 Webhook</span></div>
+  <div class="row"><label>自动回滚</label><input type="checkbox" id="opsAutoRb" style="width:auto"><span class="hint">默认关闭；仅在 P0 告警时尝试恢复最近升级前配置快照</span></div>
+  <div class="row"><label></label><input type="checkbox" id="opsAutoRbConfirm" style="width:auto"><span class="hint">二次确认：开启自动回滚（旧版 fpk 仍需在应用中心手动重装）</span></div>
   <div class="row" style="align-items:flex-start">
     <label></label>
     <span class="hint" style="max-width:620px;line-height:1.6">这是电视桌面<b>所有应用共用的通行令牌</b>：启动器用它在本机后台登录 NAS、把会话 cookie 注入电视浏览器。
@@ -286,6 +323,84 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     首次安装时这里会自动检测并修好；升级后发现不对，点「检测并安装驱动」即可。「回滚」用的是本地备份的上一份正常驱动，断网也能退回去。</p>
 </div>
 
+
+<div class="card" data-tab="media">
+  <h2>音乐TV 连接</h2>
+  <p class="hint">电视上的「音乐TV」自己有一份配置（音源账号），这里直接改电视本机的配置文件；密码只存在电视上，不回传到页面。</p>
+  <div class="row">
+    <label>当前状态</label><span id="muState" class="badge b-off">读取中</span>
+    <span id="muWho" class="sub"></span>
+  </div>
+  <div class="row">
+    <label>服务器地址</label>
+    <input type="text" id="muServer" placeholder="http://127.0.0.1:5666/music" style="min-width:320px">
+    <span class="hint">飞牛音乐服务的地址（带 /music 路径）</span>
+  </div>
+  <div class="row">
+    <label>账号</label>
+    <input type="text" id="muUser" placeholder="飞牛 NAS 用户名" style="width:200px">
+    <label style="min-width:auto;margin-left:12px">密码</label>
+    <input type="password" id="muPass" placeholder="留空 = 不修改" style="width:200px">
+    <button id="muTest" class="ghost">测试连接</button>
+  </div>
+  <div class="row">
+    <label>操作</label>
+    <button id="muSave">保存并登录</button>
+    <span class="hint">保存会先验证账号拿到 token 再落盘；电视端重开「音乐TV」生效</span>
+  </div>
+  <div id="muMsg"></div>
+</div>
+
+<div class="card" data-tab="media">
+  <h2>音乐TV 播放 / 音效</h2>
+  <div class="row">
+    <label>播放方式</label>
+    <select id="muMode"></select>
+    <label style="min-width:auto;margin-left:12px">外观</label>
+    <select id="muStyle"></select>
+    <label style="min-width:auto;margin-left:12px">歌词</label>
+    <select id="muLyrics">
+      <option value="1">显示</option>
+      <option value="0">隐藏</option>
+    </select>
+  </div>
+  <div class="row">
+    <label>音量</label>
+    <input type="number" id="muVol" min="0" max="150" style="width:90px">
+    <span class="hint">0～150（电视端遥控器音量独立于这里的默认值）</span>
+  </div>
+  <div class="row">
+    <label>音效预设</label>
+    <select id="muEq"></select>
+    <span class="hint">选「自定义」时下面的 10 段增益才生效（dB，-12～12）</span>
+  </div>
+  <div class="row" id="muEqRow" style="display:none">
+    <label>自定义曲线</label>
+    <span id="muEqBands" style="display:inline-flex;gap:4px"></span>
+  </div>
+  <div class="row">
+    <label>操作</label>
+    <button id="muSettingsSave">保存播放设置</button>
+    <span class="hint">改动在电视端下次打开「音乐TV」时生效；音乐TV 正在放歌时点「重启音乐TV」立刻生效</span>
+  </div>
+  <div id="muMsg2"></div>
+</div>
+
+<div class="card" data-tab="media">
+  <h2>音乐TV 维护</h2>
+  <div class="row">
+    <label>曲库缓存</label>
+    <span id="muCache" class="sub">-</span>
+    <button id="muCacheBtn" class="ghost">清理缓存</button>
+  </div>
+  <div class="row">
+    <label>电视端应用</label>
+    <span id="muApp" class="badge b-off">-</span>
+    <button id="muRestartBtn" class="ghost">重启音乐TV</button>
+    <span class="hint">重启会关掉电视上正在放的歌再由桌面拉起</span>
+  </div>
+  <div id="muMsg3"></div>
+</div>
 
 <div class="card" data-tab="media">
   <h2>影视TV 设置</h2>
@@ -350,6 +465,9 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <p class="hint">源码透传只在 HDMI 接功放或回音壁时才有意义：音频原码交给对方解码，
   片源的 5.1 / 7.1 / 全景声才不会被压成两声道。走 3.5mm 模拟口或显示器自带喇叭时，
   影视TV 会自己退回 PCM 输出（不会突然没声音），起播时右下角也会提示一句。
+  能不能直通由对端说了算：显示器/功放的 EDID 里要声明 AC3 / EAC3 / DTS，
+  PulseAudio 才会把这个输出口标成支持原码；只声明 PCM 的屏（多数电脑显示器、
+  电视盒子直连的普通屏）开了也没用，影视TV 会按 PCM 走。
   开启后从下一次起播开始生效，换片、重开「影视TV」都沿用这个设置。</p>
   <div class="row">
     <label>图像模式</label>
@@ -386,7 +504,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 <div class="card" data-tab="apps">
   <h2>电视桌面应用</h2>
   <div id="tvWarn"></div>
-  <p class="hint">默认只有影视TV、直播、相册这三个。应用不会自动出现：新装的应用要在下面「添加已安装应用」里加进来，加了才上电视。首页固定 5 个格子：没选的格子在电视上显示「未添加」虚线占位，按 OK 会提示来这里添加；其余应用都在电视上的「全部应用」页。</p>
+  <p class="hint">默认只有影视TV、直播、相册、音乐TV这四个。应用不会自动出现：新装的应用要在下面「添加已安装应用」里加进来，加了才上电视。首页固定 5 个格子：没选的格子在电视上显示「未添加」虚线占位，按 OK 会提示来这里添加；其余应用都在电视上的「全部应用」页。</p>
   <h3 style="margin:16px 0 8px;font-size:16px">首页（最多 5 个）</h3>
   <table id="homeSlots" style="margin-bottom:10px"></table>
   <div class="row" style="margin-bottom:6px">
@@ -682,6 +800,10 @@ function refresh(){
       else if(a.sinks&&a.sinks.length===0)
         w.push('声音服务在运行但没有输出设备：'+(a.note||''));
     }
+    if(s.deps&&s.deps.ok===false&&s.deps.missing&&s.deps.missing.length)
+      w.push('缺少必要依赖：'+s.deps.missing.join('、')+
+        '，对应功能不可用（命令行执行 panel.py deps 可看明细与修复包名）');
+    renderAudio(s.audio_state||{});
     // 驱动是「静默坏」的典型：播放器不报错，只是悄悄改用软解。必须在这里
     // 主动提示，否则用户永远只会觉得「这台 NAS 播 1080p 有点卡」。
     if(s.hw_last&&s.hw_last.video&&s.hw_last.video.ok===false)
@@ -697,6 +819,41 @@ function refresh(){
     if(s.apt_issue&&s.apt_issue.length)
       w.push('上次安装失败原因：'+s.apt_issue.join(' '));
     setIfChanged($('warn'),w.length?('<div class="warn">提示：'+w.map(esc).join('；')+'</div>'):'',false);
+    // 运维监控告警条/历史（monitor 以 root 跑，经公开摘要文件提供给面板）
+    var om=s.ops_monitor||{};
+    var oa='';
+    if(om.alerts_active&&om.alerts_active.length){
+      oa='<div class="warn" style="background:#fdecea;border-color:#f5c2c0"><b>当前告警：</b>'+
+        om.alerts_active.map(esc).join('、')+'（最近检测 '+esc(om.time||'')+'）</div>';
+    }else if(om.ts){
+      oa='<div class="hint" style="color:#1a8f4a">本地监控正常（最近检测 '+esc(om.time||'')+'）</div>';
+    }
+    if(om.maintenance&&om.maintenance.active)
+      oa+='<div class="hint">维护窗口：'+esc((om.maintenance.info||{}).reason||'进行中')+'（期间抑制预期重启告警）</div>';
+    setIfChanged($('opsAlert'),oa,false);
+    var hist=[];
+    if(om.ts){
+      var cnt=om.counters||{};
+      hist.push('版本 '+(om.version||'-')+'，累计告警 '+(cnt.alerts_total||0)+
+        '，恢复 '+(cnt.recoveries_total||0)+'，launcher 重启 '+(cnt.launcher_restarts_total||0)+
+        '，语音失败 '+(cnt.voice_failures_total||0)+'，安装失败 '+(cnt.install_failed_total||0)+
+        '，会话丢失 '+(cnt.session_lost_total||0));
+      (om.recent_alerts||[]).slice(-8).reverse().forEach(function(e){
+        hist.push((e.time||'')+' ['+((e.kind==='alert')?'告警':(e.kind==='recovery'?'恢复':(e.kind==='rollback'?'回滚':'事件')))+'] '+
+          (e.severity||'')+' '+(e.title||e.rule||'')+'：'+(e.message||''));
+      });
+      if(om.webhook&&om.webhook.last&&om.webhook.last.last_ts)
+        hist.push('Webhook 最近发送：'+(om.webhook.last.last_ok?'成功':'失败 '+(om.webhook.last.last_error||'')));
+    }
+    var steps=s.install_steps||[];
+    if(steps.length){
+      hist.push(''); hist.push('最近安装/升级步骤：');
+      steps.slice(-8).forEach(function(x){
+        hist.push((x.time||'')+' ['+(x.ok?'OK':'FAIL')+'] '+(x.stage||'')+' / '+(x.step||'')+
+          (x.detail?(' — '+x.detail):''));
+      });
+    }
+    setIfChanged($('opsHist'),hist.length?hist.join('\n'):'-',true);
     if(s.login_diag&&s.login_diag.length)
       setIfChanged($('diag'),s.login_diag.join('\\n'),true);
     else setIfChanged($('diag'),'-',true);
@@ -708,6 +865,7 @@ function refresh(){
       ['X 与 LightDM',s.base_ready?'已就绪':'未安装'],
       ['开机自启',s.lightdm_enabled?'已开启':'已关闭'],
       ['桌面声音',(s.audio_ready?'PulseAudio 已就绪':'未就绪（缺 PulseAudio 或未配置完成）')+(s.audio_sinks&&s.audio_sinks.length?('，输出设备 '+s.audio_sinks.length+' 个'):'')],
+      ['运行时依赖',!s.deps?'未检测':(s.deps.ok?(s.deps.soft&&s.deps.soft.length?('硬依赖已就绪（软依赖缺 '+s.deps.soft.length+' 项，有降级路径）'):'硬依赖已就绪'):('缺少 '+s.deps.missing.join('、')))],
       ['依赖服务的服务',(s.lightdm_pullers&&s.lightdm_pullers.length)?s.lightdm_pullers.join('、'):'无'],
       ['默认启动目标',s.default_target||'-'],
       ['图形会话',(s.sessions&&s.sessions.length)?s.sessions.map(function(x){return x.user;}).join('、'):'无'],
@@ -760,6 +918,13 @@ function loadConf(){
     // 账号是用户名，可以明文回填；密码服务端只告诉我们「有没有」，不回传明文。
     if($('nasUser')) $('nasUser').value=c.nas_user||'';
     if($('nasPass')) $('nasPass').placeholder=c.nas_pass_set?'已保存，留空=不修改':'尚未保存';
+    if($('opsWebhook')){
+      $('opsWebhook').value='';
+      $('opsWebhook').placeholder=c.ops_webhook_url_set?'已保存（含密钥），留空=不修改':'https://…（留空=仅本地告警）';
+      $('opsWebhookClear').checked=false;
+    }
+    if($('opsAutoRb')) $('opsAutoRb').checked=c.ops_auto_rollback==='1';
+    if($('opsAutoRbConfirm')) $('opsAutoRbConfirm').checked=c.ops_auto_rollback_confirm==='1';
     applyNasState(c.nas_user||'',!!c.nas_pass_set);
     // 依赖服务开关同样要从配置回填：此前只在保存时收集、加载时不回填，
     // 导致复选框恒为未勾选，点一次「保存配置」就把已开启的设置覆盖成 0。
@@ -788,6 +953,10 @@ function collect(){return {de:'tv',user:$('user').value.trim(),
   audio:$('audio').checked,root_login:$('rootlogin').checked,
   nas_user:($('nasUser')||{value:''}).value.trim(),nas_pass:($('nasPass')||{value:''}).value,
   autostart:$('autostart').checked,stop_deps:$('stopdeps').checked,
+  ops_webhook_url:($('opsWebhook')||{value:''}).value.trim(),
+  ops_webhook_clear:!!($('opsWebhookClear')&&$('opsWebhookClear').checked),
+  ops_auto_rollback:!!($('opsAutoRb')&&$('opsAutoRb').checked),
+  ops_auto_rollback_confirm:!!($('opsAutoRbConfirm')&&$('opsAutoRbConfirm').checked),
   screen_idle_sec:($('idleSec')||{value:'600'}).value,panel_pwd:$('pwd').value};}
 
 function doing(on){$('btnStart').disabled=on;$('btnStop').disabled=on;}
@@ -839,6 +1008,78 @@ function renderHome(){
     tb.appendChild(tr);
   }
 }
+// ---- 音频输出：自动 / 手动指定 ----
+// 手动值存在服务端 audio.json，桌面那边（ensure_audio）每轮巡检都读同一份，
+// 所以这里切完不用管后续，插拔也不会被自动规则抢回去。
+function auLabel(d){
+  // 给人看的名，不是 PAC 里那串名字：用户只关心「走 HDMI 还是 3.5mm」
+  var n=(d.name||'').toLowerCase(), s=d.desc||d.name||'';
+  if(n.indexOf('echo-cancel')>=0) return '回声消除（虚拟，别选）';
+  if(n.indexOf('pcspkr')>=0||n.indexOf('snd_pcsp')>=0) return '机箱蜂鸣器';
+  if(n.indexOf('hdmi')>=0) return 'HDMI 输出（显示器/电视）';
+  if(n.indexOf('usb')>=0) return 'USB 声卡';
+  if(n.indexOf('analog')>=0) return '3.5mm 模拟输出（耳机/音箱）';
+  if(n.indexOf('bluez')>=0) return '蓝牙音频';
+  return s.length>22?(s.slice(0,22)+'…'):s;
+}
+function auSet(sink){
+  msg('auMsg', sink ? '正在切换…' : '正在恢复自动…', true);
+  post('/api/audio/sink',{sink:sink},function(r){
+    if(r.ok){
+      msg('auMsg', sink?('已切到该输出，正在生效'):'已恢复自动选择', true);
+      setTimeout(refresh, 800);
+    }else{
+      msg('auMsg', r.error||'切换失败', false);
+    }
+  });
+}
+function renderAudio(a){
+  var box=$('auList'); if(!box) return;
+  a=a||{};
+  var detail=a.sink_detail||[], cur=a.default_sink||'', manual=a.manual_sink||'';
+  var curItem=null;
+  for(var i=0;i<detail.length;i++){ if(detail[i].name===cur) curItem=detail[i]; }
+  var lbl=$('auCur');
+  if(lbl){
+    lbl.textContent = a.running ? (curItem?auLabel(curItem):(cur||'未设置')) : '声音服务未运行';
+    lbl.className='badge '+((a.running&&cur)?'b-on':'b-off');
+  }
+  var tip=$('auAutoTip');
+  if(tip) tip.textContent = manual ? '手动指定中' : '自动（按优先级）';
+  var rows=[];
+  rows.push('<div class="row" style="margin-bottom:6px"><label style="min-width:auto">模式</label>'+
+    '<span class="hint" style="margin:0">'+
+      (manual?'手动：'+(manual===cur?'':'（已指定，等设备接上）'):'自动：3.5mm 插着 &gt; HDMI &gt; 其他可用输出')+
+    '</span>'+
+    (manual?'<button class="ghost" data-s="" onclick="auSet(this.dataset.s)">恢复自动</button>':'')+'</div>');
+  if(!detail.length){
+    rows.push('<div class="hint">没有识别到输出设备（声音服务没在跑或声卡未接）</div>');
+  }
+  rows.push('<div class="au-list">');
+  detail.forEach(function(d){
+    var isCur=(d.name===cur), isMan=(d.name===manual), tags=[];
+    if(isMan) tags.push('已手动指定');
+    if(isCur) tags.push('正在用');
+    if(d.available===false) tags.push('端口没接设备');
+    if(d.junk) tags.push('别选');
+    tags.push('音量 '+(d.volume==null?0:d.volume)+'%');
+    if(d.mute) tags.push('已静音');
+    rows.push('<div class="au-item">'+
+      '<div class="au-main">'+
+        '<div class="au-name">'+(isCur?'● ':'')+esc(auLabel(d))+'</div>'+
+        '<div class="au-sub">'+esc(d.name)+'</div>'+
+      '</div>'+
+      '<span class="au-tags">'+esc(tags.join(' · '))+'</span>'+
+      (isMan?'<button class="ghost" disabled>已手动</button>'
+        :(d.junk?'<button class="ghost" disabled>不能选</button>'
+          :'<button data-s="'+esc(d.name)+'" onclick="auSet(this.dataset.s)">'+
+           (isCur?'锁定为手动':'设为输出')+'</button>'))+
+      '</div>');
+  });
+  rows.push('</div>');
+  setIfChanged(box, rows.join(''), false);
+}
+
 function renderList(){
   var tb=$('listApps'); if(!tb) return; tb.innerHTML='';
   if(!tvApps.length){
@@ -1886,6 +2127,153 @@ if($('tvLogin')){
   };
 }
 loadMediaTv();
+
+// ---------------- 音乐TV 设置（原生卡片，数据来自 /api/music/state） ----------------
+function muMsg(n, text, ok){
+  var el=$('muMsg'+n);
+  if(el){ el.innerHTML='<span class="'+(ok?'ok':'er')+'">'+esc(text)+'</span>'; }
+}
+function loadMusic(){
+  fetch('/api/music/state',{credentials:'same-origin'}).then(function(r){return r.json();})
+    .then(function(d){
+      var st=$('muState');
+      if(!d||d.ok===false||d._code===503){
+        if(st){ st.textContent='未部署'; st.className='badge b-off'; }
+        if($('muWho')) $('muWho').textContent=(d&&d.error)||'';
+        return;
+      }
+      if($('muServer')) $('muServer').value=d.server||'';
+      if($('muUser')) $('muUser').value=d.username||'';
+      if($('muPass')){ $('muPass').value='';
+        $('muPass').placeholder=d.has_password?'已保存，留空不修改':'留空 = 不修改'; }
+      if(st){
+        if(d.online){ st.textContent='已连接'; st.className='badge b-on'; }
+        else if(d.server){ st.textContent='未登录'; st.className='badge b-off'; }
+        else { st.textContent='未配置'; st.className='badge b-off'; }
+      }
+      if($('muWho')) $('muWho').textContent=(d.server_name?('已连接 '+d.server_name+
+        (d.server_version?(' · v'+d.server_version):'')):'' )+
+        (d.user_name?(' · 账号 '+d.user_name):'')+
+        (d.error?(' · '+d.error):'');
+      var s=d.settings||{};
+      var mk=function(sel, obj, cur){
+        var el=$(sel); if(!el) return;
+        var html='';
+        for(var k in obj){ if(Object.prototype.hasOwnProperty.call(obj,k)){
+          html+='<option value="'+esc(k)+'">'+esc(obj[k])+'</option>'; } }
+        el.innerHTML=html;
+        if(cur) el.value=cur;
+      };
+      mk('muMode', d.play_modes||{}, s.play_mode);
+      mk('muStyle', d.player_styles||{}, s.player_style);
+      // EQ 预设：eq_presets 是 [{key,label}] 数组
+      var eq=$( 'muEq');
+      if(eq){
+        var html='';
+        (d.eq_presets||[]).forEach(function(p){
+          html+='<option value="'+esc(p.key)+'">'+esc(p.label)+'</option>'; });
+        eq.innerHTML=html;
+        eq.value=s.eq_preset||'off';
+      }
+      renderEqBands(d.bands||[], s.eq_custom||[], s.eq_preset);
+      lastMusicBands=d.bands||[]; lastMusicGains=s.eq_custom||[];
+      if($('muVol')){ $('muVol').value=(s.volume!=null?s.volume:100);
+        $('muVol').max=(d.limits&&d.limits.volume_max)||150; }
+      if($('muLyrics')) $('muLyrics').value=s.show_lyrics?'1':'0';
+      if($('muCache')) $('muCache').textContent=(d.cache?
+        (((d.cache.count||0)+' 个文件 · ')+Math.round((d.cache.bytes||0)/1048576)+' MB'):'-');
+      var app=$('muApp');
+      if(app){
+        if(d.app_running){ app.textContent='运行中'; app.className='badge b-on'; }
+        else { app.textContent='未运行'; app.className='badge b-off'; }
+      }
+    }).catch(function(){
+      var st=$('muState');
+      if(st){ st.textContent='读取失败'; st.className='badge b-off'; }
+    });
+}
+function renderEqBands(bands, gains, preset){
+  var row=$('muEqRow'), box=$('muEqBands');
+  if(!row||!box) return;
+  var custom=(preset==='custom');
+  row.style.display=custom?'':'none';
+  if(!custom) return;
+  var html='';
+  for(var i=0;i<10;i++){
+    html+='<span style="display:inline-flex;flex-direction:column;align-items:center;font-size:11px">'
+      +'<input type="number" class="muEqG" data-i="'+i+'" min="-12" max="12" step="0.5" '
+      +'value="'+(gains[i]!=null?gains[i]:0)+'" style="width:52px">'
+      +'<span>'+esc(bands[i]||('段'+(i+1)))+'</span></span>';
+  }
+  box.innerHTML=html;
+}
+if($('muEq')){
+  $('muEq').onchange=function(){ renderEqBands(lastMusicBands, lastMusicGains, this.value); };
+}
+var lastMusicBands=[], lastMusicGains=[];
+if($('muTest')){
+  $('muTest').onclick=function(){
+    var body={server:($('muServer').value||'').trim(), username:($('muUser').value||'').trim(),
+      password:($('muPass').value||'')};
+    muMsg(1,'正在测试…',true);
+    post('/api/music/test', body, function(r){
+      if(!r||r.ok===false){ muMsg(1,(r&&r.error)||'测试失败',false); return; }
+      muMsg(1,'连接成功：'+(r.server_name||'服务器')+' v'+(r.server_version||'')+
+        '，账号 '+(r.user_name||body.username),true);
+    });
+  };
+}
+if($('muSave')){
+  $('muSave').onclick=function(){
+    var body={server:($('muServer').value||'').trim(), username:($('muUser').value||'').trim(),
+      password:($('muPass').value||'')};
+    muMsg(1,'正在验证并保存…',true);
+    post('/api/music/save', body, function(r){
+      if(!r||r.ok===false){ muMsg(1,(r&&r.error)||'保存失败',false); return; }
+      muMsg(1,'已保存并登录。电视端重开一次「音乐TV」生效。',true);
+      loadMusic();
+    });
+  };
+}
+if($('muSettingsSave')){
+  $('muSettingsSave').onclick=function(){
+    var gs=[];
+    var inputs=document.querySelectorAll('.muEqG');
+    for(var i=0;i<inputs.length;i++){ gs.push(parseFloat(inputs[i].value)||0); }
+    var body={play_mode:$('muMode').value, player_style:$('muStyle').value,
+      volume:parseInt($('muVol').value,10)||0,
+      show_lyrics:$('muLyrics').value==='1',
+      eq_preset:$('muEq').value};
+    if(body.eq_preset==='custom'){ body.eq_custom=gs; }
+    muMsg(2,'正在保存…',true);
+    post('/api/music/settings', body, function(r){
+      if(!r||r.ok===false){ muMsg(2,(r&&r.error)||'保存失败',false); return; }
+      muMsg(2,'已保存。改动在电视端下次打开「音乐TV」时生效。',true);
+      loadMusic();
+    });
+  };
+}
+if($('muCacheBtn')){
+  $('muCacheBtn').onclick=function(){
+    muMsg(3,'正在清理…',true);
+    post('/api/music/cache-clear', {}, function(r){
+      if(!r||r.ok===false){ muMsg(3,(r&&r.error)||'清理失败',false); return; }
+      muMsg(3,'已清理。',true);
+      loadMusic();
+    });
+  };
+}
+if($('muRestartBtn')){
+  $('muRestartBtn').onclick=function(){
+    muMsg(3,'正在重启…',true);
+    post('/api/music/restart', {}, function(r){
+      if(!r||r.ok===false){ muMsg(3,(r&&r.error)||'重启失败',false); return; }
+      muMsg(3,r.was_running?'已重启。':'应用本来没在跑，已拉起新配置。',true);
+      loadMusic();
+    });
+  };
+}
+loadMusic();
 
 loadConf();refresh();setInterval(refresh,2000);
 </script><script>

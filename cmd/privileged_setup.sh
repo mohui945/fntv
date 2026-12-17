@@ -92,7 +92,8 @@ render() {
 
 for u in fnos-desktop-panel.service fntv-install.service fntv-hw@.service \
          fntv-desktop@.service fntv-autostart@.service fntv-desktop-apply.service \
-         fntv-privd.service fntv-gwfix.service; do
+         fntv-privd.service fntv-gwfix.service fnos-tv-monitor.service \
+         fnos-tv-monitor.timer; do
     [ -f "${SRC_UNITS}/${u}" ] || { plog "缺少单元模板 ${u}"; exit 1; }
     render "${SRC_UNITS}/${u}" > "/etc/systemd/system/${u}.tmp" || exit 1
     chmod 0644 "/etc/systemd/system/${u}.tmp"
@@ -106,6 +107,9 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl enable fntv-privd.service >> "${LOG}" 2>&1
     systemctl restart fntv-privd.service >> "${LOG}" 2>&1 \
         || plog "特权服务启动失败（面板的特权功能会不可用）"
+    # 本地探活定时器只 enable，不在此刻 start：安装/升级还在进行中，
+    # 由 install_now / upgrade_callback 收尾时启动并清维护窗口。
+    systemctl enable fnos-tv-monitor.timer >> "${LOG}" 2>&1
 fi
 
 # ------------------------------------- 2b. 桌面会话的用户单元（/etc/systemd/user）
@@ -141,6 +145,7 @@ rm -f /etc/sudoers.d/fnos-desktop.tmp 2>/dev/null || true
 
 # ---------------------------------------------------------------- 4. 目录属主
 install -d -m 0750 -o root -g root /var/lib/fnos-desktop
+install -d -m 0700 -o root -g root /var/lib/fnos-desktop/monitor
 install -d -m 0750 -o "${BUNDLE_USER}" -g "${BUNDLE_USER}" /var/lib/fnos-desktop/home
 install -d -m 0700 -o "${BUNDLE_USER}" -g "${BUNDLE_USER}" /run/fntv
 [ -d "${USERTOKDIR}" ] || install -d -m 0700 -o "${DESKTOP_USER}" -g "$(id -gn "${DESKTOP_USER}" 2>/dev/null || echo Users)" "${USERTOKDIR}"
@@ -148,11 +153,18 @@ install -d -m 0700 -o "${BUNDLE_USER}" -g "${BUNDLE_USER}" /run/fntv
 # 这些目录是面板 unit 的 ReadWritePaths：路径不存在时 systemd 会拒绝启动面板，
 # 首次安装时它们还没被安装流程创建，所以先建空目录再交属主。
 for d in "${PKGETC}" "${PKGVAR}" /usr/local/share/fnos-tv \
-         /usr/local/share/fnos-tv-voice /var/lib/fnos-tv; do
+         /usr/local/share/fnos-tv-voice; do
     install -d -m 0755 -o "${BUNDLE_USER}" -g "${BUNDLE_USER}" "${d}" 2>/dev/null
     [ -d "${d}" ] || continue
     chown -R "${BUNDLE_USER}:${BUNDLE_USER}" "${d}" 2>/dev/null
 done
+# /var/lib/fnos-tv 单独处理：面板要在这层写 plugins.json，所以它归包用户；
+# 但 root 的日志子目录必须先建成 root 独占，否则下面 chown -R 会把它连同
+# 日志文件一起交给面板（真机就是这个状态：privileged.log 属主是包用户），
+# 面板随手换成链接，下一次 root 记日志就写到别处去了。
+install -d -m 0755 -o "${BUNDLE_USER}" -g "${BUNDLE_USER}" /var/lib/fnos-tv 2>/dev/null
+chown "${BUNDLE_USER}:${BUNDLE_USER}" /var/lib/fnos-tv 2>/dev/null
+chmod 0755 /var/lib/fnos-tv 2>/dev/null
 # 插件日志：插件以桌面用户身份写，面板以包用户读。
 # install -d 对已存在目录不改属主，所以这里显式 chown/chmod：目录归桌面用户、
 # 组给 AppUsers（包用户在这个组里）并放开组写，两边都能落盘/读取。
@@ -161,13 +173,22 @@ if [ -d /var/lib/fnos-tv/plugin-logs ]; then
     chown "${DESKTOP_USER}:AppUsers" /var/lib/fnos-tv/plugin-logs 2>/dev/null
     chmod 0775 /var/lib/fnos-tv/plugin-logs 2>/dev/null
 fi
-# 特权 helper 日志：真实文件放 /var/lib/fnos-tv（面板单元的 ReadWritePaths 内），
-# /var/log 下只留软链给人看。原因见 app/privileged/fntv 顶部 LOG_PATH 注释：
+# 特权 helper 日志：真实文件放 /var/lib/fnos-tv/logs（面板单元的 ReadWritePaths
+# 内），/var/log 下只留软链给人看。原因见 app/privileged/fntv 顶部 LOG_PATH 注释：
 # helper 继承面板的只读 /var，写 /var/log 会静默丢日志。
-install -d -m 0755 -o root -g root /var/lib/fnos-tv 2>/dev/null
-[ -f /var/lib/fnos-tv/privileged.log ] || : > /var/lib/fnos-tv/privileged.log
-chmod 0644 /var/lib/fnos-tv/privileged.log 2>/dev/null
-ln -sfn /var/lib/fnos-tv/privileged.log /var/log/fntv-privileged.log 2>/dev/null
+# logs/ 与日志文件都归 root：root 的写入路径不能建在面板能动的目录里。
+LOG_DIR="/var/lib/fnos-tv/logs"
+install -d -m 0755 -o root -g root "${LOG_DIR}" 2>/dev/null
+chown root:root "${LOG_DIR}" 2>/dev/null
+chmod 0755 "${LOG_DIR}" 2>/dev/null
+if [ -f /var/lib/fnos-tv/privileged.log ] && [ ! -s "${LOG_DIR}/privileged.log" ]; then
+    cat /var/lib/fnos-tv/privileged.log >> "${LOG_DIR}/privileged.log" 2>/dev/null || :
+fi
+[ -f "${LOG_DIR}/privileged.log" ] || : > "${LOG_DIR}/privileged.log"
+chown root:root "${LOG_DIR}/privileged.log" 2>/dev/null
+chmod 0644 "${LOG_DIR}/privileged.log" 2>/dev/null
+rm -f /var/lib/fnos-tv/privileged.log 2>/dev/null || true
+ln -sfn "${LOG_DIR}/privileged.log" /var/log/fntv-privileged.log 2>/dev/null
 # 本机口令（架构第 6 项的唯一副本）：安装脚本以 root 建好，
 # 属主给面板用户，属组给桌面用户读得到的组，0640。
 # 以前只处理了旧路径 /var/lib/fnos-tv/local.token，shared/ 这份由面板（非 root）

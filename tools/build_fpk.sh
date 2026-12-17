@@ -27,6 +27,7 @@ for f in cmd/main cmd/install_init cmd/install_callback cmd/upgrade_init \
          cmd/config_init cmd/config_callback cmd/gateway_fix.sh; do
     bash -n "$ROOT/$f" || { echo "语法错误: $f"; exit 1; }
 done
+"${PY:-python3}" "$ROOT/tools/bundle_debs_manifest.py" --check || { echo "离线 deb 清单校验失败"; exit 1; }
 python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server"/panel_*.py \
     "$ROOT/app/server/hw_driver.py" \
@@ -36,6 +37,7 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/voice_asr_server.py" \
     "$ROOT/app/server/wake_word.py" \
     "$ROOT/app/server/tv_audio_sources.py" \
+    "$ROOT/app/server/tv_audio_devices.py" \
     "$ROOT/app/server/voice_trigger.py" \
     "$ROOT/app/server/music_voice.py" \
     "$ROOT/app/server/fnos_tv_voice_intent.py" \
@@ -65,8 +67,15 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/native/media-tv/main.py" \
     "$ROOT/app/native/media-tv/player/mpv.py" \
     "$ROOT/app/native/media-tv/core/vaapi_gpu.py" \
-    "$ROOT/app/native/media-tv/ui/pages/player.py" || exit 1
-echo "   cmd/* 与 panel.py / 影视TV 语法合法"
+    "$ROOT/app/native/media-tv/ui/pages/player.py" \
+    "$ROOT/app/native/music-tv/main.py" \
+    "$ROOT/app/native/music-tv/webconfig.py" \
+    "$ROOT/app/native/music-tv/player/mpv.py" \
+    "$ROOT/app/native/music-tv/core/api.py" \
+    "$ROOT/app/native/music-tv/ui/lrc.py" \
+    "$ROOT/app/native/music-tv/ui/lyricview.py" \
+    "$ROOT/app/native/music-tv/ui/pages/player.py" || exit 1
+echo "   cmd/* 与 panel.py / 影视TV / 音乐TV 语法合法"
 
 echo "==> 复制到临时构建目录并规范化权限"
 BUILD=$(mktemp -d /tmp/${APPNAME}-build.XXXXXX)
@@ -87,6 +96,13 @@ with open(path, "w", encoding="utf-8") as fh:
     fh.write("# 由 tools/build_fpk.sh 从 app/lib/fntv_contracts/ports.py 生成，勿手改\n")
     fh.write("FNTV_PANEL_PORT=%d\n" % ports.PANEL)
 assert os.path.isfile(path)
+from fntv_contracts import deps as C_DEPS
+purge_path = os.path.join(root, "cmd", "fntv-purge-pkgs.txt")
+with open(purge_path, "w", encoding="utf-8") as fh:
+    fh.write("# 由 tools/build_fpk.sh 从 app/lib/fntv_contracts/deps.py 的 PURGE_FALLBACK_PKGS 生成，勿手改\n")
+    for pkg in C_DEPS.PURGE_FALLBACK_PKGS:
+        fh.write(pkg + "\n")
+assert os.path.isfile(purge_path)
 PYGEN
 # 别把上一次的产物也复制进去：fnos-desktop.fpk 有 400MB，复制它既拖慢构建，
 # 又有被 fnpack 一起打进 app.tgz 的风险（那会让包体积翻倍）。
@@ -153,14 +169,22 @@ PY
 
 find "$BUILD/$APPNAME" -type d -exec chmod 755 {} +
 find "$BUILD/$APPNAME" -type f -exec chmod 644 {} +
-chmod 755 "$BUILD/$APPNAME"/cmd/*
+for _f in "$BUILD/$APPNAME"/cmd/*; do
+    [ -f "$_f" ] || continue
+    case "$_f" in
+        *.txt|*.env) chmod 644 "$_f" ;;
+        *) chmod 755 "$_f" ;;
+    esac
+done
 
 echo "==> fnpack build"
 # 开发证书没配就别硬失败：fnpack 1.3.3 起没有证书会直接 "Developer certificate
 # is not configured" 退出，以前这行把错误吞进 /dev/null，表现为「打完包找不到
 # 输出文件」。这里显式判断：有证书正常签名，没有就 --nosign 出包并说清楚
 # 这是本地验证包，不要拿去发布。
-if fnpack cert status 2>/dev/null | grep -q "is configured"; then
+# fnpack cert status 的就绪文案随版本变过（旧版 "is configured"，1.3.3 "is ready"），
+# 两个都认，避免再因为文案改动误走 --nosign 分支。
+if fnpack cert status 2>/dev/null | grep -qE "is (configured|ready)"; then
     ( cd "$BUILD/$APPNAME" && fnpack build >/dev/null )
 else
     echo "   ! 未配置开发证书，按 --nosign 出包（仅限本机安装验证，不要发布）"
@@ -171,7 +195,7 @@ chmod 644 "$OUT"
 echo "==> 完成: $OUT ($(du -h "$OUT" | cut -f1))"
 tar tzf "$OUT" >/dev/null && echo "   产物是合法 tar.gz"
 python3 - "$OUT" "$ROOT" <<'PY'
-import sys, tarfile, io, json
+import os, sys, tarfile, io, json
 fpk, root = sys.argv[1], sys.argv[2]
 ver = ""
 for line in open(root + "/manifest", encoding="utf-8"):
@@ -186,7 +210,8 @@ with tarfile.open(fpk, "r:gz") as tf:
         for bad in ("server/voice-assets/vosk-model-small-cn-0.22/am/final.mdl",
                     "server/voice-assets/voice-py/vosk/libvosk.so"):
             assert bad not in inner, "app.tgz 不应随包: " + bad
-        for rel in ("native/media-tv/config.default.json",):
+        for rel in ("native/media-tv/config.default.json",
+                    "native/music-tv/config.default.json"):
             if rel in inner:
                 body = app.extractfile(rel).read().decode("utf-8")
                 data = json.loads(body)
@@ -202,6 +227,8 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "ui/images/icon_256.png"):
         assert need in inner, "app.tgz 缺少 " + need
     for need in ("server/panel.py", "server/panel_routes.py",
+                 "server/panel_routes_system.py", "server/panel_routes_media.py",
+                 "server/panel_routes_ai.py", "server/panel_routes_tv.py",
                  "server/panel_install.py", "server/panel_audio.py",
                  "server/panel_display.py", "server/panel_voice.py",
                  "server/panel_static.py", "server/hw_driver.py",
@@ -219,6 +246,7 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "lib/fntv_contracts/__init__.py", "lib/fntv_contracts/ports.py",
                  "lib/fntv_contracts/paths.py", "lib/fntv_contracts/api.py",
                  "lib/fntv_contracts/apps.py", "lib/fntv_contracts/boot.py",
+                 "lib/fntv_contracts/deps.py", "server/panel_deps.py",
                  "www/album/static/js/app.js",
                  "www/files/server.py",
                  "www/files/static/index.html",
@@ -229,10 +257,20 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "native/media-tv/core/api.py",
                  "native/media-tv/player/mpv.py",
                  "native/media-tv/ui/pages/player.py",
+                 # 音乐TV 原生客户端（随包，不再单独发包）
+                 "native/music-tv/main.py",
+                 "native/music-tv/webconfig.py",
+                 "native/music-tv/core/api.py",
+                 "native/music-tv/ui/lrc.py",
+                 "native/music-tv/ui/lyricview.py",
+                 "native/music-tv/ui/pages/player.py",
                  # 特权分离：helper 与单元模板必须随包进去，漏了装完面板
                  # 只会退化成「以旧方式运行」，不会报错，所以放进必检清单。
                  "privileged/fntv",
+                 "server/panel_ops.py",
                  "packaging/fnos-desktop-panel.service",
+                 "packaging/fnos-tv-monitor.service",
+                 "packaging/fnos-tv-monitor.timer",
                  "packaging/fntv-install.service",
                  "packaging/fntv-hw@.service",
                  "packaging/fntv-desktop@.service",
@@ -255,6 +293,16 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "lib/fntv_contracts/state.py",
                  "lib/fntv_contracts/nav.py"):
         assert need in inner, "app.tgz 缺少 " + need
+        # P2：随包第三方声明、许可证全文与随包契约必须一致
+        assert "server/voice-assets/THIRD_PARTY_NOTICES.md" in inner, "缺少第三方声明"
+        sys.path.insert(0, os.path.join(root, "app", "lib"))
+        from fntv_contracts import deps as C_DEPS
+        for comp in C_DEPS.THIRD_PARTY:
+            for rel in comp["license_files"]:
+                assert rel in inner, "app.tgz 缺少许可证 " + rel
+    assert "cmd/fntv-purge-pkgs.txt" in names, "fpk 缺少卸载兜底包清单"
+    assert "cmd/ops_snapshot.py" in names, "fpk 缺少回滚快照脚本"
+    assert "cmd/rollback_restore.py" in names, "fpk 缺少回滚恢复脚本"
 print("   版本:", ver)
 print("   app.tgz 关键文件齐全（panel / launcher / inject / native / guangya_proxy）")
 PY

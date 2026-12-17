@@ -21,14 +21,14 @@ def _read(rel):
 
 
 def _legacy_pkgs():
-    """从 panel.py 里取 LEGACY_OPTIONAL_PKGS 的真实值。"""
-    tree = ast.parse(_read("app/server/panel.py"))
+    """P1 起包名单唯一来源在 fntv_contracts/deps.py，panel.py 只做别名。"""
+    tree = ast.parse(_read("app/lib/fntv_contracts/deps.py"))
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if getattr(tgt, "id", "") == "LEGACY_OPTIONAL_PKGS":
                     return tuple(ast.literal_eval(node.value))
-    raise AssertionError("panel.py 里找不到 LEGACY_OPTIONAL_PKGS")
+    raise AssertionError("deps.py 里找不到 LEGACY_OPTIONAL_PKGS")
 
 
 def test_cleanup_step_is_in_install_flow():

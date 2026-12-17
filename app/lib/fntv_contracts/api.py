@@ -39,6 +39,15 @@ P_REMOTE_CMD = "/api/remote/cmd"
 P_REMOTE_PING = "/api/remote/ping"
 P_REMOTE_VOICE = "/api/remote/voice"
 P_VOICE_MODELS = "/api/voice-models"
+# 面板「音频输出」手动切换（POST，空 sink = 恢复自动）
+P_AUDIO_SINK = "/api/audio/sink"
+# 音乐TV 设置（webconfig 并入面板后的 API；2.7.108 起为面板内原生卡片，无独立 /music 页面）
+P_MUSIC_STATE = "/api/music/state"
+P_MUSIC_TEST = "/api/music/test"
+P_MUSIC_SAVE = "/api/music/save"
+P_MUSIC_SETTINGS = "/api/music/settings"
+P_MUSIC_CACHE_CLEAR = "/api/music/cache-clear"
+P_MUSIC_RESTART = "/api/music/restart"
 
 # 对外含义固定的返回码
 RC_OK = 0
@@ -78,6 +87,13 @@ ROUTES = (
     ("POST", "/api/mediatv/login", "session"),
     ("POST", "/api/mediatv/logout", "session"),
     ("POST", "/api/mediatv/save", "admin"),
+    # 音乐TV 设置（原 webconfig :18631 并入面板，2.7.107）
+    ("GET", P_MUSIC_STATE, "session"),
+    ("POST", P_MUSIC_TEST, "session"),
+    ("POST", P_MUSIC_SAVE, "session"),
+    ("POST", P_MUSIC_SETTINGS, "session"),
+    ("POST", P_MUSIC_CACHE_CLEAR, "session"),
+    ("POST", P_MUSIC_RESTART, "session"),
     ("GET", "/api/remote/ping", "local"),
     ("POST", P_REMOTE_PAIR, "session"),
     ("POST", P_REMOTE_CMD, "session_or_local"),
@@ -112,6 +128,8 @@ ROUTES = (
     ("POST", P_TV_VOICE, "session_or_local"),
     ("POST", "/api/autostart", "session"),
     ("POST", "/api/desktop", "session"),
+    # 手动切音频输出会改整台机器的出声位置，必须登录后才能做
+    ("POST", P_AUDIO_SINK, "session"),
     ("POST", "/api/logout", "session"),
     ("POST", P_PANEL_CHANGE_PASSWORD, "session"),
 )

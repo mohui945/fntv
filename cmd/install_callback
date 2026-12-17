@@ -18,6 +18,19 @@ APPDEST="${TRIM_APPDEST}"
 PANEL="${APPDEST}/server/panel.py"
 
 mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}" 2>/dev/null
+HERE="$(cd "$(dirname "$0")" && pwd)"
+step() { [ -f "${HERE}/record_step.py" ] && python3 "${HERE}/record_step.py" "$@" >/dev/null 2>&1 || true; }
+step install start 1 "install_callback 开始"
+
+# 安装/重装期间面板、桌面与守护进程会反复启动：先打开探活维护窗口（30 分钟
+# 自动过期，install_now 完成后提前清除），避免预期重启被写成告警。
+MON_DIR="/var/lib/fnos-desktop/monitor"
+mkdir -p "${MON_DIR}" 2>/dev/null
+chmod 0700 "${MON_DIR}" 2>/dev/null
+printf '{"until":%d,"reason":"install"}\n' "$(( $(date +%s) + 1800 ))" \
+    > "${MON_DIR}/maintenance.json" 2>/dev/null
+chmod 0600 "${MON_DIR}/maintenance.json" 2>/dev/null
+step install maintenance 1 "维护窗口已开启(30分钟)"
 
 # 已有配置时，安装向导的值一律不能覆盖它。
 # 踩过的坑：早期版本升级时向导字段带的是默认值（xfce），把 de 从 tv 顶回
@@ -49,23 +62,31 @@ printf '%s\n' "${wizard_panel_pwd:-}" | python3 "${PANEL}" apply \
 rc=$?
 if [ "${rc}" != "0" ]; then
     err=$(tail -n3 "${TRIM_PKGVAR}/apply.err" 2>/dev/null | tr '\n' ' ')
+    step install save_config 0 "${err}"
     echo "保存安装配置失败：${err}" > "${TRIM_TEMP_LOGFILE}"
     exit 1
 fi
+step install save_config 1 "配置已保存"
 
 # 幂等：无论重装/恢复都保证目录与日志存在
 touch "${TRIM_PKGVAR}/install.log" 2>/dev/null
 
 # 特权分离：部署 helper / sudoers / systemd 单元，修正运行期目录属主。
 # 必须在拉起面板之前完成（cmd/main 之后会用 systemctl 启动这个单元）。
-HERE="$(cd "$(dirname "$0")" && pwd)"
 if ! bash "${HERE}/privileged_setup.sh"; then
+    step install privileged_setup 0 "特权分离部署失败"
     echo "[install_callback] 特权分离部署失败：面板仍会以旧方式（root）运行" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+else
+    step install privileged_setup 1 "特权分离部署完成"
 fi
-bash "${HERE}/db_setup.sh" >/dev/null 2>&1 \
-    || echo "[install_callback] 数据库专用角色未就绪（入口自愈会退回 postgres）" \
+if bash "${HERE}/db_setup.sh" >/dev/null 2>&1; then
+    step install db_setup 1 "数据库角色就绪"
+else
+    step install db_setup 0 "数据库专用角色未就绪"
+    echo "[install_callback] 数据库专用角色未就绪（入口自愈会退回 postgres）" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
+fi
 
 # 后台执行安装，避免长时间阻塞应用中心
 python3 -c "
@@ -73,15 +94,18 @@ import sys; sys.path.insert(0, '${APPDEST}/server')
 import panel
 panel.start_install_async()
 " >> "${TRIM_PKGVAR}/install.log" 2>&1
+step install queue_install 1 "后台安装任务已排队"
 
 # 把本应用从「端口式」改成「统一网关 socket 式」。
 # 细节见 cmd/gateway_fix.sh（两个库都要写，少写一个升降级后外网就 403）。
 # shellcheck source=gateway_fix.sh
 . "$(dirname "$0")/gateway_fix.sh"
 if fix_gateway; then
+    step install gateway_fix 1 "入口已写为网关 socket/端口"
     echo "[install_callback] 入口已写为明文端口 http://<host>:${FNTV_PANEL_PORT}/" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 else
+    step install gateway_fix 0 "网关改写失败"
     echo "[install_callback] 网关改写失败（不影响局域网使用）" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 fi
@@ -99,4 +123,5 @@ if [ -f "${RL_SRC}" ]; then
     }
 fi
 
+step install callback_done 1 "install_callback 完成"
 exit 0

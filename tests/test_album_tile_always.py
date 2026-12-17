@@ -68,7 +68,7 @@ def test_album_entry_always_available():
 def test_layout_endpoint_returns_json_on_error():
     """GET /api/tv-layout 必须包 try/except，否则异常时前端永远停在读取中。"""
     src = panel_source.read_all()
-    block = src.split('if path == "/api/tv-layout":', 1)[1][:800]
+    block = src.split("def _get_tv_layout", 1)[1][:800]
     assert "try:" in block and "except Exception" in block
     assert '"ok": False' in block
 

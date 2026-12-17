@@ -75,8 +75,14 @@ DISPLAY = ConfigFile(
 # /usr/local/share 下是给 root 侧（systemd 单元）读的镜像。
 VOICE = ConfigFile(
     "voice", SHARED_DIR + "/voice.json", writer="panel", mode=0o644)
+# 手动指定的音频输出。面板（root）写，启动器（桌面用户）读，所以必须
+# 落在 /usr/local/share 这层 0644 的共享目录，不能放 @appconf（有 ACL）。
+# 空 sink = 自动；last_manual 记住「上一次手动选过谁」，恢复自动时用它
+# 把「保持上次默认输出」那条规则排除掉，否则手动选过的设备会被一直黏住。
+AUDIO = ConfigFile(
+    "audio", SHARED_DIR + "/audio.json", writer="panel", mode=0o644)
 
-CONFIGS = {c.name: c for c in (TV_APPS, LIVE_SOURCE, SCREEN, DISPLAY, VOICE)}
+CONFIGS = {c.name: c for c in (TV_APPS, LIVE_SOURCE, SCREEN, DISPLAY, VOICE, AUDIO)}
 
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()

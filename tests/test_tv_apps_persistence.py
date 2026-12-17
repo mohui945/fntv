@@ -98,7 +98,8 @@ def test_panel_save_keeps_default_mark(env):
     after = _read(env)
     marks = {a["name"]: a["added_by"] for a in after["apps"]}
     assert marks == {"影视TV": "default", "直播": "default",
-                     "相册": "default", "文件管理": "user"}
+                     "相册": "default", "音乐TV": "default",
+                     "文件管理": "user"}
 
 
 # ---------------------------------------------------------------- 保存 / 重启
@@ -119,7 +120,7 @@ def test_save_keeps_schema_and_migration_flag(env):
     panel.sync_new_apps_into_conf()
     again = _read(env)
     assert [a["name"] for a in again["apps"]] == [
-        "影视TV", "直播", "相册", "文件管理"], "重启后记录被改动了"
+        "影视TV", "直播", "相册", "音乐TV", "文件管理"], "重启后记录被改动了"
 
 
 def test_added_three_survive_restart_with_order_and_icons(env):
@@ -147,7 +148,7 @@ def test_added_three_survive_restart_with_order_and_icons(env):
     assert [(a["name"], a.get("icon")) for a in after["apps"]] == snapshot
     assert after["home"] == home, "用户排的首页顺序被改了"
     assert [a["added_by"] for a in after["apps"]] == [
-        "default", "default", "default", "user", "user", "user"]
+        "default", "default", "default", "default", "user", "user", "user"]
 
 
 # ---------------------------------------------------------------- 扫描
@@ -156,8 +157,8 @@ def test_scan_never_adds_and_never_fills_home(env):
     panel.ensure_tv_apps_conf()
     panel.sync_new_apps_into_conf()
     data = _read(env)
-    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册"]
-    assert data["home"] == ["影视TV", "直播", "相册"], "首页不许自动补齐到 5 格"
+    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
+    assert data["home"] == ["影视TV", "直播", "相册", "音乐TV"], "首页不许自动补齐到 5 格"
 
 
 def test_scan_keeps_unavailable_entry(env, monkeypatch):
@@ -189,7 +190,8 @@ def test_scan_updates_icon_in_place(env, monkeypatch):
                                              and not a.setdefault("icon", "music.png")))
     panel.sync_new_apps_into_conf()
     data = _read(env)
-    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐"]
+    assert [a["name"] for a in data["apps"]] == [
+        "影视TV", "直播", "相册", "音乐TV", "音乐"]
     assert data["apps"][-1]["icon"] == "music.png"
 
 
@@ -206,7 +208,8 @@ def test_migration_runs_once_only(env):
     env.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
 
     panel.ensure_tv_apps_conf()
-    assert [a["name"] for a in _read(env)["apps"]] == ["影视TV", "直播", "相册"]
+    assert [a["name"] for a in _read(env)["apps"]] == [
+        "影视TV", "直播", "相册", "音乐TV"]
 
     apps = [dict(a) for a in _read(env)["apps"]]
     apps.append({"name": "音乐", "url": "http://127.0.0.1:8769/"})
@@ -215,7 +218,7 @@ def test_migration_runs_once_only(env):
     panel.ensure_tv_apps_conf()
     panel.sync_new_apps_into_conf()
     assert [a["name"] for a in _read(env)["apps"]] == [
-        "影视TV", "直播", "相册", "音乐"], "迁移做了第二次，把用户加的项清了"
+        "影视TV", "直播", "相册", "音乐TV", "音乐"], "迁移做了第二次，把用户加的项清了"
 
 
 # ---------------------------------------------------------------- 接口行为

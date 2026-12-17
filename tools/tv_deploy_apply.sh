@@ -91,6 +91,25 @@ else
     echo "影视TV 源码未上传（$SRC/native/media-tv 不在），跳过" >&2
 fi
 
+# 音乐TV（原生客户端）：源码树先落到包目录（和 fpk 装出来的结构一致），
+# 再调 panel 自己的 ensure_music_tv() 整份拷到 /usr/local/bin/fnos-tv-music
+# 并生成入口壳 + 迁移磁贴 cmd —— 开发部署走的就是安装时那段逻辑，不会两套
+# 实现分叉。并入本包后不再单独发 fn-music-tv 的 fpk。
+if [ -d "$SRC/native/music-tv" ]; then
+    PKGROOT=$(dirname "$APP")
+    rm -rf "$PKGROOT/native/music-tv"
+    mkdir -p "$PKGROOT/native"
+    cp -r "$SRC/native/music-tv" "$PKGROOT/native/music-tv"
+    find "$PKGROOT/native/music-tv" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$PKGROOT/native/music-tv" -type d -exec chmod 755 {} +
+    find "$PKGROOT/native/music-tv" -type f -exec chmod 644 {} +
+    python3 -c "import sys; sys.path.insert(0, '$APP'); import panel; panel.ensure_music_tv(); panel.migrate_music_tv_cmd()"
+    echo "音乐TV：$(test -f /usr/local/bin/fnos-tv-music/main.py && echo OK || echo 缺失)"
+    echo "音乐TV 入口：$(test -x /usr/local/bin/fn-music-tv-run && echo OK || echo 缺失)"
+else
+    echo "音乐TV 源码未上传（$SRC/native/music-tv 不在），跳过" >&2
+fi
+
 # 只收 launcher，留着看门狗。注意不能用 pkill -f fnos-tv-launcher 了事：
 # 那会连看门狗（命令行里含 fnos-tv-launcher）一起打中。
 #

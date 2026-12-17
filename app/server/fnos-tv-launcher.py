@@ -88,7 +88,7 @@ for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB):
         break
 else:
     raise SystemExit("fntv_contracts 缺失：安装不完整（启动器无法确定端口与路径）")
-from fntv_contracts import api as C_API, apps as C_APPS, nav as C_NAV, paths as C_PATHS, ports as C_PORTS
+from fntv_contracts import api as C_API, apps as C_APPS, nav as C_NAV, paths as C_PATHS, ports as C_PORTS, state as C_STATE
 import tempfile
 
 from PyQt6.QtCore import (QByteArray, QCoreApplication, QDateTime, QEvent, QObject,
@@ -3790,453 +3790,8 @@ class BootSplash(QWidget):
         p.end()
 
 
-class MainWindow(QMainWindow):
-    # 后台线程（boot-login）不能直接操作 Qt 对象，也不能依赖 QTimer：
-    # 该线程没有事件循环，QTimer.singleShot 的零延时回调永远不会被派发，
-    # 结果就是「开机拿不到会话时登录页也弹不出来」。用信号排队回主线程执行。
-    _boot_login_failed = pyqtSignal()
-
-    # 插件事件从宿主线程来（每个插件一个线程），那些线程同样没有事件循环：
-    # 用 QTimer.singleShot(0, ...) 排队，回调永远不会被派发。症状是
-    # 「宠物拿不到帧」「toast/speak/open 静默失效」，日志里却一切正常。
-    _plugin_evt = pyqtSignal(str, str, object)
-
-    def __init__(self, conf, nas_url):
-        super().__init__()
-        self.nas_url = nas_url
-        self._boot_login_failed.connect(self._boot_login_page_fallback)
-        self._plugin_evt.connect(self._plugin_event_ui)
-        # 相册凭据/cookie 缓存跟随当前会话用户，而不是写死 tvuser
-        _tv_home = _tv_session_home()
-        self.ALBUM_CRED_FILE = os.path.join(
-            _tv_home, ".cache", "fnos-tv-album", "credentials.json")
-        self.ALBUM_COOKIE_CACHE = os.path.join(
-            _tv_home, ".cache", "fnos-tv-album", "cookies.txt")
-        self.nas_host = _nas_host(nas_url)
-        self.kbd_visible = False
-        self.counters = {}
-        # 桌面宠物：一只（同一时刻只放一只），挂在首页上当子控件
-        self._pet = None
-        self._pet_id = ""
-        self._pet_pos = (0.82, 0.86)
-        self._pet_def = None
-        self._pet_bubble_w = None   # 宠物头顶的 AI 气泡（首页子控件，懒建）
-        self.last_action = ""
-        # kiosk 去边框由窗口管理器规则完成（panel 生成的 fnos-tv-openbox-rc.xml
-        # 对 class=fnos-tv-launcher 设 <decor>no</decor>）。
-        # **不要**用 FramelessWindowHint：xcb 下它会把窗口标成
-        # _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作「不受管理的置顶窗口」，
-        # mpv 的 --ontop 叠层（A 级 shim 的渲染层）就永远被压在下面。
-
-        # 中央容器：stack 在布局里，键盘作为覆盖层。键盘弹出时把 stack 压到
-        # 45% 高度（布局负责重排），而不是给 web 设 geometry（布局会覆盖掉）。
-        central = QWidget()
-        lay = QVBoxLayout(central)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-        self.stack = QStackedWidget()
-        lay.addWidget(self.stack)
-        self.central = central
-        self.setCentralWidget(central)
-
-        self._build_home(conf, nas_url)
-        self._build_listpage(conf)
-
-        # ---- 应用页：WebEngine 全屏 ----
-        self.profile = QWebEngineProfile("fnos-tv", self)
-        # 原生播放接管（H.265 等浏览器解不了的编码交给 mpv 硬解）
-        self._native = native_player.NativePlayer(self)
-        # 网络层媒体地址嗅探（JS 抓不到的 m3u8 由它兜底）
-        self._sniffer = native_player.MediaSniffer(self)
-        self._native.sniffer = self._sniffer
-        self._native_hint = ElevatedOsd(self, font_px=28, pad="14px 34px")
-        self._native_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._native_hint.setStyleSheet(
-            "QLabel{background:rgba(0,0,0,175);color:#fff;font-size:26px;"
-            "border-radius:14px;padding:22px 40px;}")
-        self._native_hint.hide()
-        self._native_hint_timer = QTimer(self)
-        self._native_hint_timer.setSingleShot(True)
-        self._native_hint_timer.timeout.connect(self._native_hint.hide)
-        # 兜底：键盘只应存在于应用页。每 2 秒核对一次，页面切走后残留的浮层
-        # 键盘会被强制收掉（真实 bug：回到首页键盘还在且关不掉）。
-        self._kbd_guard = QTimer(self)
-        self._kbd_guard.setInterval(2000)
-        self._kbd_guard.timeout.connect(self._kbd_guard_tick)
-        self._kbd_guard.start()
-        self._native_scan = QTimer(self)
-        self._native_scan.setInterval(1500)
-        self._native_scan.timeout.connect(self._scan_broken_video)
-        # ---- 切原生应用时的"幕布" ----
-        # 以前拉起应用是先 self.hide() 再 start()，应用建窗要 1~2 秒，这段时间
-        # 屏幕上只剩 X 根窗口的灰织纹；退出时旧窗口已销毁、启动器还没 show，
-        # 又是同一片灰。现在盖一层黑幕，等子进程真的建出窗口再收起幕布。
-        self._curtain = QWidget(self)
-        self._curtain.setAutoFillBackground(True)
-        _pal = self._curtain.palette()
-        _pal.setColor(self._curtain.backgroundRole(), QColor("#000000"))
-        self._curtain.setPalette(_pal)
-        _clay = QVBoxLayout(self._curtain)
-        _clay.setContentsMargins(0, 0, 0, 0)
-        self._curtain_label = QLabel("")
-        self._curtain_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._curtain_label.setStyleSheet(
-            "color:#9aa4ad;font-size:26px;background:transparent;")
-        _clay.addWidget(self._curtain_label)
-        self._curtain.hide()
-        self._curtain_ticks = 0
-        self._curtain_timer = QTimer(self)
-        self._curtain_timer.setInterval(120)
-        self._curtain_timer.timeout.connect(self._curtain_tick)
-        # 兜底：窗口被藏起来但没有任何原生应用在跑（应用秒退、子进程没起来），
-        # 以前会一直停在一片没有 UI 的桌面上，遥控器按什么都没反应。
-        self._vis_guard = QTimer(self)
-        self._vis_guard.setInterval(2000)
-        self._vis_guard.timeout.connect(self._vis_guard_tick)
-        self._vis_guard.start()
-        try:
-            self.profile.installUrlSchemeHandler(
-                native_player.SCHEME, native_player.SchemeHandler(self._native))
-        except Exception as _exc:
-            print("[tv] 安装原生播放协议处理器失败：%r" % (_exc,), flush=True)
-        self._setup_cookie_mirror()
-        # 相册免登录预热：拿面板里存的账号密码，在**隐藏页面**里完成 NAS 登录，
-        # 登录一完成就用 CDP 读出 ost/osrt（不等 Chromium 落盘）。
-        # 用户打开相册时后端已经有 cookie，一进去就是照片，没有登录页、没有等待。
-        # 开机静默登录：影视/音乐/相册共用同一套 NAS 会话，开机先把 cookie
-        # 拿好，之后这三个应用都不会再弹登录页。
-        # 等 Chromium 内核真正起来再登录：实测开机 1 秒就导航时，登录页要
-        # 30 多秒才渲染出表单（helper 直接放弃）；等 8 秒后再进通常 2~3 秒完成。
-        QTimer.singleShot(8000, self._boot_login)
-        self.profile.scripts().insert(make_open_interceptor())
-        # 原生播放 hook 必须在文档创建阶段注入：视频 autoplay 的「编码不支持」
-        # 错误常常早于 loadFinished，晚注入就会漏掉（实测时好时坏）。
-        try:
-            self.profile.scripts().insert(native_player.make_hook_script())
-            # A 级 shim：直链视频交给 mpv 叠层渲染，页面 UI/按键/焦点全保留
-            self.profile.scripts().insert(native_player.make_shim_script())
-            # 网络层嗅探：播放器从接口/worker 拉流时 JS hook 抓不到，用请求拦截器兜底
-            try:
-                self._interceptor = native_player.make_interceptor(self._sniffer, self)
-                self.profile.setUrlRequestInterceptor(self._interceptor)
-            except (AttributeError, RuntimeError) as exc:
-                print("[tv] 媒体嗅探拦截器安装失败：%r" % (exc,), flush=True)
-        except Exception as _exc:
-            print("[tv] 注入原生播放 hook 脚本失败：%r" % (_exc,), flush=True)
-        # Cookie/存储持久化到用户目录：登录一次，以后开机直接进。
-        self.profile.setPersistentStoragePath(
-            os.path.expanduser("~/.local/share/fnos-tv/profile"))
-        self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
-        try:  # 6.4 有该枚举；缺了也不影响（默认即持久）
-            self.profile.setPersistentCookiesPolicy(
-                QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
-        except (AttributeError, TypeError):
-            pass
-        # 审计 v2 F-14：CDP 端口默认不开了，后端（相册/原生播放）改用这个
-        # unix socket 桥读写浏览器会话。socket 0600 只认本账号，别的账号连不上。
-        try:
-            self.cookie_bridge = TvCookieBridge(
-                self.profile,
-                os.path.expanduser("~/.local/state/fnos-tv/cookie.sock"),
-                read_fn=self._cookie_mirror_snapshot)
-            if not self.cookie_bridge.start():
-                print("[tv] cookie 桥未启动：后端会退回自己服务端登录（不影响页面）",
-                      flush=True)
-            # 本进程自己读写 cookie 走直连（同一个进程里绕 socket 会卡主线程）。
-            # 注意 cdp_cookies.py 装在 APPDEST/server（以及相册服务副本目录），
-            # 不在 /usr/local/bin 里，必须先补路径，否则这里 import 会失败，
-            # 之后每次读都要绕 socket —— 而主线程读就会自己等自己（实测 2.5.4
-            # 真机日志：cookie 直连注册失败 / No module named 'cdp_cookies'）。
-            try:
-                for _p in ("/usr/local/bin/fnos-tv-album",
-                           os.path.dirname(os.path.abspath(__file__))):
-                    if os.path.isdir(_p) and _p not in sys.path:
-                        sys.path.insert(0, _p)
-                import cdp_cookies as _cdp
-                _cdp.set_local_provider(self.cookie_bridge.read_now,
-                                        self.cookie_bridge.write_now)
-            except Exception as _exc:
-                print("[tv] cookie 直连注册失败：%r" % (_exc,), flush=True)
-        except Exception as _exc:
-            print("[tv] cookie 桥初始化异常：%r" % (_exc,), flush=True)
-        st = self.profile.settings()
-        st.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
-
-        self.page = TVWebPage(self.profile, self, trusted_hosts=(self.nas_host,))
-        self.web = QWebEngineView(self)
-        # 真机踩坑：只 new 了 page 从未 setPage，网页用的其实是默认 profile，
-        # Cookie 落不到 ~/.local/share/fnos-tv；同时视图也从未被 addWidget 进
-        # stack，open_app 的 setCurrentWidget 是空操作（Qt 直接警告
-        # "widget ... not contained in stack"），表现为「按 OK 什么都不发生」。
-        self.web.setPage(self.page)
-        self.stack.addWidget(self.web)
-        self.loading = False
-        # 4K 屏必须在这里就设一次：`_app_focus` 要等首个 loadFinished，
-        # 在那之前页面已经按 1:1 渲染过一屏，会先闪一下小字。
-        self._apply_ui_zoom()
-        # 审计 #1：网页焦点元素标签的实时采样。OK 唤虚拟键盘、上下键切表单
-        # 字段都要知道 document.activeElement 是不是输入框；StateProbe 只在
-        # 测试模式存在，生产环境用它自己的轻量定时器。
-        #
-        # 间隔从 2s 收到 250ms：这两个判据都是**按键当拍**要用的同步信号，2s
-        # 的滞后意味着「焦点刚进输入框就按 Down」会被当成普通网页放行给浏览器
-        # （光标移到行尾，焦点不动）。脚本只回一个标签名字符串，4 次/秒的开销
-        # 在电视盒子上可忽略。
-        self.web_active_tag = ""
-        self._active_tag_timer = QTimer(self)
-        self._active_tag_timer.setInterval(250)
-        self._active_tag_timer.timeout.connect(self._sample_active_tag)
-        self._active_tag_timer.start()
-
-        # 「双击返回退出应用」状态机
-        self.exit_confirming = False
-        self.exit_hint = ElevatedOsd(self, font_px=30, pad="24px 48px")
-        self._exit_confirm_t0 = 0.0
-        # 审计 #3：提示条 2 秒自动取消。此前没有任何隐藏机制，
-        # 用户按一次返回后不动，提示条会永久挂在屏幕中央。
-        self._exit_confirm_timer = QTimer(self)
-        self._exit_confirm_timer.setSingleShot(True)
-        self._exit_confirm_timer.timeout.connect(self._exit_confirm_cancel)
-        self.exit_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.exit_hint.setStyleSheet(
-            "QLabel{background:rgba(0,0,0,170);color:#fff;font-size:28px;"
-            "border-radius:14px;padding:30px 56px;}")
-        self.exit_hint.hide()
-        self.exit_hint.setGeometry(self.central.rect())
-
-        # 音量 OSD 提示：按音量加减键时屏幕中央显示当前音量，2秒后自动消失
-        self._volume_osd = ElevatedOsd(self, font_px=36)
-        self._volume_osd_timer = QTimer(self)
-        self._volume_osd_timer.setSingleShot(True)
-        self._volume_osd_timer.timeout.connect(self._volume_osd.hide)
-        # 静音常驻角标：状态提示，不随 flash 消失
-        self._mute_badge = MuteBadge(self)
-        # 每 2 秒对一次系统真实状态：语音指令、别的程序、面板都可能改静音，
-        # 角标不能只认遥控器那一次按键。唤醒流程的自动静音由 follow 自己跳过。
-        self._mute_badge_timer = QTimer(self)
-        self._mute_badge_timer.setInterval(2000)
-        self._mute_badge_timer.timeout.connect(self._mute_badge.follow)
-        self._mute_badge_timer.start()
-
-        # 语音输入：浮层 + 独立后台进程（录音/识别都不能占 UI 线程）
-        self._voice_overlay = None
-        self._voice_proc = None
-        self._voice_mode = "idle"      # idle / listening / thinking / done / error / answer
-        # AI 回答改成朗读：文字只用来当浮层字幕，不再弹整屏答案页。
-        # 状态用普通属性，读它的只有同进程线程和定时器，够用了。
-        self._speak_stop = False
-        self._speak_pieces = []
-        self._speak_idx = 0
-        self._speak_done = True
-        self._speak_tick = QTimer(self)
-        self._speak_tick.setInterval(240)
-        self._speak_tick.timeout.connect(self._speak_tick_timeout)
-        # 语音问答：回答页 + 一个独立的 QProcess（大模型一次要好几秒）
-        self._answer_card = None
-        self._voice_ai_proc = None
-        self._voice_ai_buf = ""
-        self._voice_ai_timer = QTimer(self)
-        self._voice_ai_timer.setSingleShot(True)
-        self._voice_ai_timer.timeout.connect(self._voice_ai_timeout)
-        self._voice_buffer = ""
-        self._voice_started = 0.0
-        self._voice_last_level = 0.0
-        self._voice_purpose = "command"   # command | dictate
-        self._voice_active_name = ""
-        self._voice_tick = QTimer(self)
-        self._voice_tick.setInterval(500)
-        self._voice_tick.timeout.connect(self._voice_tick_update)
-        self._voice_hide = QTimer(self)
-        self._voice_hide.setSingleShot(True)
-        self._voice_hide.timeout.connect(self._voice_reset)
-        self._voice_pending = None
-        self._voice_exec = QTimer(self)
-        self._voice_exec.setSingleShot(True)
-        self._voice_exec.timeout.connect(self._voice_run_pending)
-        # 语音兜底：手机那条路（voice_begin / voice_end）背后没有本机进程可等，
-        # 手机识别失败、传不上来或者中途断连时，TV 就一直停在「识别中…」，
-        # 除了重启桌面没有别的出路。给 listening / thinking 各加一个到点收尾。
-        self._voice_watchdog = QTimer(self)
-        self._voice_watchdog.setSingleShot(True)
-        self._voice_watchdog.timeout.connect(self._voice_watchdog_fire)
-        self._voice_watchdog_expect = ""
-        # 连着说好几句时不能并发执行：原先 `_voice_pending` 只有一个槽，
-        # 后一句直接把前一句盖掉，实测「音量调到四十五」被后面的切集吞了。
-        # 改成队列：执行期间新来的排后面，执行完再取下一条。
-        self._voice_queue = []
-        self._voice_busy = False
-        self._voice_gap = QTimer(self)
-        self._voice_gap.setSingleShot(True)
-        self._voice_gap.timeout.connect(self._voice_pump)
-        # 原生应用（直播/影视）里按 F8 时，通过这个本地 socket 把语音请求
-        # 送回常驻的启动器：录音/识别/分发只有一套实现。
-        self._voice_server = QLocalServer(self)
-        try:
-            QLocalServer.removeServer(VOICE_TRIGGER_SOCKET)
-            self._voice_server.newConnection.connect(self._voice_ipc)
-            if self._voice_server.listen(VOICE_TRIGGER_SOCKET):
-                os.chmod(VOICE_TRIGGER_SOCKET, 0o600)
-            else:
-                print("[tv] 语音触发 socket 监听失败：%s"
-                      % self._voice_server.errorString(), flush=True)
-        except Exception as exc:
-            print("[tv] 语音触发 socket 初始化失败：%r" % (exc,), flush=True)
-        # 语音的两个常驻服务（唤醒词 / 常驻识别）现在是 systemd 用户单元：
-        #   fntv-voice@wake  —— 唤醒监听，独立麦克风与独立识别器
-        #   fntv-voice@asr   —— 模型常驻，语音键不再等加载
-        # 崩溃重启、连续失败熔断、单实例都在单元里（Restart=on-failure +
-        # StartLimitBurst），启动器只发 start，不再自己守 QProcess 和退避定时器。
-        self._voice_units_ok = self._voice_units_ready()
-        self._voice_launch_note = None
-        self._wake_launch()
-
-        # 常驻识别服务：桌面起来就预热模型。语音键按下时它已经在监听，
-        # 识别只付解码的钱，不再每次重载模型。
-        self._asr_launch()
-
-        # 手机遥控器控制口：req 一行 JSON，回一行 JSON。
-        self._ctl_server = QLocalServer(self)
-        try:
-            QLocalServer.removeServer(CTL_SOCKET)
-            self._ctl_server.newConnection.connect(self._ctl_ipc)
-            if self._ctl_server.listen(CTL_SOCKET):
-                os.chmod("/tmp/" + CTL_SOCKET, 0o600)
-            else:
-                print("[tv] 控制 socket 监听失败：%s"
-                      % self._ctl_server.errorString(), flush=True)
-        except Exception as exc:
-            print("[tv] 控制 socket 初始化失败：%r" % (exc,), flush=True)
-
-        # 方向键长按检测：左右键长按才快进/快退，短按只移动焦点
-        self._long_press_timer = QTimer(self)
-        self._long_press_timer.setSingleShot(True)
-        self._long_press_timer.timeout.connect(self._on_long_press)
-        self._long_press_key = None
-        # 长按连续快进/快退：500ms 进入长按后每 200ms 再跳一步，直到松手
-        self._long_repeat_timer = QTimer(self)
-        self._long_repeat_timer.setInterval(200)
-        self._long_repeat_timer.timeout.connect(self._on_long_repeat)
-        # 真机 KeyPress 丢失兜底用：记录每个键最近一次 press 的时间
-        self._key_action_at = {}
-        self._key_press_at = {}
-        # 当前按住的键。导航探针是异步的：短按时 KeyRelease 往往先于探针回调
-        # 到达，那时长按定时器还没 start（isActive() 为假），旧逻辑既不 stop
-        # 也不清 _long_press_key，探针随后 start(500) → 短按一次变成「永久
-        # 快进/快退」（真机 2026-11-18 实测：短按右键后 currentTime 一路涨到
-        # 片尾）。探针启动定时器前必须确认这个键仍按着。
-        self._keys_held = set()
-        self._long_press_interval = 500  # ms
-        # ---- 输入归属：交接窗口 + 自动重复 ----
-        # 真机 2026-12-04（1.11.103 之后）三条同源回归：
-        #   ① 应用里按一下返回就直接退出（应「先提示、再按才退」）；
-        #   ② 首页焦点一按就跑回第一个磁贴；
-        #   ③ 红果这种「OK 才退出」的应用，退出瞬间又打开了第一个磁贴。
-        # 根因不是谁多调了一次，而是**自动重复被当成了新按键**：按住不放时 X 每
-        # 几十毫秒补一个 KeyPress，一次物理按键因此被执行两到四次。以前启动器在
-        # 拉起原生应用时是 hide()，那些重复事件送不到桌面；1.11.103 改成 lower()
-        # 之后窗口一直映射着，重复事件全落在启动器上，于是退出应用那一下的重复
-        # 正好点开了第一个磁贴。
-        # 另一个来源是交接窗口：应用窗口刚销毁/刚建出来的一两百毫秒里，按键的
-        # 归属本来就是模糊的，不该让桌面再执行一遍。
-        self._input_guard_until = 0.0     # 此刻之前收到的按键一律丢弃
-        self._input_guard_cap = 0.0       # 被自动重复顺延的上限
-        self._nav_repeat_at = 0.0         # 首页/列表按住连移的上一次放行时间
-        self._home_focus_idx = 0          # 首页焦点记忆（退出应用回来不跳回第一个）
-        self._repeat_log_at = 0.0
-        self._guard_log_at = 0.0
-
-        self.web.loadStarted.connect(lambda: setattr(self, "loading", True))
-        self.web.loadFinished.connect(self._on_load_finished)
-        self.web.loadFinished.connect(self._app_focus)
-
-        self.setStyleSheet("QMainWindow{background:#141518;}")
-
-        if self.tile_btns:
-            self._home_focus_set(0)
-
-        # 唯一入口：应用级事件过滤器。必须尽早装；800ms 后再装一次是为了排在
-        # QtWebEngine 自己装的过滤器之后（LIFO，后装的先执行）。
-        app = QApplication.instance()
-        if isinstance(app, TVApplication):
-            app.key_handler = self._handle_key
-        else:
-            app.installEventFilter(self)
-        self._kiosk_focus_timer = QTimer(self)
-        self._kiosk_focus_timer.timeout.connect(self._kiosk_focus_tick)
-        self._kiosk_focus_timer.start(3000)
-        # 面板改了应用清单要热生效：3 秒轮询配置文件 mtime
-        self._conf_mtime = self._conf_stamp()
-        self._conf_timer = QTimer(self)
-        self._conf_timer.timeout.connect(self._watch_conf)
-        self._conf_timer.start(3000)
-        # 插件：宿主要随「桌面在前台 / 在后台」起停，磁贴要按 payload 版本重绘。
-        # 1 秒一拍，空转成本是一次判空 + 一次可见性比较。
-        # 注意不能无条件写 None：_build_home 在上面已经把宿主建好了，磁贴也
-        # 拿着同一个宿主。2.6.0 真机就是被这行清空，_plugin_tick 直接 return，
-        # 磁贴永远停在「加载中…」。
-        if not hasattr(self, "_plugin_host"):
-            self._plugin_host = None
-        self._plugin_timer = QTimer(self)
-        self._plugin_timer.timeout.connect(self._plugin_tick)
-        self._plugin_timer.start(1000)
-        try:
-            self._volume_restore()
-        except Exception:
-            pass
-        # 音量键的归属在这里定案：启动器在 X 层独占，前台换成任何应用都收得到。
-        # 放在最后启动：即便抓取出问题，也不影响前面那些必须装好的东西。
-        try:
-            self._volume_hotkeys_start()
-        except Exception as exc:      # 抓不到键不该拖垮桌面
-            print("[tv] 音量键抓取未启用：%r" % (exc,), flush=True)
-        # 开机时系统可能本来就是静音的（上一个会话留下的 sink 状态），
-        # 角标要按真实状态点亮，不能等用户再按一次才出现。
-        QTimer.singleShot(1500, self._mute_badge.follow)
-
-        # 遥控器语音键：这个键在 HID 层是 Consumer usage 0x00CF，内核映射成
-        # KEY_KBDINPUTASSIST_PREVGROUP(582)，超出 X keycode 8..255，evdev 转
-        # X keycode 时直接丢弃 —— XGrabKey 和 Qt 的 keyPressEvent 都收不到，
-        # 所以只能自己读 /dev/input。同样放在最后启动，失败也不影响桌面。
-        self._voice_key_watcher = None
-        self._voice_key_logged = False
-        if tv_remote_keys is not None:
-            try:
-                self._voice_key_watcher = tv_remote_keys.VoiceKeyWatcher()
-                self._voice_key_watcher.start()
-                self._voice_key_timer = QTimer(self)
-                self._voice_key_timer.setInterval(150)
-                self._voice_key_timer.timeout.connect(self._voice_key_poll)
-                self._voice_key_timer.start()
-            except Exception as exc:
-                print("[tv] 遥控器语音键未启用：%r" % (exc,), flush=True)
-
-    def _voice_key_poll(self):
-        """把内核读到的语音键翻译成一次语音切换。
-
-        第一次轮询时打一行日志说明接管结果：成功列出设备，失败给出具体错误。
-        原来语音链路全程静默，用户按了没反应时根本无从查起 —— 这次把
-        「有没有接管到设备」和「每次按了几次」都写进日志。
-        """
-        watcher = getattr(self, "_voice_key_watcher", None)
-        if watcher is None:
-            return
-        if not self._voice_key_logged:
-            # 设备扫描是后台线程做的，第一次轮询时可能还没扫完 —— 只有拿到
-            # 确定结果（有设备 或 明确的打开错误）才落日志，否则下一次再看。
-            # 之前写成「第一次就置位」，线程稍慢一点就什么都不打，又变成
-            # 「按了没反应、日志里也没有」。
-            devs = watcher.devices()
-            if devs:
-                self._voice_key_logged = True
-                print("[tv] 遥控器语音键已接管：%s" % ", ".join(
-                    "%s(%s)" % (os.path.basename(p), n) for p, n in devs), flush=True)
-            elif watcher.last_error:
-                self._voice_key_logged = True
-                print("[tv] 遥控器语音键读不到设备：%s（检查 60-fnos-tv-remote.rules）"
-                      % watcher.last_error, flush=True)
-        for _ in watcher.poll():
-            print("[voice] 遥控器语音键 -> 切换语音", flush=True)
-            self._voice_toggle()
+class HomeMixin:
+    """首页/列表页布局、插件磁贴与桌宠（不依赖额外文件，仍由 panel_display 单文件部署）。"""
 
     # ---- 主页
     def _kiosk_geometry(self):
@@ -4979,39 +4534,165 @@ class MainWindow(QMainWindow):
         if focus and self.list_btns:
             self.list_btns[0].setFocus()
 
-    # ---- 页面状态
-    def page_name(self):
-        cur = self.stack.currentWidget()
-        if cur is self.web:
-            return "web"
-        if cur is self.listpage:
-            return "list"
-        return "home"
+    # ---- 焦点移动（显式，不注入事件；注入会重入过滤器并无限递归）
+    def _home_focus_set(self, idx):
+        """把焦点放到首页第 idx 格，并记住它（退出应用回来时恢复到这里）。"""
+        btns = self.tile_btns
+        if not btns:
+            return
+        idx = max(0, min(len(btns) - 1, int(idx)))
+        self._home_focus_idx = idx
+        btns[idx].setFocus()
 
-    def _catalog_index(self, app):
-        """全局 catalog 里的下标：列表页过滤过插件，不能拿过滤后的下标去开应用。"""
-        cat = getattr(self, "catalog", []) or []
-        name = (app or {}).get("name")
-        kind = str((app or {}).get("type") or "")
-        for i, a in enumerate(cat):
-            if a.get("name") == name and str(a.get("type") or "") == kind:
-                return i
-        return 0
+    def _restore_home_focus(self):
+        """回首页时的焦点落点：回到上次停留的那一格。
 
-    def _focus_widget(self):
-        """当前焦点控件。
-
-        无 WM 环境下窗口可能未激活，QApplication.focusWidget() 会是 None；
-        窗口自身的 focusWidget() 仍指向真正的焦点控件（真机有 openbox 时两者一致）。
+        以前一律 `tile_btns[0].setFocus()`：每退一次应用、每回一次首页，光标都
+        被甩回第一个，"焦点老是往第一个跑"就是这么来的（真机 2026-12-04）。
         """
-        return QApplication.focusWidget() or self.focusWidget()
+        self._home_focus_set(getattr(self, "_home_focus_idx", 0))
 
-    def focus_name(self):
+    def _move_focus(self, dx):
+        """左右：按格子坐标找同一排里最近的一个，不再线性扫整页。"""
+        self._move_home(dx, 0)
+
+    def _cell_of(self, btn):
+        try:
+            return (int(btn.property("gx") or 0), int(btn.property("gy") or 0),
+                    max(1, int(btn.property("gw") or 1)),
+                    max(1, int(btn.property("gh") or 1)))
+        except (TypeError, ValueError):
+            return (0, 0, 1, 1)
+
+    def _move_home(self, dx, dy):
+        """首页 5×4 的方向键：按矩形边找最近邻，跳到最后一排再按下才进列表。
+
+        线性下标在 20 格里根本不够用：从第 2 排第 1 列按右，线性会跳到第 1 排
+        第 2 列（往左上跑）。这里按 x/y 距离挑最近的邻居，跨行跨列都顺。
+        """
+        btns = [b for b in getattr(self, "tile_btns", []) if b is not None]
+        if not btns:
+            return
         fw = self._focus_widget()
-        for b in getattr(self, "tile_btns", []) + getattr(self, "list_btns", []):
+        if fw not in btns:
+            self._home_focus_set(0)
+            return
+        gx, gy, gw, gh = self._cell_of(fw)
+        best, best_score = None, None
+        for b in btns:
             if b is fw:
-                return b.text()
-        return ""
+                continue
+            bx, by, bw, bh = self._cell_of(b)
+            if dx > 0:
+                if bx < gx + gw:
+                    continue
+                score = (bx - (gx + gw)) * 1000 + abs(by - gy)
+            elif dx < 0:
+                if bx + bw > gx:
+                    continue
+                score = (gx - (bx + bw)) * 1000 + abs(by - gy)
+            elif dy > 0:
+                if by < gy + gh:
+                    continue
+                score = (by - (gy + gh)) * 1000 + abs(bx - gx)
+            elif dy < 0:
+                if by + bh > gy:
+                    continue
+                score = (gy - (by + bh)) * 1000 + abs(bx - gx)
+            else:
+                return
+            if best_score is None or score < best_score:
+                best, best_score = b, score
+        if best is not None:
+            self._home_focus_idx = btns.index(best)
+            best.setFocus()
+            return
+        if dy > 0:
+            self.show_list()            # 已经是最后一排：再按下 = 全部应用
+        elif dy < 0:
+            self._kbd_open_or_player()  # 已在第一排：上=打开搜索/播放器入口
+
+    def _list_index(self):
+        fw = self._focus_widget()
+        return self.list_btns.index(fw) if fw in self.list_btns else 0
+
+    def _move_list(self, dx, dy):
+        """固定网格 + 分页导航。第一页第一行再按上 = 回首页（不留焦点陷阱）。
+
+        行/列走到头就翻页：最右列再按右 → 下一页同排，最左列再按左 → 上一页
+        同排（真机反馈「左右键不翻页，得先按到末行再按下」太别扭）。
+        """
+        btns = self.list_btns
+        if not btns:
+            return
+        idx = self._list_index()
+        cols = self.list_cols
+        rows = max(1, getattr(self, "list_rows", 1))
+        plan = plan_list_nav(idx, cols, rows, len(btns),
+                             getattr(self, "list_page_idx", 0),
+                             self._list_page_count(), dx, dy)
+        if plan is None:
+            # 第一页第一行再按上：交回桌面（不留焦点陷阱）
+            if dy < 0 and idx // cols == 0 and getattr(self, "list_page_idx", 0) == 0:
+                self.go_back()
+            return
+        if plan[0] == "page":
+            self._turn_list_page(plan[1], row=plan[2])
+            return
+        btns[min(plan[1], len(btns) - 1)].setFocus()
+
+    def _turn_list_page(self, delta, row=None):
+        total = self._list_page_count()
+        new = self.list_page_idx + delta
+        if not (0 <= new < total):
+            return
+        self.list_page_idx = new
+        self._render_list_page(focus=False)
+        if not self.list_btns:
+            return
+        if row is not None:
+            # 左右翻页保持同一排，别把焦点甩到别的行
+            idx = min(row * self.list_cols, len(self.list_btns) - 1)
+        elif delta > 0:
+            idx = 0
+        else:
+            idx = min(len(self.list_btns) - 1,
+                      max(0, (self.list_rows - 1) * self.list_cols))
+        self.list_btns[max(0, idx)].setFocus()
+
+    def show_list(self):
+        self._kbd_close()          # 切页前先收键盘，避免它盖在列表页上
+        # 注意：不能用 currentIndex() == 0 判断「当前是主页」。分辨率热切换会
+        # 重建主页（remove + add），home 在 stack 里的下标就不是 0 了，那样
+        # 从主页按「下」永远进不了「全部应用」页。按控件身份判断才可靠。
+        if self.stack.currentWidget() is self.home:
+            print("[tv] 显示全部应用", flush=True)
+            if getattr(self, "list_page_idx", 0) != 0 and getattr(
+                    self, "_list_catalog", None):
+                self.list_page_idx = 0
+                self._render_list_page(focus=False)
+            self.stack.setCurrentWidget(self.listpage)
+            if self.list_btns:
+                self.list_btns[0].setFocus()
+
+    def activate_focused(self):
+        fw = self._focus_widget()
+        btns = self.list_btns if self.page_name() == "list" else self.tile_btns
+        for i, b in enumerate(btns):
+            if b is fw:
+                if b.property("placeholder"):
+                    # 占位格：告诉用户去面板加，绝不能「顺手」打开第 0 个应用
+                    self._home_add_hint()
+                    return
+                # 主页卡片只显示前 N 个，真实的清单下标存在 app_index 上
+                self.open_app(int(b.property("app_index") or 0))
+                return
+        if btns:
+            self.open_app(int(btns[0].property("app_index") or 0))
+
+
+class InputMixin:
+    """遥控器/键盘按键入口与页面内导航、虚拟键盘交互。"""
 
     # ---- 按键：唯一入口
     def eventFilter(self, obj, event):
@@ -5054,46 +4735,7 @@ class MainWindow(QMainWindow):
 
         # ---------- KeyRelease：用于左右键长按检测 ----------
         if et == QEvent.Type.KeyRelease:
-            if event.isAutoRepeat():
-                # 自动重复的 release **不是**真松手。XKB 的 auto-repeat 有两种
-                # 模式，release+press 模式（目标机实测就是这种）每轮都发
-                # KeyRelease+KeyPress 对。把这种 release 当成松手会：
-                #   1) 清掉 _long_press_key、停掉长按/连发定时器；
-                #   2) 于是长按期间定时器被反复打断，每 500ms 才勉强跳一步，
-                #      表现为「按住不放只跳 5 秒」。
-                # 直接吞掉这一个伪 keyup：网页也不该看到「松手」。
-                return True
-            held = getattr(self, "_keys_held", None)
-            if held is not None:
-                held.discard(key)
-            if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-                # **无条件** 停两个定时器并清 key：导航探针是异步投递的，
-                # 短按时 release 先到、定时器还没 start，isActive() 是假的。
-                # 只有 isActive() 才停的旧写法会让探针随后 start(500)，于是
-                # 短按一次 → 500ms 后进入长按 → 每 200ms 连发，直到再按一次
-                # 方向键（真机表现为「点一下右键跳到片尾」）。
-                was_active = (self._long_press_timer.isActive()
-                              or self._long_repeat_timer.isActive())
-                self._long_press_timer.stop()
-                self._long_repeat_timer.stop()
-                self._long_press_key = None
-                if was_active:
-                    # 注意：**不能**在这里再派发一次方向动作。按下时已经走过
-                    # _run(NAV_LEFT/RIGHT) -> _navigate()，释放再派发就是一次
-                    # 按键两次动作（真机上表现为「按一下跳两格 / 跳两倍时长」）。
-                    return True
-            # 审计 #4：其余 KeyRelease 一律放行。此前无条件 return True，
-            # 网页收不到任何 keyup——注入层的长按 seek 用 keyup 清理
-            # setInterval，事件被吞会导致松开按键后快进/快退永不停止。
-            #
-            # 真机补丁（2026-11-04）：USB 遥控器/复合设备在部分内核+libinput
-            # 组合下，方向键的 **KeyPress 会丢，只有 KeyRelease 到达**（xev 里
-            # 能看到完整的 press/release，但 Qt 只收到 release）。表现就是
-            # 「上下左右按了没反应」，而 Esc/Return 偶尔还能用。
-            # 这里兜底：release 到达时如果这个键的 press 我们没收到（或已经
-            # 处理过），就按 press 语义补一次，并用 0.4 秒窗口去重防双触发。
-            self._release_fallback(key, event)
-            return False
+            return self._handle_key_release(event, key)
 
         if et != QEvent.Type.KeyPress:
             return False
@@ -5185,160 +4827,19 @@ class MainWindow(QMainWindow):
         # _sample_active_tag 的实时采样（StateProbe 只在测试模式存在，
         # 此前 probe=None 时 OK 永远 PASS——真机键盘弹不出来的根因）。
         page = self.page_name()
-        # 直播是自建页面，遥控器语义它自己全懂（左右侧栏、上下换台、OK 控制条、
-        # 返回逐级）。**直接把按键交给 Chromium 原生派发**，不要绕 runJavaScript
-        # 回桥——回桥一旦失效（回调拿回 None），整个页面就表现为「按键没反应」，
-        # 而且是全局性的、看起来像应用坏了（真机 2026-11-17 踩过）。
-        # 遥控器「返回」键（XF86Back）不能进下面那条「原样交给 Chromium」的路：
-        # Chromium 不把它翻成 Escape，页面 keydown 里也收不到，按键直接沉底
-        # （真机 2026-11-30 实测：同一个播放页，xdotool key Escape 能退回列表，
-        # xdotool key XF86Back 毫无反应 —— 用户看到的就是「这个界面退不出去」）。
-        # 走 go_back()：页面自己的 __fnosTvBack 逐级退（侧栏 → 控制条 → 频道
-        # 列表），返回 HANDLED 就停；页面声明是根页（__fnosTvRoot）才回桌面。
-        if (page == "web" and self.web is not None
-                and self._is_tv_live_page(self.web.url())
-                and key == Qt.Key.Key_Back):
-            try:
-                self._key_press_at[key] = time.monotonic()
-            except Exception:
-                pass
-            self.go_back()
-            return True
-        if (page == "web" and self.web is not None
-                and self._is_tv_live_page(self.web.url())
-                and key in (Qt.Key.Key_Up, Qt.Key.Key_Down,
-                            Qt.Key.Key_Left, Qt.Key.Key_Right,
-                            Qt.Key.Key_Return, Qt.Key.Key_Enter,
-                            Qt.Key.Key_Escape,
-                            Qt.Key.Key_Menu, Qt.Key.Key_MenuKB,
-                            Qt.Key.Key_MenuPB, Qt.Key.Key_Tools)):
-            try:
-                self._key_press_at[key] = time.monotonic()
-            except Exception:
-                pass
-            # 直接 sendEvent 给 Web 视图：只返回 False 并不可靠——事件会发给
-            # 「当前焦点控件」，而 kiosk 里焦点经常停在隐藏的磁贴/顶层窗口上，
-            # 按键就被静默丢掉（真机现象：页面完全收不到键，像应用坏了）。
-            # 真机 2026-11-30 实测：`QApplication.sendEvent(self.web, ev)` 在
-            # QtWebEngine 上**根本没送到页面**（Chromium 只认 render widget，
-            # 不认外层的 QWebEngineView），于是直播页收不到方向键——上下换台、
-            # 左右侧栏全失效，看起来就是「按键失灵」。而没走这条分支的
-            # 空格/OK 一直是好的（页面自己 keydown 处理暂停），说明「把控制权
-            # 交回 Qt、让事件按正常派发进 web」才是通的。
-            # 所以这里只负责把焦点抢到 web 上，然后返回 False 放行。
-            try:
-                self.activateWindow()
-                self.web.setFocus()
-            except (AttributeError, RuntimeError):
-                pass
-            return False
-        # 自建相册页（127.0.0.1:8766）自带完整遥控器逻辑：方向键/OK 原样递给页面；
-        # 返回键先问页面（大图是否已关闭），页面不管才回主页。
+        # 直播页（自建页面）：返回键走 go_back，方向/OK 交回 Chromium。
+        live_res = self._handle_web_live_key(page, key)
+        if live_res is not None:
+            return live_res
+        # 自建相册页（127.0.0.1:8766）：方向键/OK 原样递给页面；返回键先问页面。
         if page == "web" and self.web is not None and self._is_tv_album_page(self.web.url()):
-            if (key in (Qt.Key.Key_Escape, Qt.Key.Key_Back)
-                    and not self._album_url_is_album(self.web.url())):
-                # 光鸭云盘这类自带层级的应用会暴露 window.__tvBack()：
-                # 有上一级就自己回，返回 false 说明已在根目录，才退出到桌面。
-                def _on_local_back(res, w=self):
-                    if res is True:
-                        return
-                    try:
-                        w._go_back_now()
-                    except Exception:
-                        pass
-
-                def _fire_local_back(w=self):
-                    try:
-                        if w.web is not None:
-                            w.web.page().runJavaScript(
-                                # 逐级退：① 页面里的播放器 ② 应用自己的层级
-                                # 返回钩子 window.__tvBack() ③ 退出到桌面。
-                                #
-                                # 为什么先问播放器，而不是只调 __tvBack（1.9.65
-                                # 就是这样）：光鸭确实暴露了 __tvBack（app.js
-                                # 第 325 行，按 侧栏/菜单/搜索/视图/目录 逐级退），
-                                # preview.js 也想把它包一层接管播放器 —— 但那个
-                                # wrapTvBack() 是一次性守卫，且 index.html 是
-                                # preview.js 在前、app.js 在后，首次执行时
-                                # window.__tvBack 还不存在，于是永久跳过。
-                                # 真机实测：页面刚加载完 String(__tvBack) 是
-                                # 433 字符的原始版本、没有 wrappedTvBack，只有
-                                # 开过一次播放器（openPreview 里会再调一次
-                                # wrapTvBack）才补上。也就是说「播放器开着 ->
-                                # __tvBack 会关播放器」靠的是运气，取决于这中间
-                                # 有没有触发过 openPreview。
-                                # 直接把 back 翻成 Escape 交给 preview.js 自己的
-                                # onKeyDown（第 1762 行）是稳的：它自己就在
-                                # Escape 里做 侧栏 -> 播放器菜单 -> 关窗 的逐级
-                                # 判断，与我们想表达的语义完全一致。
-                                "(function(){"
-                                "try{var r=window.__fnosTvPlayerRemote;"
-                                "if(r&&r.onKey&&r.onKey('back'))return true;}catch(e){}"
-                                "try{return window.__tvBack ? window.__tvBack() : false;}"
-                                "catch(e){return false;}})()", 0, _on_local_back)
-                    except RuntimeError:
-                        pass
-
-                QTimer.singleShot(0, _fire_local_back)
-                return True
-            if key in (Qt.Key.Key_Escape, Qt.Key.Key_Back):
-                def _on_album_back(res, w=self):
-                    if res is True:
-                        return
-                    try:
-                        w._go_back_now()
-                    except Exception:
-                        pass
-
-                def _fire_album_back(w=self):
-                    try:
-                        if w.web is not None:
-                            w.web.page().runJavaScript(
-                                "(function(){try{return window.__albumBack ? window.__albumBack() : false;}"
-                                "catch(e){return false;}})()", 0, _on_album_back)
-                    except RuntimeError:
-                        pass
-
-                QTimer.singleShot(0, _fire_album_back)
-                return True
-            return False
-        # 焦点在网页输入框内：左右键放行给浏览器（光标移动），上下键按遥控器
-        # 语义切上一个/下一个表单字段。OK(Return/Enter) 不放行：输入框内
-        # OK = 唤软键盘编辑（TV 惯例），表单提交走软键盘「完成」或页面按钮。
+            return self._handle_web_album_key(key)
+        # 焦点在网页输入框内：左右键放行给浏览器，上下键按遥控器语义切字段。
         if (page == "web" and not self.kbd_visible
                 and getattr(self, "web_active_tag", "") in ("INPUT", "TEXTAREA")
                 and key in (Qt.Key.Key_Up, Qt.Key.Key_Down,
                             Qt.Key.Key_Left, Qt.Key.Key_Right)):
-            if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-                return False        # 光标左右移动交给浏览器原生
-            # 上下键 = 切字段，必须由**外壳层**做，不能指望页面：
-            #   - 浏览器原生在单行 input 里按 Down 只是「光标到行尾」，焦点
-            #     不动 —— 遥控器用户永远进不了密码框（真机登录页就是这样）；
-            #   - tv_inject.js 在 /login 直接 return（第 435 行），
-            #     tv_login_helper.js 只负责填表，两者都不做字段导航。
-            # 例外一：TV 内容页（/v/、/music/、直播页）——那里注入层已经实现
-            # 同一套字段切换，两边都做会一次跳两格。
-            # 例外二：8766/8767 是自带完整按键处理的独立应用（相册、云盘），
-            # 它们的表单由页面自己管。
-            try:
-                url = self.web.url() if self.web is not None else None
-            except (RuntimeError, AttributeError):
-                url = None
-            if url is not None and (self._is_tv_key_page()
-                                    or self._is_tv_album_page(url)):
-                return False
-            d2 = "up" if key == Qt.Key.Key_Up else "down"
-            self.last_action = "FIELD_" + d2.upper()
-
-            def _fire_field_nav(w=self, dd=d2):
-                try:
-                    if w.web is not None:
-                        w.web.page().runJavaScript(_field_nav_js(dd), 0)
-                except RuntimeError:
-                    pass
-            # 和导航探针同理：回调式 runJavaScript 不能在这个上下文同步发起
-            QTimer.singleShot(0, _fire_field_nav)
-            return True             # 已接管：不让原生再把光标挪到行尾
+            return self._handle_web_field_nav(key)
         # 左右键「按住不放」的自动重复：不再派发导航，也不再（重）启动长按定时器。
         # 否则 Qt 每 ~50ms 一次自动重复会不断 start() 这个单发定时器，
         # 500ms 永远到不了 → 快进/快退永远不触发（审查 #28）。
@@ -5349,119 +4850,12 @@ class MainWindow(QMainWindow):
                      or self._long_repeat_timer.isActive())):
             return True
         if page == "web" and not self.kbd_visible and key in OK_KEYS:
-            # OK 键：单一协议 —— 先问页面「你处理了吗」，只有页面不管（'NOT'）
-            # 时才由 launcher 兜底探测输入框、必要时弹软键盘。
-            # 按键本身仍然放行给 Chromium（返回 False），保留原生 Enter 语义
-            # （按钮激活/表单提交），但键盘弹不弹由页面的回答决定，避免
-            # “页面已经处理了、launcher 还去弹键盘”的双副作用。
-            probe = ("(function(){var a=document.activeElement;"
-                     "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.isContentEditable))"
-                     "return 'INPUT';return 'PAGE';})()")
-
-            def _on_ok_handled(handled, w=self):
-                """页面是否已经处理了这次 OK。'NOT' 才需要 launcher 兜底。"""
-                if handled == "HANDLED":
-                    return
-                if w.page_name() != "web":
-                    return          # 期间可能已经退出应用
-                try:
-                    w.web.page().runJavaScript(probe, 0, _on_ok_probe)
-                except RuntimeError:
-                    pass
-
-            def _on_ok_probe(res, w=self):
-                try:
-                    # 回调是异步的：期间用户可能已经退出应用，必须再确认一次
-                    # 仍然在应用页，否则键盘会弹到首页上去（真实 bug）。
-                    if res == "INPUT" and w.page_name() == "web":
-                        w._kbd_open()
-                except Exception:
-                    pass
-
-            def _fire_ok_probe(w=self):
-                try:
-                    if w.web is not None:
-                        w._ask_page("ok", _on_ok_handled)
-                except RuntimeError:
-                    pass
-
-            QTimer.singleShot(0, _fire_ok_probe)
+            self._handle_web_ok_probe()
             return False
-        elif page == "web" and not self.kbd_visible and key in (
+        if page == "web" and not self.kbd_visible and key in (
                 Qt.Key.Key_Up, Qt.Key.Key_Down,
                 Qt.Key.Key_Left, Qt.Key.Key_Right):
-            # 上下键要不要由启动器接管，取决于这个页面是不是 TV 内容页：普通
-            # 网页（面板、系统信息页…）的上下键必须原样递给 Chromium，否则页面
-            # 滚不动（真机现象就是「网页滚不动」，e2e 里 last_action 记成
-            # NAV_DOWN）。判据用 URL，同步可得；不能用「注入标记」，那是异步点上
-            # 的，按键常常比它先到。
-            #
-            # 左右键**不设这道闸**：它们不触发滚动，语义是「焦点移动 / 快进快退」，
-            # 本来就要走页面 API（_ask_page('left'/'right')）——页面不认就什么都不
-            # 做，认了才 seek。真机 8765 直播页的左右是侧栏、不该 seek，那一条由
-            # 长按判定里的 _is_tv_live_page 单独排除，不靠这里拦。若在这里一并拦掉，
-            # 非影视页（例如 e2e 用本地 HTTP 服务器扮演的播放页）按住左右就再也
-            # 快进不了——那不是安全加固，是把功能砍了。
-            if (key in (Qt.Key.Key_Up, Qt.Key.Key_Down)
-                    and not self._is_tv_key_page()):
-                self.last_action = Action.PASS.name
-                return False
-            # 方向键实时探测：焦点在输入框内（登录页/表单）→ 聚焦下一/上一表单字段
-            # （登录页按 Down 到密码框）；否则执行原 NAV 动作（卡片导航等）。
-            # 用 runJavaScript 回调分支，替代滞后的 2 秒采样。
-            d2 = {"Key_Up": "up", "Key_Down": "down",
-                  "Key_Left": "left", "Key_Right": "right"}[name]
-
-            def _on_nav_probe(res, w=self, k=key, dd=d2, auto=is_auto):
-                print("[key] nav-probe CB:", repr(res), flush=True)
-                try:
-                    if res == "DONE":
-                        return  # 页面端已处理（聚焦输入框/字段导航）
-                    w.last_action = "NAV_" + dd.upper()
-                    if k in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-                        # 探针是异步的：回调回来时用户可能早就松手了。
-                        # 只有这个键此刻仍按着才启动长按判定，否则就变成
-                        # 「短按一次 → 永久快进」（真机 2026-11-18 复现）。
-                        held = getattr(w, "_keys_held", None)
-                        still_down = held is None or k in held
-                        if (not auto and still_down and not w.kbd_visible
-                                and not w._is_tv_live_page(w.web.url())):
-                            w._long_press_key = k
-                            w._long_press_timer.start(w._long_press_interval)
-                    w._run({"up": Action.NAV_UP, "down": Action.NAV_DOWN,
-                            "left": Action.NAV_LEFT,
-                            "right": Action.NAV_RIGHT}[dd], None)
-                except Exception as e:
-                    print("[key] nav-probe EXC:", repr(e), flush=True)
-
-            probe_nav = (
-                "(function(){"
-                "var inputs=[].slice.call(document.querySelectorAll("
-                "'input,textarea,select')).filter(function(e){"
-                "return e.offsetWidth>0 && e.type!=='hidden';});"
-                "var a=document.activeElement;"
-                "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.isContentEditable)){"
-                "var i=inputs.indexOf(a);"
-                "var n=inputs[i+1];"
-                "if(n){try{n.focus({preventScroll:false});}catch(e){}"
-                "try{n.scrollIntoView({block:'center'});}catch(e){}}"
-                "return 'DONE';}"
-                "if(inputs.length>0){"
-                "try{inputs[0].focus({preventScroll:false});}catch(e){}"
-                "try{inputs[0].scrollIntoView({block:'center'});}catch(e){}}"
-                "return 'DONE';}"
-                "return 'NAV';"
-                "})()"
-            )
-            # runJavaScript 的回调不能在 eventFilter（按键处理上下文）里同步发起，
-            # 否则回调丢失。挪到 QTimer.singleShot(0) 的下一轮事件循环执行。
-            def _fire_nav_probe():
-                try:
-                    if self.web is not None:
-                        self.web.page().runJavaScript(probe_nav, 0, _on_nav_probe)
-                except RuntimeError:
-                    pass
-            QTimer.singleShot(0, _fire_nav_probe)
+            self._handle_web_nav_key(key, name, is_auto)
             return True  # 方向键已接管（探测回调决定后续行为）
         else:
             action = route_key(self.page_name(), self.kbd_visible, key, event.modifiers())
@@ -5490,6 +4884,312 @@ class MainWindow(QMainWindow):
         self._run(action, event)
         return True
 
+    def _handle_key_release(self, event, key):
+        """KeyRelease：停长按定时器，并在 press 丢失时补一次动作。"""
+        if et == QEvent.Type.KeyRelease:
+            if event.isAutoRepeat():
+                # 自动重复的 release **不是**真松手。XKB 的 auto-repeat 有两种
+                # 模式，release+press 模式（目标机实测就是这种）每轮都发
+                # KeyRelease+KeyPress 对。把这种 release 当成松手会：
+                #   1) 清掉 _long_press_key、停掉长按/连发定时器；
+                #   2) 于是长按期间定时器被反复打断，每 500ms 才勉强跳一步，
+                #      表现为「按住不放只跳 5 秒」。
+                # 直接吞掉这一个伪 keyup：网页也不该看到「松手」。
+                return True
+            held = getattr(self, "_keys_held", None)
+            if held is not None:
+                held.discard(key)
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                # **无条件** 停两个定时器并清 key：导航探针是异步投递的，
+                # 短按时 release 先到、定时器还没 start，isActive() 是假的。
+                # 只有 isActive() 才停的旧写法会让探针随后 start(500)，于是
+                # 短按一次 → 500ms 后进入长按 → 每 200ms 连发，直到再按一次
+                # 方向键（真机表现为「点一下右键跳到片尾」）。
+                was_active = (self._long_press_timer.isActive()
+                              or self._long_repeat_timer.isActive())
+                self._long_press_timer.stop()
+                self._long_repeat_timer.stop()
+                self._long_press_key = None
+                if was_active:
+                    # 注意：**不能**在这里再派发一次方向动作。按下时已经走过
+                    # _run(NAV_LEFT/RIGHT) -> _navigate()，释放再派发就是一次
+                    # 按键两次动作（真机上表现为「按一下跳两格 / 跳两倍时长」）。
+                    return True
+            # 审计 #4：其余 KeyRelease 一律放行。此前无条件 return True，
+            # 网页收不到任何 keyup——注入层的长按 seek 用 keyup 清理
+            # setInterval，事件被吞会导致松开按键后快进/快退永不停止。
+            #
+            # 真机补丁（2026-11-04）：USB 遥控器/复合设备在部分内核+libinput
+            # 组合下，方向键的 **KeyPress 会丢，只有 KeyRelease 到达**（xev 里
+            # 能看到完整的 press/release，但 Qt 只收到 release）。表现就是
+            # 「上下左右按了没反应」，而 Esc/Return 偶尔还能用。
+            # 这里兜底：release 到达时如果这个键的 press 我们没收到（或已经
+            # 处理过），就按 press 语义补一次，并用 0.4 秒窗口去重防双触发。
+            self._release_fallback(key, event)
+            return False
+
+    def _handle_web_live_key(self, page, key):
+        """直播页按键：返回键走 go_back，方向/OK 等交回 Chromium 原生派发。
+
+        返回 None 表示不归这里处理（继续后面的通用路由）。
+        """
+        if page != "web" or self.web is None:
+            return None
+        if not self._is_tv_live_page(self.web.url()):
+            return None
+        if key == Qt.Key.Key_Back:
+            try:
+                self._key_press_at[key] = time.monotonic()
+            except Exception:
+                pass
+            self.go_back()
+            return True
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down,
+                    Qt.Key.Key_Left, Qt.Key.Key_Right,
+                    Qt.Key.Key_Return, Qt.Key.Key_Enter,
+                    Qt.Key.Key_Escape,
+                    Qt.Key.Key_Menu, Qt.Key.Key_MenuKB,
+                    Qt.Key.Key_MenuPB, Qt.Key.Key_Tools):
+            try:
+                self._key_press_at[key] = time.monotonic()
+            except Exception:
+                pass
+            # 直接 sendEvent 给 Web 视图：只返回 False 并不可靠——事件会发给
+            # 「当前焦点控件」，而 kiosk 里焦点经常停在隐藏的磁贴/顶层窗口上，
+            # 按键就被静默丢掉（真机现象：页面完全收不到键，像应用坏了）。
+            # 真机 2026-11-30 实测：`QApplication.sendEvent(self.web, ev)` 在
+            # QtWebEngine 上**根本没送到页面**（Chromium 只认 render widget，
+            # 不认外层的 QWebEngineView），于是直播页收不到方向键——上下换台、
+            # 左右侧栏全失效，看起来就是「按键失灵」。而没走这条分支的
+            # 空格/OK 一直是好的（页面自己 keydown 处理暂停），说明「把控制权
+            # 交回 Qt、让事件按正常派发进 web」才是通的。
+            # 所以这里只负责把焦点抢到 web 上，然后返回 False 放行。
+            try:
+                self.activateWindow()
+                self.web.setFocus()
+            except (AttributeError, RuntimeError):
+                pass
+            return False
+        return None
+
+    def _handle_web_album_key(self, key):
+        """自建相册/云盘页按键：返回键先问页面逐级退，其余交给页面。"""
+        if (key in (Qt.Key.Key_Escape, Qt.Key.Key_Back)
+                and not self._album_url_is_album(self.web.url())):
+            # 光鸭云盘这类自带层级的应用会暴露 window.__tvBack()：
+            # 有上一级就自己回，返回 false 说明已在根目录，才退出到桌面。
+            def _on_local_back(res, w=self):
+                if res is True:
+                    return
+                try:
+                    w._go_back_now()
+                except Exception:
+                    pass
+
+            def _fire_local_back(w=self):
+                try:
+                    if w.web is not None:
+                        w.web.page().runJavaScript(
+                            # 逐级退：① 页面里的播放器 ② 应用自己的层级
+                            # 返回钩子 window.__tvBack() ③ 退出到桌面。
+                            #
+                            # 为什么先问播放器，而不是只调 __tvBack（1.9.65
+                            # 就是这样）：光鸭确实暴露了 __tvBack（app.js
+                            # 第 325 行，按 侧栏/菜单/搜索/视图/目录 逐级退），
+                            # preview.js 也想把它包一层接管播放器 —— 但那个
+                            # wrapTvBack() 是一次性守卫，且 index.html 是
+                            # preview.js 在前、app.js 在后，首次执行时
+                            # window.__tvBack 还不存在，于是永久跳过。
+                            # 真机实测：页面刚加载完 String(__tvBack) 是
+                            # 433 字符的原始版本、没有 wrappedTvBack，只有
+                            # 开过一次播放器（openPreview 里会再调一次
+                            # wrapTvBack）才补上。也就是说「播放器开着 ->
+                            # __tvBack 会关播放器」靠的是运气，取决于这中间
+                            # 有没有触发过 openPreview。
+                            # 直接把 back 翻成 Escape 交给 preview.js 自己的
+                            # onKeyDown（第 1762 行）是稳的：它自己就在
+                            # Escape 里做 侧栏 -> 播放器菜单 -> 关窗 的逐级
+                            # 判断，与我们想表达的语义完全一致。
+                            "(function(){"
+                            "try{var r=window.__fnosTvPlayerRemote;"
+                            "if(r&&r.onKey&&r.onKey('back'))return true;}catch(e){}"
+                            "try{return window.__tvBack ? window.__tvBack() : false;}"
+                            "catch(e){return false;}})()", 0, _on_local_back)
+                except RuntimeError:
+                    pass
+
+            QTimer.singleShot(0, _fire_local_back)
+            return True
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_Back):
+            def _on_album_back(res, w=self):
+                if res is True:
+                    return
+                try:
+                    w._go_back_now()
+                except Exception:
+                    pass
+
+            def _fire_album_back(w=self):
+                try:
+                    if w.web is not None:
+                        w.web.page().runJavaScript(
+                            "(function(){try{return window.__albumBack ? window.__albumBack() : false;}"
+                            "catch(e){return false;}})()", 0, _on_album_back)
+                except RuntimeError:
+                    pass
+
+            QTimer.singleShot(0, _fire_album_back)
+            return True
+        return False
+
+    def _handle_web_field_nav(self, key):
+        """网页输入框内上下键切表单字段；左右键放行给浏览器。"""
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            return False        # 光标左右移动交给浏览器原生
+        # 上下键 = 切字段，必须由**外壳层**做，不能指望页面：
+        #   - 浏览器原生在单行 input 里按 Down 只是「光标到行尾」，焦点
+        #     不动 —— 遥控器用户永远进不了密码框（真机登录页就是这样）；
+        #   - tv_inject.js 在 /login 直接 return（第 435 行），
+        #     tv_login_helper.js 只负责填表，两者都不做字段导航。
+        # 例外一：TV 内容页（/v/、/music/、直播页）——那里注入层已经实现
+        # 同一套字段切换，两边都做会一次跳两格。
+        # 例外二：8766/8767 是自带完整按键处理的独立应用（相册、云盘），
+        # 它们的表单由页面自己管。
+        try:
+            url = self.web.url() if self.web is not None else None
+        except (RuntimeError, AttributeError):
+            url = None
+        if url is not None and (self._is_tv_key_page()
+                                or self._is_tv_album_page(url)):
+            return False
+        d2 = "up" if key == Qt.Key.Key_Up else "down"
+        self.last_action = "FIELD_" + d2.upper()
+
+        def _fire_field_nav(w=self, dd=d2):
+            try:
+                if w.web is not None:
+                    w.web.page().runJavaScript(_field_nav_js(dd), 0)
+            except RuntimeError:
+                pass
+        # 和导航探针同理：回调式 runJavaScript 不能在这个上下文同步发起
+        QTimer.singleShot(0, _fire_field_nav)
+        return True             # 已接管：不让原生再把光标挪到行尾
+
+    def _handle_web_ok_probe(self):
+        """应用页 OK：先问页面是否处理，页面不管时探测输入框并弹软键盘。"""
+        # OK 键：单一协议 —— 先问页面「你处理了吗」，只有页面不管（'NOT'）
+        # 时才由 launcher 兜底探测输入框、必要时弹软键盘。
+        # 按键本身仍然放行给 Chromium（返回 False），保留原生 Enter 语义
+        # （按钮激活/表单提交），但键盘弹不弹由页面的回答决定，避免
+        # “页面已经处理了、launcher 还去弹键盘”的双副作用。
+        probe = ("(function(){var a=document.activeElement;"
+                 "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.isContentEditable))"
+                 "return 'INPUT';return 'PAGE';})()")
+
+        def _on_ok_handled(handled, w=self):
+            """页面是否已经处理了这次 OK。'NOT' 才需要 launcher 兜底。"""
+            if handled == "HANDLED":
+                return
+            if w.page_name() != "web":
+                return          # 期间可能已经退出应用
+            try:
+                w.web.page().runJavaScript(probe, 0, _on_ok_probe)
+            except RuntimeError:
+                pass
+
+        def _on_ok_probe(res, w=self):
+            try:
+                # 回调是异步的：期间用户可能已经退出应用，必须再确认一次
+                # 仍然在应用页，否则键盘会弹到首页上去（真实 bug）。
+                if res == "INPUT" and w.page_name() == "web":
+                    w._kbd_open()
+            except Exception:
+                pass
+
+        def _fire_ok_probe(w=self):
+            try:
+                if w.web is not None:
+                    w._ask_page("ok", _on_ok_handled)
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(0, _fire_ok_probe)
+
+    def _handle_web_nav_key(self, key, name, is_auto):
+        """应用页方向键：交给页面探针；页面不管则走 NAV 动作。"""
+        # 上下键要不要由启动器接管，取决于这个页面是不是 TV 内容页：普通
+        # 网页（面板、系统信息页…）的上下键必须原样递给 Chromium，否则页面
+        # 滚不动（真机现象就是「网页滚不动」，e2e 里 last_action 记成
+        # NAV_DOWN）。判据用 URL，同步可得；不能用「注入标记」，那是异步点上
+        # 的，按键常常比它先到。
+        #
+        # 左右键**不设这道闸**：它们不触发滚动，语义是「焦点移动 / 快进快退」，
+        # 本来就要走页面 API（_ask_page('left'/'right')）——页面不认就什么都不
+        # 做，认了才 seek。真机 8765 直播页的左右是侧栏、不该 seek，那一条由
+        # 长按判定里的 _is_tv_live_page 单独排除，不靠这里拦。若在这里一并拦掉，
+        # 非影视页（例如 e2e 用本地 HTTP 服务器扮演的播放页）按住左右就再也
+        # 快进不了——那不是安全加固，是把功能砍了。
+        if (key in (Qt.Key.Key_Up, Qt.Key.Key_Down)
+                and not self._is_tv_key_page()):
+            self.last_action = Action.PASS.name
+            return False
+        # 方向键实时探测：焦点在输入框内（登录页/表单）→ 聚焦下一/上一表单字段
+        # （登录页按 Down 到密码框）；否则执行原 NAV 动作（卡片导航等）。
+        # 用 runJavaScript 回调分支，替代滞后的 2 秒采样。
+        d2 = {"Key_Up": "up", "Key_Down": "down",
+              "Key_Left": "left", "Key_Right": "right"}[name]
+
+        def _on_nav_probe(res, w=self, k=key, dd=d2, auto=is_auto):
+            print("[key] nav-probe CB:", repr(res), flush=True)
+            try:
+                if res == "DONE":
+                    return  # 页面端已处理（聚焦输入框/字段导航）
+                w.last_action = "NAV_" + dd.upper()
+                if k in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                    # 探针是异步的：回调回来时用户可能早就松手了。
+                    # 只有这个键此刻仍按着才启动长按判定，否则就变成
+                    # 「短按一次 → 永久快进」（真机 2026-11-18 复现）。
+                    held = getattr(w, "_keys_held", None)
+                    still_down = held is None or k in held
+                    if (not auto and still_down and not w.kbd_visible
+                            and not w._is_tv_live_page(w.web.url())):
+                        w._long_press_key = k
+                        w._long_press_timer.start(w._long_press_interval)
+                w._run({"up": Action.NAV_UP, "down": Action.NAV_DOWN,
+                        "left": Action.NAV_LEFT,
+                        "right": Action.NAV_RIGHT}[dd], None)
+            except Exception as e:
+                print("[key] nav-probe EXC:", repr(e), flush=True)
+
+        probe_nav = (
+            "(function(){"
+            "var inputs=[].slice.call(document.querySelectorAll("
+            "'input,textarea,select')).filter(function(e){"
+            "return e.offsetWidth>0 && e.type!=='hidden';});"
+            "var a=document.activeElement;"
+            "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.isContentEditable)){"
+            "var i=inputs.indexOf(a);"
+            "var n=inputs[i+1];"
+            "if(n){try{n.focus({preventScroll:false});}catch(e){}"
+            "try{n.scrollIntoView({block:'center'});}catch(e){}}"
+            "return 'DONE';}"
+            "if(inputs.length>0){"
+            "try{inputs[0].focus({preventScroll:false});}catch(e){}"
+            "try{inputs[0].scrollIntoView({block:'center'});}catch(e){}}"
+            "return 'DONE';}"
+            "return 'NAV';"
+            "})()"
+        )
+        # runJavaScript 的回调不能在 eventFilter（按键处理上下文）里同步发起，
+        # 否则回调丢失。挪到 QTimer.singleShot(0) 的下一轮事件循环执行。
+        def _fire_nav_probe():
+            try:
+                if self.web is not None:
+                    self.web.page().runJavaScript(probe_nav, 0, _on_nav_probe)
+            except RuntimeError:
+                pass
+        QTimer.singleShot(0, _fire_nav_probe)
+
     NAV_FALLBACK_KEYS = (
         Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Left, Qt.Key.Key_Right,
         Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape, Qt.Key.Key_Back,
@@ -5497,6 +5197,7 @@ class MainWindow(QMainWindow):
     )
 
     KEY_DEDUPE_SECONDS = 0.6
+
     # 首页/列表页按住方向键的连移节流（秒）：X 的自动重复间隔只有几十毫秒，
     # 直接用会让「按一下」变成「一路冲到底」（真机 2026-12-04）。
     NAV_REPEAT_MIN = 0.18
@@ -5730,161 +5431,9 @@ class MainWindow(QMainWindow):
     def keyPressEvent(self, ev):
         super().keyPressEvent(ev)
 
-    # ---- 焦点移动（显式，不注入事件；注入会重入过滤器并无限递归）
-    def _home_focus_set(self, idx):
-        """把焦点放到首页第 idx 格，并记住它（退出应用回来时恢复到这里）。"""
-        btns = self.tile_btns
-        if not btns:
-            return
-        idx = max(0, min(len(btns) - 1, int(idx)))
-        self._home_focus_idx = idx
-        btns[idx].setFocus()
 
-    def _restore_home_focus(self):
-        """回首页时的焦点落点：回到上次停留的那一格。
-
-        以前一律 `tile_btns[0].setFocus()`：每退一次应用、每回一次首页，光标都
-        被甩回第一个，"焦点老是往第一个跑"就是这么来的（真机 2026-12-04）。
-        """
-        self._home_focus_set(getattr(self, "_home_focus_idx", 0))
-
-    def _move_focus(self, dx):
-        """左右：按格子坐标找同一排里最近的一个，不再线性扫整页。"""
-        self._move_home(dx, 0)
-
-    def _cell_of(self, btn):
-        try:
-            return (int(btn.property("gx") or 0), int(btn.property("gy") or 0),
-                    max(1, int(btn.property("gw") or 1)),
-                    max(1, int(btn.property("gh") or 1)))
-        except (TypeError, ValueError):
-            return (0, 0, 1, 1)
-
-    def _move_home(self, dx, dy):
-        """首页 5×4 的方向键：按矩形边找最近邻，跳到最后一排再按下才进列表。
-
-        线性下标在 20 格里根本不够用：从第 2 排第 1 列按右，线性会跳到第 1 排
-        第 2 列（往左上跑）。这里按 x/y 距离挑最近的邻居，跨行跨列都顺。
-        """
-        btns = [b for b in getattr(self, "tile_btns", []) if b is not None]
-        if not btns:
-            return
-        fw = self._focus_widget()
-        if fw not in btns:
-            self._home_focus_set(0)
-            return
-        gx, gy, gw, gh = self._cell_of(fw)
-        best, best_score = None, None
-        for b in btns:
-            if b is fw:
-                continue
-            bx, by, bw, bh = self._cell_of(b)
-            if dx > 0:
-                if bx < gx + gw:
-                    continue
-                score = (bx - (gx + gw)) * 1000 + abs(by - gy)
-            elif dx < 0:
-                if bx + bw > gx:
-                    continue
-                score = (gx - (bx + bw)) * 1000 + abs(by - gy)
-            elif dy > 0:
-                if by < gy + gh:
-                    continue
-                score = (by - (gy + gh)) * 1000 + abs(bx - gx)
-            elif dy < 0:
-                if by + bh > gy:
-                    continue
-                score = (gy - (by + bh)) * 1000 + abs(bx - gx)
-            else:
-                return
-            if best_score is None or score < best_score:
-                best, best_score = b, score
-        if best is not None:
-            self._home_focus_idx = btns.index(best)
-            best.setFocus()
-            return
-        if dy > 0:
-            self.show_list()            # 已经是最后一排：再按下 = 全部应用
-        elif dy < 0:
-            self._kbd_open_or_player()  # 已在第一排：上=打开搜索/播放器入口
-
-    def _list_index(self):
-        fw = self._focus_widget()
-        return self.list_btns.index(fw) if fw in self.list_btns else 0
-
-    def _move_list(self, dx, dy):
-        """固定网格 + 分页导航。第一页第一行再按上 = 回首页（不留焦点陷阱）。
-
-        行/列走到头就翻页：最右列再按右 → 下一页同排，最左列再按左 → 上一页
-        同排（真机反馈「左右键不翻页，得先按到末行再按下」太别扭）。
-        """
-        btns = self.list_btns
-        if not btns:
-            return
-        idx = self._list_index()
-        cols = self.list_cols
-        rows = max(1, getattr(self, "list_rows", 1))
-        plan = plan_list_nav(idx, cols, rows, len(btns),
-                             getattr(self, "list_page_idx", 0),
-                             self._list_page_count(), dx, dy)
-        if plan is None:
-            # 第一页第一行再按上：交回桌面（不留焦点陷阱）
-            if dy < 0 and idx // cols == 0 and getattr(self, "list_page_idx", 0) == 0:
-                self.go_back()
-            return
-        if plan[0] == "page":
-            self._turn_list_page(plan[1], row=plan[2])
-            return
-        btns[min(plan[1], len(btns) - 1)].setFocus()
-
-    def _turn_list_page(self, delta, row=None):
-        total = self._list_page_count()
-        new = self.list_page_idx + delta
-        if not (0 <= new < total):
-            return
-        self.list_page_idx = new
-        self._render_list_page(focus=False)
-        if not self.list_btns:
-            return
-        if row is not None:
-            # 左右翻页保持同一排，别把焦点甩到别的行
-            idx = min(row * self.list_cols, len(self.list_btns) - 1)
-        elif delta > 0:
-            idx = 0
-        else:
-            idx = min(len(self.list_btns) - 1,
-                      max(0, (self.list_rows - 1) * self.list_cols))
-        self.list_btns[max(0, idx)].setFocus()
-
-    def show_list(self):
-        self._kbd_close()          # 切页前先收键盘，避免它盖在列表页上
-        # 注意：不能用 currentIndex() == 0 判断「当前是主页」。分辨率热切换会
-        # 重建主页（remove + add），home 在 stack 里的下标就不是 0 了，那样
-        # 从主页按「下」永远进不了「全部应用」页。按控件身份判断才可靠。
-        if self.stack.currentWidget() is self.home:
-            print("[tv] 显示全部应用", flush=True)
-            if getattr(self, "list_page_idx", 0) != 0 and getattr(
-                    self, "_list_catalog", None):
-                self.list_page_idx = 0
-                self._render_list_page(focus=False)
-            self.stack.setCurrentWidget(self.listpage)
-            if self.list_btns:
-                self.list_btns[0].setFocus()
-
-    def activate_focused(self):
-        fw = self._focus_widget()
-        btns = self.list_btns if self.page_name() == "list" else self.tile_btns
-        for i, b in enumerate(btns):
-            if b is fw:
-                if b.property("placeholder"):
-                    # 占位格：告诉用户去面板加，绝不能「顺手」打开第 0 个应用
-                    self._home_add_hint()
-                    return
-                # 主页卡片只显示前 N 个，真实的清单下标存在 app_index 上
-                self.open_app(int(b.property("app_index") or 0))
-                return
-        if btns:
-            self.open_app(int(btns[0].property("app_index") or 0))
+class NativeAppMixin:
+    """原生应用启动/退出/幕布/后端依赖与返回键栈。"""
 
     # ---- 页面切换
     NAS_CK_TTL = 900          # 15 分钟主动续一次
@@ -6027,9 +5576,6 @@ class MainWindow(QMainWindow):
             self._native_scan.start()      # 兜底扫描：编码不支持的视频交给 mpv
         except (AttributeError, RuntimeError):
             pass
-        # 审计 #5：注入只走 _app_focus（loadFinished）这一条路。
-        # 此前这里还挂了一个 _inject_once，同一页面被注入两次，
-        # TV_INJECT_JS 无防重入守卫时会装两套 keydown 监听与两条 seek 定时器。
 
     def _load_when_backend_ready(self, url, port, name="", deadline=None):
         """本地后端还没监听时先别 load，等它起来再加载。
@@ -6341,7 +5887,7 @@ class MainWindow(QMainWindow):
     def _music_watchdog_arm(self, cmd, retry=False):
         """给「语音播放音乐」上表：20 秒还没开播就杀掉重开一次。
 
-        音乐tv 不在本仓库（/usr/local/apps/@appcenter/fn-music-tv），它内部
+        音乐tv 已并入本仓库（随包部署在 /usr/local/bin/fnos-tv-music），它内部
         find_track/prepare 卡在哪个 HTTP 请求上没法从这边根治，只能在桌面这侧
         兜底：宁可重开一次，也不要留一个吃了指令却永远不出声的实例。
         """
@@ -6536,6 +6082,7 @@ class MainWindow(QMainWindow):
             return
         self.exit_confirming = False
         self._exit_confirm_show()
+
     def _web_back_stays_in_app(self):
         """网页历史里的上一页是否仍属于当前应用（同一 scheme/host/port）。"""
         try:
@@ -6744,7 +6291,6 @@ class MainWindow(QMainWindow):
             rc, out = _user_systemctl("stop", unit)
             print("[tv] 回收后端 %s rc=%d %s" % (unit, rc, out[:120]), flush=True)
 
-
     def _backend_idle_tick(self):
         """定时器：首页停留超过阈值就回收后端。"""
         try:
@@ -6759,6 +6305,16 @@ class MainWindow(QMainWindow):
                 self._stop_backends()
         except Exception:
             pass
+
+    def _exit_confirm_cancel(self):
+        """取消退出确认，隐藏提示。"""
+        self._exit_confirm_timer.stop()
+        self.exit_confirming = False
+        self.exit_hint.hide()
+
+
+class ScreenVolumeMixin:
+    """屏幕休眠与音量 OSD/热键。"""
 
     # ------------------------------------------------------ 屏幕休眠
     def _screen_media_playing(self):
@@ -6962,11 +6518,158 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _exit_confirm_cancel(self):
-        """取消退出确认，隐藏提示。"""
-        self._exit_confirm_timer.stop()
-        self.exit_confirming = False
-        self.exit_hint.hide()
+    # ---------------- 音量：唯一实现在 tv_volume.py ----------------
+    # 这里只留「怎么显示、什么时候自愈」这类启动器本地的事；pactl 的读/写/夹取/
+    # 持久化全部在 tv_volume 里，直播进程和原生播放器 import 的是同一份代码。
+    #
+    # 为什么音量键要在启动器里做**会话级全局抓取**（见 _volume_hotkeys_start）：
+    # 音量是系统动作，不归属任何页面。以前它靠「谁前台谁处理」，于是每加一个
+    # 全屏进程（直播、影视TV 原生播放、光鸭/红果这类第三方应用）就掉一次。
+    # 启动器是整个会话里唯一常驻的进程，由它独占这三个键，前台是谁都不影响。
+    def _get_volume_pct(self):
+        """当前默认输出设备的音量百分比（读不到按 0 处理，供旧调用点使用）。"""
+        value = tv_volume.pct()
+        return 0 if value is None else value
+
+    def _show_volume_osd(self, level: int):
+        """屏幕中央显示音量 OSD，2 秒后自动消失。"""
+        self._volume_osd.flash(f"音量: {level}%", 2000)
+
+    def _volume_persist_path(self):
+        return tv_volume.persist_path()
+
+    def _volume_save(self, level: int):
+        tv_volume.save(level)
+
+    def _volume_restore(self):
+        """启动时恢复上次保存的系统音量。"""
+        level = tv_volume.restore()
+        if level is not None:
+            print(f"[tv] volume restored -> {level}%", flush=True)
+
+    def _volume_recover_async(self):
+        """音频服务无响应时后台自愈，绝不阻塞 Qt 主线程。
+
+        原来这里同步 pkill -9 pulseaudio + sleep 0.5 + 拉起 + sleep 1.5，
+        一次按键能把整个界面冻 2 秒以上；音量键自动重复时会连续冻。
+        """
+        if getattr(self, "_audio_recovering", False):
+            return
+        self._audio_recovering = True
+
+        def work():
+            try:
+                restart_audio_server()
+                ensure_audio()
+            except Exception as exc:      # noqa: BLE001
+                print("[tv] 音频自愈失败：%r" % (exc,), flush=True)
+            finally:
+                self._audio_recovering = False
+
+        threading.Thread(target=work, name="audio-recover", daemon=True).start()
+
+    def _volume_step(self, delta):
+        """加/减 delta 个百分点，返回新值；失败返回 None。
+
+        失败时把「重启音频服务」丢到后台线程，本函数立即返回，
+        主线程只负责显示 OSD。
+        """
+        new = tv_volume.step(delta)
+        if new is None and not tv_volume.available():
+            self._volume_recover_async()
+        return new
+
+    def _volume_apply(self, delta, label):
+        level = self._volume_step(delta)
+        if level is None:
+            self._volume_osd.flash("音量不可用", 1500)
+            print("[tv] %s 失败（音频服务无响应）" % label, flush=True)
+            return
+        # 保留原来的日志格式：取证时用 grep VOLUME 一条就能看出「按键有没有到」。
+        print(f"[tv] {label} -> {level}%", flush=True)
+        self._show_volume_osd(level)
+        # tv_volume.step 在静音时会先解除静音，角标要跟着灭
+        self._mute_badge.follow()
+
+    def _volume_up(self):
+        """调大音量（遥控器音量+键）。"""
+        self._volume_apply(tv_volume.STEP, "VOLUME_UP")
+
+    def _volume_down(self):
+        """调小音量（遥控器音量-键）。"""
+        self._volume_apply(-tv_volume.STEP, "VOLUME_DOWN")
+
+    def _volume_mute_toggle(self):
+        """静音开/关。"""
+        state = tv_volume.toggle_mute()
+        if state is None:
+            self._volume_osd.flash("音量不可用", 1500)
+            return
+        print("[tv] VOLUME_MUTE -> %s" % ("muted" if state else "unmuted"),
+              flush=True)
+        # 角标是「现在是什么状态」，flash 是「刚才按了什么」，两级信息分开。
+        # 静音时不再闪中央提示：角标本身就在屏幕上，同一句话同时出现两处
+        # 只会显得界面在刷两层。取消静音要闪一下 —— 角标消失不如一句话明确。
+        if state:
+            self._mute_badge.set_state(True)
+        else:
+            self._volume_osd.flash("取消静音", 1200)
+            self._mute_badge.set_state(False)
+
+    # ---- 会话级音量键：启动器独占，前台是谁都收得到 ----
+    def _volume_hotkeys_start(self):
+        """在 X root 上抓三个音量键，并起一个 120ms 的取事件定时器。
+
+        先 _volume_restore() 再抓键：恢复音量会写一次 pactl，和按键无关，顺序
+        只是为了日志好读（先看到 "volume restored"，再看到 "hotkeys grabbed"）。
+
+        抓不到（典型：别的程序已经占了这几个键）不是错误 —— 直播和原生播放器
+        各自的处理还在，退回「谁前台谁处理」。但一定要打日志，否则以后又变成
+        「按了没反应，谁也不知道为什么」。
+        """
+        self._volume_hotkeys = tv_volume.Hotkeys()
+        ok = self._volume_hotkeys.grab()
+        if ok:
+            print("[tv] 音量键已全局抓取（前台是什么应用都生效）: %s"
+                  % sorted(self._volume_hotkeys.keycodes().values()), flush=True)
+        else:
+            print("[tv] 音量键全局抓取失败，退回「各进程自行处理」", flush=True)
+        self._volume_hotkey_timer = QTimer(self)
+        self._volume_hotkey_timer.setInterval(120)
+        self._volume_hotkey_timer.timeout.connect(self._volume_hotkey_poll)
+        self._volume_hotkey_timer.start()
+
+    def _volume_hotkey_poll(self):
+        """把抓到的按键翻译成动作。全局抓取成功时，这是音量键**唯一**的入口。
+
+        审计 2026-11-24：一次轮询里把同方向按键合并成一次 pactl 调用。
+        遥控器长按自动重复时，原来 10 个事件会 spawn 20 个 pactl 子进程，
+        每个还可能等 5 秒超时；合并后每 120ms 最多一次。
+        """
+        hotkeys = getattr(self, "_volume_hotkeys", None)
+        if hotkeys is None:
+            return
+        ups = downs = mutes = backs = 0
+        for action in hotkeys.poll():
+            if action == "VOLUME_UP":
+                ups += 1
+            elif action == "VOLUME_DOWN":
+                downs += 1
+            elif action == "VOLUME_MUTE":
+                mutes += 1
+            elif action == "PLAYER_BACK":
+                backs += 1
+        if backs:
+            self._player_back_pressed()
+        if mutes:
+            self._volume_mute_toggle()
+        delta = tv_volume.STEP * (ups - downs)
+        if delta:
+            self._volume_apply(delta, "VOLUME_UP" if delta > 0 else "VOLUME_DOWN")
+
+
+class WebRuntimeMixin:
+    """WebEngine 页面生命周期、焦点/缩放/虚拟键盘与配置热更新。"""
 
     def _blank_web(self):
         if self.web is not None and self.page_name() != "web":
@@ -7120,155 +6823,6 @@ class MainWindow(QMainWindow):
             self.showNormal()
         else:
             self.showFullScreen()
-
-    # ---------------- 音量：唯一实现在 tv_volume.py ----------------
-    # 这里只留「怎么显示、什么时候自愈」这类启动器本地的事；pactl 的读/写/夹取/
-    # 持久化全部在 tv_volume 里，直播进程和原生播放器 import 的是同一份代码。
-    #
-    # 为什么音量键要在启动器里做**会话级全局抓取**（见 _volume_hotkeys_start）：
-    # 音量是系统动作，不归属任何页面。以前它靠「谁前台谁处理」，于是每加一个
-    # 全屏进程（直播、影视TV 原生播放、光鸭/红果这类第三方应用）就掉一次。
-    # 启动器是整个会话里唯一常驻的进程，由它独占这三个键，前台是谁都不影响。
-    def _get_volume_pct(self):
-        """当前默认输出设备的音量百分比（读不到按 0 处理，供旧调用点使用）。"""
-        value = tv_volume.pct()
-        return 0 if value is None else value
-
-    def _show_volume_osd(self, level: int):
-        """屏幕中央显示音量 OSD，2 秒后自动消失。"""
-        self._volume_osd.flash(f"音量: {level}%", 2000)
-
-    def _volume_persist_path(self):
-        return tv_volume.persist_path()
-
-    def _volume_save(self, level: int):
-        tv_volume.save(level)
-
-    def _volume_restore(self):
-        """启动时恢复上次保存的系统音量。"""
-        level = tv_volume.restore()
-        if level is not None:
-            print(f"[tv] volume restored -> {level}%", flush=True)
-
-    def _volume_recover_async(self):
-        """音频服务无响应时后台自愈，绝不阻塞 Qt 主线程。
-
-        原来这里同步 pkill -9 pulseaudio + sleep 0.5 + 拉起 + sleep 1.5，
-        一次按键能把整个界面冻 2 秒以上；音量键自动重复时会连续冻。
-        """
-        if getattr(self, "_audio_recovering", False):
-            return
-        self._audio_recovering = True
-
-        def work():
-            try:
-                restart_audio_server()
-                ensure_audio()
-            except Exception as exc:      # noqa: BLE001
-                print("[tv] 音频自愈失败：%r" % (exc,), flush=True)
-            finally:
-                self._audio_recovering = False
-
-        threading.Thread(target=work, name="audio-recover", daemon=True).start()
-
-    def _volume_step(self, delta):
-        """加/减 delta 个百分点，返回新值；失败返回 None。
-
-        失败时把「重启音频服务」丢到后台线程，本函数立即返回，
-        主线程只负责显示 OSD。
-        """
-        new = tv_volume.step(delta)
-        if new is None and not tv_volume.available():
-            self._volume_recover_async()
-        return new
-
-    def _volume_apply(self, delta, label):
-        level = self._volume_step(delta)
-        if level is None:
-            self._volume_osd.flash("音量不可用", 1500)
-            print("[tv] %s 失败（音频服务无响应）" % label, flush=True)
-            return
-        # 保留原来的日志格式：取证时用 grep VOLUME 一条就能看出「按键有没有到」。
-        print(f"[tv] {label} -> {level}%", flush=True)
-        self._show_volume_osd(level)
-        # tv_volume.step 在静音时会先解除静音，角标要跟着灭
-        self._mute_badge.follow()
-
-    def _volume_up(self):
-        """调大音量（遥控器音量+键）。"""
-        self._volume_apply(tv_volume.STEP, "VOLUME_UP")
-
-    def _volume_down(self):
-        """调小音量（遥控器音量-键）。"""
-        self._volume_apply(-tv_volume.STEP, "VOLUME_DOWN")
-
-    def _volume_mute_toggle(self):
-        """静音开/关。"""
-        state = tv_volume.toggle_mute()
-        if state is None:
-            self._volume_osd.flash("音量不可用", 1500)
-            return
-        print("[tv] VOLUME_MUTE -> %s" % ("muted" if state else "unmuted"),
-              flush=True)
-        # 角标是「现在是什么状态」，flash 是「刚才按了什么」，两级信息分开。
-        # 静音时不再闪中央提示：角标本身就在屏幕上，同一句话同时出现两处
-        # 只会显得界面在刷两层。取消静音要闪一下 —— 角标消失不如一句话明确。
-        if state:
-            self._mute_badge.set_state(True)
-        else:
-            self._volume_osd.flash("取消静音", 1200)
-            self._mute_badge.set_state(False)
-
-    # ---- 会话级音量键：启动器独占，前台是谁都收得到 ----
-    def _volume_hotkeys_start(self):
-        """在 X root 上抓三个音量键，并起一个 120ms 的取事件定时器。
-
-        先 _volume_restore() 再抓键：恢复音量会写一次 pactl，和按键无关，顺序
-        只是为了日志好读（先看到 "volume restored"，再看到 "hotkeys grabbed"）。
-
-        抓不到（典型：别的程序已经占了这几个键）不是错误 —— 直播和原生播放器
-        各自的处理还在，退回「谁前台谁处理」。但一定要打日志，否则以后又变成
-        「按了没反应，谁也不知道为什么」。
-        """
-        self._volume_hotkeys = tv_volume.Hotkeys()
-        ok = self._volume_hotkeys.grab()
-        if ok:
-            print("[tv] 音量键已全局抓取（前台是什么应用都生效）: %s"
-                  % sorted(self._volume_hotkeys.keycodes().values()), flush=True)
-        else:
-            print("[tv] 音量键全局抓取失败，退回「各进程自行处理」", flush=True)
-        self._volume_hotkey_timer = QTimer(self)
-        self._volume_hotkey_timer.setInterval(120)
-        self._volume_hotkey_timer.timeout.connect(self._volume_hotkey_poll)
-        self._volume_hotkey_timer.start()
-
-    def _volume_hotkey_poll(self):
-        """把抓到的按键翻译成动作。全局抓取成功时，这是音量键**唯一**的入口。
-
-        审计 2026-11-24：一次轮询里把同方向按键合并成一次 pactl 调用。
-        遥控器长按自动重复时，原来 10 个事件会 spawn 20 个 pactl 子进程，
-        每个还可能等 5 秒超时；合并后每 120ms 最多一次。
-        """
-        hotkeys = getattr(self, "_volume_hotkeys", None)
-        if hotkeys is None:
-            return
-        ups = downs = mutes = backs = 0
-        for action in hotkeys.poll():
-            if action == "VOLUME_UP":
-                ups += 1
-            elif action == "VOLUME_DOWN":
-                downs += 1
-            elif action == "VOLUME_MUTE":
-                mutes += 1
-            elif action == "PLAYER_BACK":
-                backs += 1
-        if backs:
-            self._player_back_pressed()
-        if mutes:
-            self._volume_mute_toggle()
-        delta = tv_volume.STEP * (ups - downs)
-        if delta:
-            self._volume_apply(delta, "VOLUME_UP" if delta > 0 else "VOLUME_DOWN")
 
     def _grab_player_back(self, on):
         """原生播放期间独占遥控器返回键。
@@ -7632,7 +7186,6 @@ class MainWindow(QMainWindow):
     def _on_active_tag(self, res):
         self.web_active_tag = res if isinstance(res, str) else ""
 
-
     def _web_surface_hide(self):
         """把 QtWebEngine 的独立合成窗口 unmapping 掉，不让它遮住首页。"""
         self._web_surface_map(False)
@@ -7849,6 +7402,116 @@ class MainWindow(QMainWindow):
         expr = "sp.set.call(a, cur.slice(0, -1));"
         self.web.page().runJavaScript(self._active_field_js(expr), 0, lambda r: None)
 
+    # ---- 窗口尺寸变化：键盘开着时重算几何（分辨率热切换）
+    # ---- Kiosk focus keeper: X focus stolen by Chromium compositor window
+    # makes remote keys bypass Qt eventFilter (typing works, arrows die).
+    # Check every 3s; activate main window if X focus moved away.
+    def _kiosk_focus_tick(self):
+        # 前台在交接（拉起/退出原生应用）或应用正持有前台时，绝不抢焦点：
+        # 以前这里只比窗口名，名字取不到就等于什么都没做，纯属侥幸；改成 lower()
+        # 之后 windowactivate 真的会把桌面拉到应用上面去。
+        try:
+            if getattr(self, "_native_proc", None) is not None:
+                return
+            if self._curtain_timer.isActive():
+                return
+            if time.monotonic() < getattr(self, "_input_guard_until", 0.0):
+                return
+            if self.isActiveWindow():
+                return
+        except (RuntimeError, AttributeError):
+            pass
+        try:
+            wid = hex(self.winId())
+            out = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True, timeout=2)
+            active = out.stdout.strip()
+            out2 = subprocess.run(["xdotool", "getwindowname", wid], capture_output=True, text=True, timeout=2)
+            mine = out2.stdout.strip()
+            if active and mine and active != mine:
+                subprocess.run(["xdotool", "windowactivate", wid], capture_output=True, timeout=2)
+        except Exception:
+            pass
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self.kbd_visible:
+            self._kbd_layout()
+        # 分辨率热切换：尺寸变化超过 5% 就按新尺寸重建（背景/卡片/列表全部重算）。
+        # 卡片尺寸只由屏幕宽高乘固定比例得到，重建只是保证背景 cover 与列表换行正确。
+        if not hasattr(self, "_last_geo_wh"):
+            self._last_geo_wh = (self.width(), self.height())
+        w0, h0 = self._last_geo_wh
+        if (abs(self.width() - w0) > max(w0, self.width()) * 0.05 or
+                abs(self.height() - h0) > max(h0, self.height()) * 0.05):
+            self._last_geo_wh = (self.width(), self.height())
+            QTimer.singleShot(600, self._rebuild_pages_for_new_size)
+
+    def _apply_conf_live(self):
+        """应用清单变更后就地更新首页 5 张卡片（不换控件，避免不重绘）。"""
+        conf = load_conf()
+        nas = detect_nas_url(conf["nas_url"])
+        self._home_conf = conf
+        self._home_nas = nas
+        live_catalog = filter_available(conf["apps"])
+        old_catalog = getattr(self, "catalog", [])
+        self.catalog = live_catalog
+        self._sync_plugin_host(live_catalog)
+        self.urls = [_app_entry_url(a, nas) for a in live_catalog]
+        # 20 格版式里加一个应用就可能挪动整排、插件还会改自己的格子数——没有
+        # 「就地改属性」这回事，一律重建（首页在屏幕上时走 _swap_home，不闪）。
+        was_list = self.stack.currentWidget() is self.listpage
+        if was_list:
+            old_home = getattr(self, "home", None)
+            self._build_home(conf, nas)
+            if old_home is not None and old_home is not self.home:
+                self.stack.removeWidget(old_home)
+                old_home.deleteLater()
+        else:
+            self._swap_home(conf, nas)
+        old_list = getattr(self, "listpage", None)
+        self._build_listpage(conf)
+        if old_list is not None and old_list is not self.listpage:
+            self.stack.removeWidget(old_list)
+            old_list.deleteLater()
+        if was_list:
+            self.stack.setCurrentWidget(self.listpage)
+            if self.list_btns:
+                self.list_btns[0].setFocus()
+            self._force_full_repaint("列表页重建")
+        del old_catalog
+
+
+class VoiceControlMixin:
+    """语音识别/唤醒/朗读、音乐联动与手机遥控控制口。"""
+
+    def _voice_key_poll(self):
+        """把内核读到的语音键翻译成一次语音切换。
+
+        第一次轮询时打一行日志说明接管结果：成功列出设备，失败给出具体错误。
+        原来语音链路全程静默，用户按了没反应时根本无从查起 —— 这次把
+        「有没有接管到设备」和「每次按了几次」都写进日志。
+        """
+        watcher = getattr(self, "_voice_key_watcher", None)
+        if watcher is None:
+            return
+        if not self._voice_key_logged:
+            # 设备扫描是后台线程做的，第一次轮询时可能还没扫完 —— 只有拿到
+            # 确定结果（有设备 或 明确的打开错误）才落日志，否则下一次再看。
+            # 之前写成「第一次就置位」，线程稍慢一点就什么都不打，又变成
+            # 「按了没反应、日志里也没有」。
+            devs = watcher.devices()
+            if devs:
+                self._voice_key_logged = True
+                print("[tv] 遥控器语音键已接管：%s" % ", ".join(
+                    "%s(%s)" % (os.path.basename(p), n) for p, n in devs), flush=True)
+            elif watcher.last_error:
+                self._voice_key_logged = True
+                print("[tv] 遥控器语音键读不到设备：%s（检查 60-fnos-tv-remote.rules）"
+                      % watcher.last_error, flush=True)
+        for _ in watcher.poll():
+            print("[voice] 遥控器语音键 -> 切换语音", flush=True)
+            self._voice_toggle()
+
     # ---- 语音输入
     def _voice_show(self, title, detail="", hint="", tone="listen", level=None):
         if self._voice_overlay is None:
@@ -7924,7 +7587,6 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_voice_units_ok", True):
             return
         _user_systemctl("stop", "fntv-voice@wake.service", timeout=5)
-
 
     def _asr_launch(self):
         """起常驻识别服务：交给 fntv-voice@asr 单元（--parent 0，随会话走）。
@@ -8120,8 +7782,36 @@ class MainWindow(QMainWindow):
             print("[tv] 激活窗口 %s 失败：%r" % (wid, exc), flush=True)
             return False
 
+    _CTL_ACTION_GROUPS = {
+        "state": "state",
+        "pet_state": "state",
+        "pet_wear": "state",
+        "plugin_state": "state",
+        "voice_service": "voice",
+        "wake": "voice",
+        "voice": "voice",
+        "voice_text": "voice",
+        "voice_begin": "voice",
+        "voice_end": "voice",
+        "voice_error": "voice",
+        "speak": "media",
+        "volume": "media",
+        "audio_apply": "media",
+        "pointer_mode": "media",
+        "home": "ui",
+        "open": "ui",
+    }
+
     def _ctl_apply(self, req):
+        """手机遥控控制口：按动作名分到对应业务域处理函数。"""
         t = str(req.get("t") or "")
+        group = self._CTL_ACTION_GROUPS.get(t)
+        if group is None:
+            return {"ok": False, "error": "unknown_type", "t": t}
+        return getattr(self, "_ctl_actions_" + group)(req, t)
+
+    def _ctl_actions_state(self, req, t):
+        """状态/自检类：桌面与子服务状态、宠物姿态与挂件、插件磁贴。"""
         if t == "state":
             # native 以前读的是 self._native_proc —— 这个属性根本不存在，于是
             # 一直在播也报 false，排查语音问题时被这个假信号带偏过。
@@ -8132,51 +7822,6 @@ class MainWindow(QMainWindow):
                     # 能看出「唤醒词服务是不是已经熔断了」，而不是只看到没反应。
                     "wake": self._svc_state("wake"),
                     "asr": self._svc_state("asr")}
-        if t == "voice_service":
-            # 面板保存语音配置后调一次：清熔断、按新配置重启两个子服务。
-            which = str(req.get("which") or "all")
-            if which not in ("all", "wake", "asr"):
-                return {"ok": False, "error": "which 只能是 all/wake/asr"}
-            QTimer.singleShot(0, lambda w=which: self._svc_restart(w))
-            return {"ok": True, "t": "voice_service", "which": which}
-        if t == "wake":
-            # 远程代理在注入按键/指针前先拉亮 DPMS；这里补一次强制重绘，
-            # 因为「现实已亮」会让普通 _screen_apply 的幂等判断直接返回。
-            QTimer.singleShot(0, lambda: self._screen_wake(
-                "远程输入", force=bool(req.get("force"))))
-            return {"ok": True, "t": "wake"}
-        if t == "home":
-            # 必须延后执行：_exit_app_to_home() 会重建窗口/收 Chromium 管线，
-            # 期间事件循环被嵌套处理，这条 QLocalSocket 会被判成断连，回包写
-            # 不出去（真机日志：waitForBytesWritten() in UnconnectedState）。
-            # 先把 "ok" 发走，动作交给下一轮事件循环。
-            QTimer.singleShot(0, self._ctl_home_now)
-            return {"ok": True, "t": "home"}
-        if t == "voice":
-            # 和首页「语音」磁贴、原生应用 F8 走同一套：录音/识别/分发只有一份实现
-            self._voice_active_name = self._active_window_name()
-            self._voice_start(force_command=True)
-            return {"ok": True, "t": "voice"}
-        if t == "speak":
-            # 面板「回答语音」卡片的试听：让电视念一句指定文本。
-            # 只发声，不录音、不改浮层状态；合成放到线程里，别堵住控制口。
-            text = " ".join(str(req.get("text") or "").split())[:120]
-            if not text:
-                return {"ok": False, "error": "text 为空"}
-
-            def _preview():
-                try:
-                    engine = _load_app_module("tts_engine")
-                    if engine is None:
-                        print("[tts] 试听失败：tts_engine 没找到", flush=True)
-                        return
-                    engine.speak(text, app_name="fnos-tv-tts-preview")
-                except Exception as exc:  # noqa: BLE001
-                    print("[tts] 试听异常：%r" % (exc,), flush=True)
-
-            print("[tts] 面板试听：%s" % text[:40], flush=True)
-            threading.Thread(target=_preview, daemon=True).start()
-            return {"ok": True, "t": "speak", "text": text}
         if t == "pet_state":
             # 自检用：把宠物直接钉在某个姿态（stand/sit/sleep），方便截图核对
             # 关节接缝与落地位，不必等插件自己算。
@@ -8244,6 +7889,27 @@ class MainWindow(QMainWindow):
             return {"ok": True, "t": "plugin_state",
                     "workers": sorted(getattr(th0, "workers", {}) or {}),
                     "tiles": tiles}
+
+    def _ctl_actions_voice(self, req, t):
+        """语音链路：服务重启、唤醒、开始/结束识别、文本注入与错误兜底。"""
+        if t == "voice_service":
+            # 面板保存语音配置后调一次：清熔断、按新配置重启两个子服务。
+            which = str(req.get("which") or "all")
+            if which not in ("all", "wake", "asr"):
+                return {"ok": False, "error": "which 只能是 all/wake/asr"}
+            QTimer.singleShot(0, lambda w=which: self._svc_restart(w))
+            return {"ok": True, "t": "voice_service", "which": which}
+        if t == "wake":
+            # 远程代理在注入按键/指针前先拉亮 DPMS；这里补一次强制重绘，
+            # 因为「现实已亮」会让普通 _screen_apply 的幂等判断直接返回。
+            QTimer.singleShot(0, lambda: self._screen_wake(
+                "远程输入", force=bool(req.get("force"))))
+            return {"ok": True, "t": "wake"}
+        if t == "voice":
+            # 和首页「语音」磁贴、原生应用 F8 走同一套：录音/识别/分发只有一份实现
+            self._voice_active_name = self._active_window_name()
+            self._voice_start(force_command=True)
+            return {"ok": True, "t": "voice"}
         if t == "voice_text":
             # 自检/验收用：把一段文本当成识别结果灌进来，后面走的是同一条
             # 分发链路（声明匹配 → 意图 → 落地），不碰麦克风。
@@ -8292,34 +7958,28 @@ class MainWindow(QMainWindow):
             self._voice_show(hint, "再按一次说一遍", "按任意键关闭", "error")
             self._voice_hide.start(2400)
             return {"ok": True, "t": "voice_error", "error": err}
-        if t == "voice_text":
-            # 手机录的音已经识别成文字，直接进执行分支。TV 上没有麦克风，
-            # 录音端在手机；识别/意图/执行仍复用这一套。
-            text = " ".join(str(req.get("text") or "").split())
-            if not text:
-                return {"ok": False, "error": "bad_text"}
-            # 执行会重建窗口或启进程，别在 ctl 回调里做，交给下一轮事件循环
-            self._screen_wake("语音")
-            self._voice_watchdog_stop()
-            QTimer.singleShot(0, lambda: self._voice_command(text))
-            return {"ok": True, "t": "voice_text", "text": text}
+
+    def _ctl_actions_media(self, req, t):
+        """媒体与外设：TTS 试听、音量、音频输出重载、触控板模式。"""
         if t == "speak":
-            # 同上（另一套控制口）：面板试听只发声，不碰语音状态
+            # 面板「回答语音」卡片的试听：让电视念一句指定文本。
+            # 只发声，不录音、不改浮层状态；合成放到线程里，别堵住控制口。
             text = " ".join(str(req.get("text") or "").split())[:120]
             if not text:
                 return {"ok": False, "error": "text 为空"}
 
-            def _preview2():
+            def _preview():
                 try:
                     engine = _load_app_module("tts_engine")
                     if engine is None:
+                        print("[tts] 试听失败：tts_engine 没找到", flush=True)
                         return
                     engine.speak(text, app_name="fnos-tv-tts-preview")
                 except Exception as exc:  # noqa: BLE001
                     print("[tts] 试听异常：%r" % (exc,), flush=True)
 
             print("[tts] 面板试听：%s" % text[:40], flush=True)
-            threading.Thread(target=_preview2, daemon=True).start()
+            threading.Thread(target=_preview, daemon=True).start()
             return {"ok": True, "t": "speak", "text": text}
         if t == "volume":
             v = str(req.get("v") or "up").lower()
@@ -8337,6 +7997,15 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             return {"ok": True, "t": "volume", "v": v, "level": level}
+        if t == "audio_apply":
+            # 面板改了音频输出（手动指定/恢复自动）后叫一次：重新按配置挑
+            # 设备、搬走正在播的流、补音量。面板自己只是写了配置 + 设了默认
+            # 输出，真正的复核在桌面这一侧，两边共用同一份 audio.json。
+            hook = getattr(self, "_audio_apply_hook", None)
+            if hook is None:
+                return {"ok": False, "error": "音频控制还没就绪"}
+            QTimer.singleShot(0, lambda: hook("面板音频输出设置"))
+            return {"ok": True, "t": "audio_apply"}
         if t == "pointer_mode":
             # 触控板模式必须停掉 unclutter：手停两秒光标就被收走，用户看到的是
             # 「划了没反应」。退回按键模式后再隔 30 秒拉起来。
@@ -8347,6 +8016,16 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(30000, lambda: set_unclutter(True))
             return {"ok": True, "t": "pointer_mode", "mode": "pad" if on else "key",
                     "unclutter": bool(not on)}
+
+    def _ctl_actions_ui(self, req, t):
+        """桌面与应用：回首页、按名字打开应用（原生应用已有窗口则激活）。"""
+        if t == "home":
+            # 必须延后执行：_exit_app_to_home() 会重建窗口/收 Chromium 管线，
+            # 期间事件循环被嵌套处理，这条 QLocalSocket 会被判成断连，回包写
+            # 不出去（真机日志：waitForBytesWritten() in UnconnectedState）。
+            # 先把 "ok" 发走，动作交给下一轮事件循环。
+            QTimer.singleShot(0, self._ctl_home_now)
+            return {"ok": True, "t": "home"}
         if t == "open":
             name = str(req.get("name") or "").strip()
             if not name:
@@ -8369,7 +8048,6 @@ class MainWindow(QMainWindow):
             # 循环会把这条 QLocalSocket 判成断连，回包写不出去。先回包再动作。
             QTimer.singleShot(0, lambda i=idx: self.open_app(i))
             return {"ok": True, "t": "open", "name": name, "idx": idx}
-        return {"ok": False, "error": "unknown_type", "t": t}
 
     def _kill_tree(self, pid, sig=signal.SIGTERM):
         """杀一棵进程树（自底向上）。
@@ -8993,6 +8671,13 @@ class MainWindow(QMainWindow):
         proc.deleteLater()
 
     def _voice_ai_finished(self, *_args):
+        # proc 必须在一进门就取出来。原来只在收尾那行写
+        # `proc, self._voice_ai_proc = self._voice_ai_proc, None`，Python 因此把
+        # proc 判定成整个函数的局部变量，上面「没交出结果」的 print 里引用它就抛
+        # UnboundLocalError；而这跑在 Qt 槽里，异常直接把整个桌面 abort 掉
+        # （2026-12-15 真机：识别出「.」→ 解析不出动作 → 交 AI → 子进程空输出 →
+        # 桌面重启，用户看到的就是「唤醒完说什么都没反应」）。
+        proc = self._voice_ai_proc
         # finished 可能先于最后一次 readyReadStandardOutput 派发。子进程答得快
         # （deepseek-flash 一秒就回）时这个竞态很容易撞上：回答明明已经写进管道，
         # 这里不补读一次就当成了空输出，屏幕上只剩「没听懂」。真机 21:0x 那次
@@ -9016,7 +8701,7 @@ class MainWindow(QMainWindow):
                   flush=True)
         self._voice_ai_buf = ""
         self._voice_ai_err = ""
-        proc, self._voice_ai_proc = self._voice_ai_proc, None
+        self._voice_ai_proc = None
         if proc is not None:
             proc.deleteLater()
         meta = data.get("meta") or {}
@@ -10270,86 +9955,9 @@ class MainWindow(QMainWindow):
         if self.kbd_visible:
             self.kbd.setFocus()
 
-    # ---- 窗口尺寸变化：键盘开着时重算几何（分辨率热切换）
-    # ---- Kiosk focus keeper: X focus stolen by Chromium compositor window
-    # makes remote keys bypass Qt eventFilter (typing works, arrows die).
-    # Check every 3s; activate main window if X focus moved away.
-    def _kiosk_focus_tick(self):
-        # 前台在交接（拉起/退出原生应用）或应用正持有前台时，绝不抢焦点：
-        # 以前这里只比窗口名，名字取不到就等于什么都没做，纯属侥幸；改成 lower()
-        # 之后 windowactivate 真的会把桌面拉到应用上面去。
-        try:
-            if getattr(self, "_native_proc", None) is not None:
-                return
-            if self._curtain_timer.isActive():
-                return
-            if time.monotonic() < getattr(self, "_input_guard_until", 0.0):
-                return
-            if self.isActiveWindow():
-                return
-        except (RuntimeError, AttributeError):
-            pass
-        try:
-            wid = hex(self.winId())
-            out = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True, timeout=2)
-            active = out.stdout.strip()
-            out2 = subprocess.run(["xdotool", "getwindowname", wid], capture_output=True, text=True, timeout=2)
-            mine = out2.stdout.strip()
-            if active and mine and active != mine:
-                subprocess.run(["xdotool", "windowactivate", wid], capture_output=True, timeout=2)
-        except Exception:
-            pass
 
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        if self.kbd_visible:
-            self._kbd_layout()
-        # 分辨率热切换：尺寸变化超过 5% 就按新尺寸重建（背景/卡片/列表全部重算）。
-        # 卡片尺寸只由屏幕宽高乘固定比例得到，重建只是保证背景 cover 与列表换行正确。
-        if not hasattr(self, "_last_geo_wh"):
-            self._last_geo_wh = (self.width(), self.height())
-        w0, h0 = self._last_geo_wh
-        if (abs(self.width() - w0) > max(w0, self.width()) * 0.05 or
-                abs(self.height() - h0) > max(h0, self.height()) * 0.05):
-            self._last_geo_wh = (self.width(), self.height())
-            QTimer.singleShot(600, self._rebuild_pages_for_new_size)
-
-    def _apply_conf_live(self):
-        """应用清单变更后就地更新首页 5 张卡片（不换控件，避免不重绘）。"""
-        conf = load_conf()
-        nas = detect_nas_url(conf["nas_url"])
-        self._home_conf = conf
-        self._home_nas = nas
-        live_catalog = filter_available(conf["apps"])
-        old_catalog = getattr(self, "catalog", [])
-        self.catalog = live_catalog
-        self._sync_plugin_host(live_catalog)
-        self.urls = [_app_entry_url(a, nas) for a in live_catalog]
-        # 20 格版式里加一个应用就可能挪动整排、插件还会改自己的格子数——没有
-        # 「就地改属性」这回事，一律重建（首页在屏幕上时走 _swap_home，不闪）。
-        was_list = self.stack.currentWidget() is self.listpage
-        if was_list:
-            old_home = getattr(self, "home", None)
-            self._build_home(conf, nas)
-            if old_home is not None and old_home is not self.home:
-                self.stack.removeWidget(old_home)
-                old_home.deleteLater()
-        else:
-            self._swap_home(conf, nas)
-        old_list = getattr(self, "listpage", None)
-        self._build_listpage(conf)
-        if old_list is not None and old_list is not self.listpage:
-            self.stack.removeWidget(old_list)
-            old_list.deleteLater()
-        if was_list:
-            self.stack.setCurrentWidget(self.listpage)
-            if self.list_btns:
-                self.list_btns[0].setFocus()
-            self._force_full_repaint("列表页重建")
-        del old_catalog
-
-    # ---- 相册免登录（隐藏页面 + CDP 读 cookie）
-    # ALBUM_CRED_FILE 在 __init__ 里按会话用户家目录赋值
+class SessionLoginMixin:
+    """启动 splash、服务器登录与相册 cookie 预登录。"""
 
     def _album_creds(self):
         try:
@@ -10404,8 +10012,6 @@ class MainWindow(QMainWindow):
                 lbl.hide()
             except RuntimeError:
                 pass
-
-    # ALBUM_COOKIE_CACHE 在 __init__ 里按会话用户家目录赋值
 
     def _cached_cookie_header(self):
         try:
@@ -10777,6 +10383,10 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+
+class RepaintConfMixin:
+    """配置监听与页面重绘/重建。"""
+
     def _conf_stamp(self):
         """所有**可读**候选配置文件的 (path, mtime_ns, size)。
 
@@ -10961,6 +10571,484 @@ class MainWindow(QMainWindow):
                          fpx, b.devicePixelRatioF()), flush=True)
         except Exception as e:
             print("[tv-metrics] dump failed:", repr(e), flush=True)
+
+
+class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
+                 WebRuntimeMixin, VoiceControlMixin, SessionLoginMixin,
+                 RepaintConfMixin, QMainWindow):
+    # 后台线程（boot-login）不能直接操作 Qt 对象，也不能依赖 QTimer：
+    # 该线程没有事件循环，QTimer.singleShot 的零延时回调永远不会被派发，
+    # 结果就是「开机拿不到会话时登录页也弹不出来」。用信号排队回主线程执行。
+    _boot_login_failed = pyqtSignal()
+
+    # 插件事件从宿主线程来（每个插件一个线程），那些线程同样没有事件循环：
+    # 用 QTimer.singleShot(0, ...) 排队，回调永远不会被派发。症状是
+    # 「宠物拿不到帧」「toast/speak/open 静默失效」，日志里却一切正常。
+    _plugin_evt = pyqtSignal(str, str, object)
+
+    def __init__(self, conf, nas_url):
+        super().__init__()
+        self.nas_url = nas_url
+        self._boot_login_failed.connect(self._boot_login_page_fallback)
+        self._plugin_evt.connect(self._plugin_event_ui)
+        # 相册凭据/cookie 缓存跟随当前会话用户，而不是写死 tvuser
+        _tv_home = _tv_session_home()
+        self.ALBUM_CRED_FILE = os.path.join(
+            _tv_home, ".cache", "fnos-tv-album", "credentials.json")
+        self.ALBUM_COOKIE_CACHE = os.path.join(
+            _tv_home, ".cache", "fnos-tv-album", "cookies.txt")
+        self.nas_host = _nas_host(nas_url)
+        self.kbd_visible = False
+        self.counters = {}
+        # 桌面宠物：一只（同一时刻只放一只），挂在首页上当子控件
+        self._pet = None
+        self._pet_id = ""
+        self._pet_pos = (0.82, 0.86)
+        self._pet_def = None
+        self._pet_bubble_w = None   # 宠物头顶的 AI 气泡（首页子控件，懒建）
+        self.last_action = ""
+        self._init_shell(conf, nas_url)
+        self._init_web_engine()
+        self._init_overlays()
+        self._init_voice_and_ctl()
+        self._init_input_state()
+        self._init_app_hooks_and_timers()
+
+    def _init_shell(self, conf, nas_url):
+        """中央布局 + 首页/全部应用页（后续各初始化阶段都依赖它们）。"""
+        # kiosk 去边框由窗口管理器规则完成（panel 生成的 fnos-tv-openbox-rc.xml
+        # 对 class=fnos-tv-launcher 设 <decor>no</decor>）。
+        # **不要**用 FramelessWindowHint：xcb 下它会把窗口标成
+        # _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作「不受管理的置顶窗口」，
+        # mpv 的 --ontop 叠层（A 级 shim 的渲染层）就永远被压在下面。
+
+        # 中央容器：stack 在布局里，键盘作为覆盖层。键盘弹出时把 stack 压到
+        # 45% 高度（布局负责重排），而不是给 web 设 geometry（布局会覆盖掉）。
+        central = QWidget()
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.stack = QStackedWidget()
+        lay.addWidget(self.stack)
+        self.central = central
+        self.setCentralWidget(central)
+
+        self._build_home(conf, nas_url)
+        self._build_listpage(conf)
+
+    def _init_web_engine(self):
+        """WebEngine profile、原生播放/嗅探、幕布、cookie 桥与页面视图。"""
+        # ---- 应用页：WebEngine 全屏 ----
+        self.profile = QWebEngineProfile("fnos-tv", self)
+        # 原生播放接管（H.265 等浏览器解不了的编码交给 mpv 硬解）
+        self._native = native_player.NativePlayer(self)
+        # 网络层媒体地址嗅探（JS 抓不到的 m3u8 由它兜底）
+        self._sniffer = native_player.MediaSniffer(self)
+        self._native.sniffer = self._sniffer
+        self._native_hint = ElevatedOsd(self, font_px=28, pad="14px 34px")
+        self._native_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._native_hint.setStyleSheet(
+            "QLabel{background:rgba(0,0,0,175);color:#fff;font-size:26px;"
+            "border-radius:14px;padding:22px 40px;}")
+        self._native_hint.hide()
+        self._native_hint_timer = QTimer(self)
+        self._native_hint_timer.setSingleShot(True)
+        self._native_hint_timer.timeout.connect(self._native_hint.hide)
+        # 兜底：键盘只应存在于应用页。每 2 秒核对一次，页面切走后残留的浮层
+        # 键盘会被强制收掉（真实 bug：回到首页键盘还在且关不掉）。
+        self._kbd_guard = QTimer(self)
+        self._kbd_guard.setInterval(2000)
+        self._kbd_guard.timeout.connect(self._kbd_guard_tick)
+        self._kbd_guard.start()
+        self._native_scan = QTimer(self)
+        self._native_scan.setInterval(1500)
+        self._native_scan.timeout.connect(self._scan_broken_video)
+        # ---- 切原生应用时的"幕布" ----
+        # 以前拉起应用是先 self.hide() 再 start()，应用建窗要 1~2 秒，这段时间
+        # 屏幕上只剩 X 根窗口的灰织纹；退出时旧窗口已销毁、启动器还没 show，
+        # 又是同一片灰。现在盖一层黑幕，等子进程真的建出窗口再收起幕布。
+        self._curtain = QWidget(self)
+        self._curtain.setAutoFillBackground(True)
+        _pal = self._curtain.palette()
+        _pal.setColor(self._curtain.backgroundRole(), QColor("#000000"))
+        self._curtain.setPalette(_pal)
+        _clay = QVBoxLayout(self._curtain)
+        _clay.setContentsMargins(0, 0, 0, 0)
+        self._curtain_label = QLabel("")
+        self._curtain_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._curtain_label.setStyleSheet(
+            "color:#9aa4ad;font-size:26px;background:transparent;")
+        _clay.addWidget(self._curtain_label)
+        self._curtain.hide()
+        self._curtain_ticks = 0
+        self._curtain_timer = QTimer(self)
+        self._curtain_timer.setInterval(120)
+        self._curtain_timer.timeout.connect(self._curtain_tick)
+        # 兜底：窗口被藏起来但没有任何原生应用在跑（应用秒退、子进程没起来），
+        # 以前会一直停在一片没有 UI 的桌面上，遥控器按什么都没反应。
+        self._vis_guard = QTimer(self)
+        self._vis_guard.setInterval(2000)
+        self._vis_guard.timeout.connect(self._vis_guard_tick)
+        self._vis_guard.start()
+        try:
+            self.profile.installUrlSchemeHandler(
+                native_player.SCHEME, native_player.SchemeHandler(self._native))
+        except Exception as _exc:
+            print("[tv] 安装原生播放协议处理器失败：%r" % (_exc,), flush=True)
+        self._setup_cookie_mirror()
+        # 相册免登录预热：拿面板里存的账号密码，在**隐藏页面**里完成 NAS 登录，
+        # 登录一完成就用 CDP 读出 ost/osrt（不等 Chromium 落盘）。
+        # 用户打开相册时后端已经有 cookie，一进去就是照片，没有登录页、没有等待。
+        # 开机静默登录：影视/音乐/相册共用同一套 NAS 会话，开机先把 cookie
+        # 拿好，之后这三个应用都不会再弹登录页。
+        # 等 Chromium 内核真正起来再登录：实测开机 1 秒就导航时，登录页要
+        # 30 多秒才渲染出表单（helper 直接放弃）；等 8 秒后再进通常 2~3 秒完成。
+        QTimer.singleShot(8000, self._boot_login)
+        self.profile.scripts().insert(make_open_interceptor())
+        # 原生播放 hook 必须在文档创建阶段注入：视频 autoplay 的「编码不支持」
+        # 错误常常早于 loadFinished，晚注入就会漏掉（实测时好时坏）。
+        try:
+            self.profile.scripts().insert(native_player.make_hook_script())
+            # A 级 shim：直链视频交给 mpv 叠层渲染，页面 UI/按键/焦点全保留
+            self.profile.scripts().insert(native_player.make_shim_script())
+            # 网络层嗅探：播放器从接口/worker 拉流时 JS hook 抓不到，用请求拦截器兜底
+            try:
+                self._interceptor = native_player.make_interceptor(self._sniffer, self)
+                self.profile.setUrlRequestInterceptor(self._interceptor)
+            except (AttributeError, RuntimeError) as exc:
+                print("[tv] 媒体嗅探拦截器安装失败：%r" % (exc,), flush=True)
+        except Exception as _exc:
+            print("[tv] 注入原生播放 hook 脚本失败：%r" % (_exc,), flush=True)
+        # Cookie/存储持久化到用户目录：登录一次，以后开机直接进。
+        self.profile.setPersistentStoragePath(
+            os.path.expanduser("~/.local/share/fnos-tv/profile"))
+        self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
+        try:  # 6.4 有该枚举；缺了也不影响（默认即持久）
+            self.profile.setPersistentCookiesPolicy(
+                QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
+        except (AttributeError, TypeError):
+            pass
+        # 审计 v2 F-14：CDP 端口默认不开了，后端（相册/原生播放）改用这个
+        # unix socket 桥读写浏览器会话。socket 0600 只认本账号，别的账号连不上。
+        try:
+            self.cookie_bridge = TvCookieBridge(
+                self.profile,
+                os.path.expanduser("~/.local/state/fnos-tv/cookie.sock"),
+                read_fn=self._cookie_mirror_snapshot)
+            if not self.cookie_bridge.start():
+                print("[tv] cookie 桥未启动：后端会退回自己服务端登录（不影响页面）",
+                      flush=True)
+            # 本进程自己读写 cookie 走直连（同一个进程里绕 socket 会卡主线程）。
+            # 注意 cdp_cookies.py 装在 APPDEST/server（以及相册服务副本目录），
+            # 不在 /usr/local/bin 里，必须先补路径，否则这里 import 会失败，
+            # 之后每次读都要绕 socket —— 而主线程读就会自己等自己（实测 2.5.4
+            # 真机日志：cookie 直连注册失败 / No module named 'cdp_cookies'）。
+            try:
+                for _p in ("/usr/local/bin/fnos-tv-album",
+                           os.path.dirname(os.path.abspath(__file__))):
+                    if os.path.isdir(_p) and _p not in sys.path:
+                        sys.path.insert(0, _p)
+                import cdp_cookies as _cdp
+                _cdp.set_local_provider(self.cookie_bridge.read_now,
+                                        self.cookie_bridge.write_now)
+            except Exception as _exc:
+                print("[tv] cookie 直连注册失败：%r" % (_exc,), flush=True)
+        except Exception as _exc:
+            print("[tv] cookie 桥初始化异常：%r" % (_exc,), flush=True)
+        st = self.profile.settings()
+        st.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+
+        self.page = TVWebPage(self.profile, self, trusted_hosts=(self.nas_host,))
+        self.web = QWebEngineView(self)
+        # 真机踩坑：只 new 了 page 从未 setPage，网页用的其实是默认 profile，
+        # Cookie 落不到 ~/.local/share/fnos-tv；同时视图也从未被 addWidget 进
+        # stack，open_app 的 setCurrentWidget 是空操作（Qt 直接警告
+        # "widget ... not contained in stack"），表现为「按 OK 什么都不发生」。
+        self.web.setPage(self.page)
+        self.stack.addWidget(self.web)
+        self.loading = False
+        # 4K 屏必须在这里就设一次：`_app_focus` 要等首个 loadFinished，
+        # 在那之前页面已经按 1:1 渲染过一屏，会先闪一下小字。
+        self._apply_ui_zoom()
+        # 审计 #1：网页焦点元素标签的实时采样。OK 唤虚拟键盘、上下键切表单
+        # 字段都要知道 document.activeElement 是不是输入框；StateProbe 只在
+        # 测试模式存在，生产环境用它自己的轻量定时器。
+        #
+        # 间隔从 2s 收到 250ms：这两个判据都是**按键当拍**要用的同步信号，2s
+        # 的滞后意味着「焦点刚进输入框就按 Down」会被当成普通网页放行给浏览器
+        # （光标移到行尾，焦点不动）。脚本只回一个标签名字符串，4 次/秒的开销
+        # 在电视盒子上可忽略。
+        self.web_active_tag = ""
+        self._active_tag_timer = QTimer(self)
+        self._active_tag_timer.setInterval(250)
+        self._active_tag_timer.timeout.connect(self._sample_active_tag)
+        self._active_tag_timer.start()
+
+    def _init_overlays(self):
+        """退出确认、音量 OSD 与静音角标。"""
+        # 「双击返回退出应用」状态机
+        self.exit_confirming = False
+        self.exit_hint = ElevatedOsd(self, font_px=30, pad="24px 48px")
+        self._exit_confirm_t0 = 0.0
+        # 审计 #3：提示条 2 秒自动取消。此前没有任何隐藏机制，
+        # 用户按一次返回后不动，提示条会永久挂在屏幕中央。
+        self._exit_confirm_timer = QTimer(self)
+        self._exit_confirm_timer.setSingleShot(True)
+        self._exit_confirm_timer.timeout.connect(self._exit_confirm_cancel)
+        self.exit_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.exit_hint.setStyleSheet(
+            "QLabel{background:rgba(0,0,0,170);color:#fff;font-size:28px;"
+            "border-radius:14px;padding:30px 56px;}")
+        self.exit_hint.hide()
+        self.exit_hint.setGeometry(self.central.rect())
+
+        # 音量 OSD 提示：按音量加减键时屏幕中央显示当前音量，2秒后自动消失
+        self._volume_osd = ElevatedOsd(self, font_px=36)
+        self._volume_osd_timer = QTimer(self)
+        self._volume_osd_timer.setSingleShot(True)
+        self._volume_osd_timer.timeout.connect(self._volume_osd.hide)
+        # 静音常驻角标：状态提示，不随 flash 消失
+        self._mute_badge = MuteBadge(self)
+        # 每 2 秒对一次系统真实状态：语音指令、别的程序、面板都可能改静音，
+        # 角标不能只认遥控器那一次按键。唤醒流程的自动静音由 follow 自己跳过。
+        self._mute_badge_timer = QTimer(self)
+        self._mute_badge_timer.setInterval(2000)
+        self._mute_badge_timer.timeout.connect(self._mute_badge.follow)
+        self._mute_badge_timer.start()
+
+    def _init_voice_and_ctl(self):
+        """语音/朗读/AI 状态，唤醒与识别服务，以及手机遥控控制口。"""
+        # 语音输入：浮层 + 独立后台进程（录音/识别都不能占 UI 线程）
+        self._voice_overlay = None
+        self._voice_proc = None
+        self._voice_mode = "idle"      # idle / listening / thinking / done / error / answer
+        # AI 回答改成朗读：文字只用来当浮层字幕，不再弹整屏答案页。
+        # 状态用普通属性，读它的只有同进程线程和定时器，够用了。
+        self._speak_stop = False
+        self._speak_pieces = []
+        self._speak_idx = 0
+        self._speak_done = True
+        self._speak_tick = QTimer(self)
+        self._speak_tick.setInterval(240)
+        self._speak_tick.timeout.connect(self._speak_tick_timeout)
+        # 语音问答：回答页 + 一个独立的 QProcess（大模型一次要好几秒）
+        self._answer_card = None
+        self._voice_ai_proc = None
+        self._voice_ai_buf = ""
+        self._voice_ai_timer = QTimer(self)
+        self._voice_ai_timer.setSingleShot(True)
+        self._voice_ai_timer.timeout.connect(self._voice_ai_timeout)
+        self._voice_buffer = ""
+        self._voice_started = 0.0
+        self._voice_last_level = 0.0
+        self._voice_purpose = "command"   # command | dictate
+        self._voice_active_name = ""
+        self._voice_tick = QTimer(self)
+        self._voice_tick.setInterval(500)
+        self._voice_tick.timeout.connect(self._voice_tick_update)
+        self._voice_hide = QTimer(self)
+        self._voice_hide.setSingleShot(True)
+        self._voice_hide.timeout.connect(self._voice_reset)
+        self._voice_pending = None
+        self._voice_exec = QTimer(self)
+        self._voice_exec.setSingleShot(True)
+        self._voice_exec.timeout.connect(self._voice_run_pending)
+        # 语音兜底：手机那条路（voice_begin / voice_end）背后没有本机进程可等，
+        # 手机识别失败、传不上来或者中途断连时，TV 就一直停在「识别中…」，
+        # 除了重启桌面没有别的出路。给 listening / thinking 各加一个到点收尾。
+        self._voice_watchdog = QTimer(self)
+        self._voice_watchdog.setSingleShot(True)
+        self._voice_watchdog.timeout.connect(self._voice_watchdog_fire)
+        self._voice_watchdog_expect = ""
+        # 连着说好几句时不能并发执行：原先 `_voice_pending` 只有一个槽，
+        # 后一句直接把前一句盖掉，实测「音量调到四十五」被后面的切集吞了。
+        # 改成队列：执行期间新来的排后面，执行完再取下一条。
+        self._voice_queue = []
+        self._voice_busy = False
+        self._voice_gap = QTimer(self)
+        self._voice_gap.setSingleShot(True)
+        self._voice_gap.timeout.connect(self._voice_pump)
+        # 原生应用（直播/影视）里按 F8 时，通过这个本地 socket 把语音请求
+        # 送回常驻的启动器：录音/识别/分发只有一套实现。
+        self._voice_server = QLocalServer(self)
+        try:
+            QLocalServer.removeServer(VOICE_TRIGGER_SOCKET)
+            self._voice_server.newConnection.connect(self._voice_ipc)
+            if self._voice_server.listen(VOICE_TRIGGER_SOCKET):
+                os.chmod(VOICE_TRIGGER_SOCKET, 0o600)
+            else:
+                print("[tv] 语音触发 socket 监听失败：%s"
+                      % self._voice_server.errorString(), flush=True)
+        except Exception as exc:
+            print("[tv] 语音触发 socket 初始化失败：%r" % (exc,), flush=True)
+        # 语音的两个常驻服务（唤醒词 / 常驻识别）现在是 systemd 用户单元：
+        #   fntv-voice@wake  —— 唤醒监听，独立麦克风与独立识别器
+        #   fntv-voice@asr   —— 模型常驻，语音键不再等加载
+        # 崩溃重启、连续失败熔断、单实例都在单元里（Restart=on-failure +
+        # StartLimitBurst），启动器只发 start，不再自己守 QProcess 和退避定时器。
+        self._voice_units_ok = self._voice_units_ready()
+        self._voice_launch_note = None
+        self._wake_launch()
+
+        # 常驻识别服务：桌面起来就预热模型。语音键按下时它已经在监听，
+        # 识别只付解码的钱，不再每次重载模型。
+        self._asr_launch()
+
+        # 手机遥控器控制口：req 一行 JSON，回一行 JSON。
+        self._ctl_server = QLocalServer(self)
+        try:
+            QLocalServer.removeServer(CTL_SOCKET)
+            self._ctl_server.newConnection.connect(self._ctl_ipc)
+            if self._ctl_server.listen(CTL_SOCKET):
+                os.chmod("/tmp/" + CTL_SOCKET, 0o600)
+            else:
+                print("[tv] 控制 socket 监听失败：%s"
+                      % self._ctl_server.errorString(), flush=True)
+        except Exception as exc:
+            print("[tv] 控制 socket 初始化失败：%r" % (exc,), flush=True)
+
+    def _init_input_state(self):
+        """长按/自动重复/输入交接窗口所需的按键状态。"""
+        # 方向键长按检测：左右键长按才快进/快退，短按只移动焦点
+        self._long_press_timer = QTimer(self)
+        self._long_press_timer.setSingleShot(True)
+        self._long_press_timer.timeout.connect(self._on_long_press)
+        self._long_press_key = None
+        # 长按连续快进/快退：500ms 进入长按后每 200ms 再跳一步，直到松手
+        self._long_repeat_timer = QTimer(self)
+        self._long_repeat_timer.setInterval(200)
+        self._long_repeat_timer.timeout.connect(self._on_long_repeat)
+        # 真机 KeyPress 丢失兜底用：记录每个键最近一次 press 的时间
+        self._key_action_at = {}
+        self._key_press_at = {}
+        # 当前按住的键。导航探针是异步的：短按时 KeyRelease 往往先于探针回调
+        # 到达，那时长按定时器还没 start（isActive() 为假），旧逻辑既不 stop
+        # 也不清 _long_press_key，探针随后 start(500) → 短按一次变成「永久
+        # 快进/快退」（真机 2026-11-18 实测：短按右键后 currentTime 一路涨到
+        # 片尾）。探针启动定时器前必须确认这个键仍按着。
+        self._keys_held = set()
+        self._long_press_interval = 500  # ms
+        # ---- 输入归属：交接窗口 + 自动重复 ----
+        # 真机 2026-12-04（1.11.103 之后）三条同源回归：
+        #   ① 应用里按一下返回就直接退出（应「先提示、再按才退」）；
+        #   ② 首页焦点一按就跑回第一个磁贴；
+        #   ③ 红果这种「OK 才退出」的应用，退出瞬间又打开了第一个磁贴。
+        # 根因不是谁多调了一次，而是**自动重复被当成了新按键**：按住不放时 X 每
+        # 几十毫秒补一个 KeyPress，一次物理按键因此被执行两到四次。以前启动器在
+        # 拉起原生应用时是 hide()，那些重复事件送不到桌面；1.11.103 改成 lower()
+        # 之后窗口一直映射着，重复事件全落在启动器上，于是退出应用那一下的重复
+        # 正好点开了第一个磁贴。
+        # 另一个来源是交接窗口：应用窗口刚销毁/刚建出来的一两百毫秒里，按键的
+        # 归属本来就是模糊的，不该让桌面再执行一遍。
+        self._input_guard_until = 0.0     # 此刻之前收到的按键一律丢弃
+        self._input_guard_cap = 0.0       # 被自动重复顺延的上限
+        self._nav_repeat_at = 0.0         # 首页/列表按住连移的上一次放行时间
+        self._home_focus_idx = 0          # 首页焦点记忆（退出应用回来不跳回第一个）
+        self._repeat_log_at = 0.0
+        self._guard_log_at = 0.0
+
+    def _init_app_hooks_and_timers(self):
+        """页面信号、事件过滤器、配置/插件/焦点定时器与设备监听。"""
+        self.web.loadStarted.connect(lambda: setattr(self, "loading", True))
+        self.web.loadFinished.connect(self._on_load_finished)
+        self.web.loadFinished.connect(self._app_focus)
+
+        self.setStyleSheet("QMainWindow{background:#141518;}")
+
+        if self.tile_btns:
+            self._home_focus_set(0)
+
+        # 唯一入口：应用级事件过滤器。必须尽早装；800ms 后再装一次是为了排在
+        # QtWebEngine 自己装的过滤器之后（LIFO，后装的先执行）。
+        app = QApplication.instance()
+        if isinstance(app, TVApplication):
+            app.key_handler = self._handle_key
+        else:
+            app.installEventFilter(self)
+        self._kiosk_focus_timer = QTimer(self)
+        self._kiosk_focus_timer.timeout.connect(self._kiosk_focus_tick)
+        self._kiosk_focus_timer.start(3000)
+        # 面板改了应用清单要热生效：3 秒轮询配置文件 mtime
+        self._conf_mtime = self._conf_stamp()
+        self._conf_timer = QTimer(self)
+        self._conf_timer.timeout.connect(self._watch_conf)
+        self._conf_timer.start(3000)
+        # 插件：宿主要随「桌面在前台 / 在后台」起停，磁贴要按 payload 版本重绘。
+        # 1 秒一拍，空转成本是一次判空 + 一次可见性比较。
+        # 注意不能无条件写 None：_build_home 在上面已经把宿主建好了，磁贴也
+        # 拿着同一个宿主。2.6.0 真机就是被这行清空，_plugin_tick 直接 return，
+        # 磁贴永远停在「加载中…」。
+        if not hasattr(self, "_plugin_host"):
+            self._plugin_host = None
+        self._plugin_timer = QTimer(self)
+        self._plugin_timer.timeout.connect(self._plugin_tick)
+        self._plugin_timer.start(1000)
+        try:
+            self._volume_restore()
+        except Exception:
+            pass
+        # 音量键的归属在这里定案：启动器在 X 层独占，前台换成任何应用都收得到。
+        # 放在最后启动：即便抓取出问题，也不影响前面那些必须装好的东西。
+        try:
+            self._volume_hotkeys_start()
+        except Exception as exc:      # 抓不到键不该拖垮桌面
+            print("[tv] 音量键抓取未启用：%r" % (exc,), flush=True)
+        # 开机时系统可能本来就是静音的（上一个会话留下的 sink 状态），
+        # 角标要按真实状态点亮，不能等用户再按一次才出现。
+        QTimer.singleShot(1500, self._mute_badge.follow)
+
+        # 遥控器语音键：这个键在 HID 层是 Consumer usage 0x00CF，内核映射成
+        # KEY_KBDINPUTASSIST_PREVGROUP(582)，超出 X keycode 8..255，evdev 转
+        # X keycode 时直接丢弃 —— XGrabKey 和 Qt 的 keyPressEvent 都收不到，
+        # 所以只能自己读 /dev/input。同样放在最后启动，失败也不影响桌面。
+        self._voice_key_watcher = None
+        self._voice_key_logged = False
+        if tv_remote_keys is not None:
+            try:
+                self._voice_key_watcher = tv_remote_keys.VoiceKeyWatcher()
+                self._voice_key_watcher.start()
+                self._voice_key_timer = QTimer(self)
+                self._voice_key_timer.setInterval(150)
+                self._voice_key_timer.timeout.connect(self._voice_key_poll)
+                self._voice_key_timer.start()
+            except Exception as exc:
+                print("[tv] 遥控器语音键未启用：%r" % (exc,), flush=True)
+
+    # ---- 页面状态
+    def page_name(self):
+        cur = self.stack.currentWidget()
+        if cur is self.web:
+            return "web"
+        if cur is self.listpage:
+            return "list"
+        return "home"
+
+    def _catalog_index(self, app):
+        """全局 catalog 里的下标：列表页过滤过插件，不能拿过滤后的下标去开应用。"""
+        cat = getattr(self, "catalog", []) or []
+        name = (app or {}).get("name")
+        kind = str((app or {}).get("type") or "")
+        for i, a in enumerate(cat):
+            if a.get("name") == name and str(a.get("type") or "") == kind:
+                return i
+        return 0
+
+    def _focus_widget(self):
+        """当前焦点控件。
+
+        无 WM 环境下窗口可能未激活，QApplication.focusWidget() 会是 None；
+        窗口自身的 focusWidget() 仍指向真正的焦点控件（真机有 openbox 时两者一致）。
+        """
+        return QApplication.focusWidget() or self.focusWidget()
+
+    def focus_name(self):
+        fw = self._focus_widget()
+        for b in getattr(self, "tile_btns", []) + getattr(self, "list_btns", []):
+            if b is fw:
+                return b.text()
+        return ""
+
+
 
 
 # ---------------------------------------------------------------- 测试观测口
@@ -11786,6 +11874,23 @@ def _is_junk_sink(name):
             or n.endswith(".echo-cancel"))
 
 
+def _manual_sink_conf():
+    """面板上手动指定的输出，返回 (当前手动, 上一次手动过)。
+
+    空串表示自动。配置落在 /usr/local/share/fnos-tv/audio.json（面板 root
+    写、桌面用户 0644 读）。文件不在或坏了统一当自动：配置读不出来不该
+    让电视没声音。
+    """
+    try:
+        data = C_STATE.AUDIO.read() or {}
+    except Exception:                       # noqa: BLE001
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    return (str(data.get("sink") or "").strip(),
+            str(data.get("last_manual") or "").strip())
+
+
 def _port_available(sink):
     """该 sink 的当前端口是否可用（没有端口信息的按可用处理）。"""
     if not sink["ports"]:
@@ -11930,6 +12035,14 @@ def ensure_audio(verbose=False):
             cur = ""
 
         playing = _audio_playing_sink() or _recently_playing()
+        # 面板手动选定的输出：压过下面所有自动规则（插孔、正在出声、上次默认）。
+        # 用户点过按钮就是明确意图，自动逻辑不能再把它抢走——否则「手动切到
+        # 3.5mm，一插 HDMI 又被抢回显示器」，等于按钮没用。
+        manual, last_manual = _manual_sink_conf()
+        manual_ok = bool(manual) and manual in sinks
+        if manual and not manual_ok:
+            print("[tv] 手动指定的输出 %s 当前不存在，按自动规则挑" % manual,
+                  flush=True)
         # 3.5mm 插着音箱/耳机：插孔赢过 HDMI。原来这里先是「正在出声的不动」，
         # 再是「保持上次的默认输出」，而 HDMI 又常年可用 —— 三条叠起来的结果
         # 就是插上音响后声音还在电视上，插孔那条规则永远轮不到执行。
@@ -11944,11 +12057,13 @@ def ensure_audio(verbose=False):
         # `(无) -> hdmi-stereo（jack=None）` 就是它）。
         jack_wins = (jack is not False and bool(analog_sink)
                      and _port_available(sinks[analog_sink]))
-        if jack_wins:
+        if manual_ok:
+            target = manual
+        elif jack_wins:
             target = analog_sink
         elif playing and playing in sinks:
             target = playing
-        elif cur in sinks and _port_available(sinks[cur]):
+        elif cur in sinks and _port_available(sinks[cur]) and cur != last_manual:
             hdmi_sink = next((n for n in sinks if "hdmi" in n.lower()), "")
             if "analog" in cur and hdmi_sink and not jack_wins:
                 # 默认输出停在空着的模拟口上（上一次误判留下的）：HDMI 那头
@@ -11967,11 +12082,14 @@ def ensure_audio(verbose=False):
                            capture_output=True, timeout=5)
             # 切到 3.5 时把正在响的流一起搬过去：只改默认输出的话，已经从
             # HDMI 起播的那条流还挂在 HDMI 上 —— 用户看到默认换了、声音却没回来。
-            moved = _move_sink_inputs(target, sinks) if "analog" in target.lower() else 0
+            # 手动指定同理：用户点了按钮，正在播的那条必须当场跟过去。
+            moved = (_move_sink_inputs(target, sinks)
+                     if (manual_ok or "analog" in target.lower()) else 0)
             # 音频被"抢走/挪走"是用户唯一能直接听出来的故障，一律留日志
             print("[tv] 音频输出切换：%s -> %s（%s%s；jack=%s）"
                   % (cur or "(无)", target,
-                     "3.5mm 插着音箱/耳机" if jack_wins else "按优先级选可用输出",
+                     "面板手动指定" if manual_ok
+                     else ("3.5mm 插着音箱/耳机" if jack_wins else "按优先级选可用输出"),
                      ("，搬走 %d 条流" % moved) if moved else "",
                      jack),
                   flush=True)
@@ -12097,14 +12215,66 @@ def main():
     # 现在有插孔复读（JACK_SETTLE_SEC）和切换静默期（PROFILE_LOCK_SEC），
     # 周期短一点才能做到「插上立刻走音响、拔掉立刻回 HDMI」。
     # 放后台线程执行，避免 pactl 卡住主线程。
-    def _audio_watch():
+    #
+    # 2.7.98 起再加一层事件：pactl subscribe 说「有设备来了/走了」就当场复核，
+    # 5 秒轮询退成兜底（事件流断了、pulseaudio 重启过也不至于失聪）。插拔是
+    # 用户手上有动作、耳里立刻有期待的事，等 5 秒足以让他认定「没反应」。
+    try:
+        import tv_audio_devices as _tad
+    except Exception:                       # noqa: BLE001
+        _tad = None
+    _audio_busy = {"on": False}
+    _audio_snap = {"at": _tad.snapshot() if _tad else {}}
+
+    def _audio_apply(reason=""):
         def _work():
+            if _audio_busy["on"]:
+                return
+            _audio_busy["on"] = True
             try:
+                if reason:
+                    print("[tv] %s" % reason, flush=True)
                 ensure_audio()
-            except Exception:
+                if reason and _tad:
+                    now = _tad.snapshot()
+                    _audio_snap["at"] = now
+                    sink = now.get("default_sink") or ""
+                    desc = next((i.get("desc") or "" for i in now.get("sinks") or []
+                                 if i.get("name") == sink), "")
+                    print("[tv] 当前音频输出：%s%s"
+                          % (sink or "(无)", ("（%s）" % desc) if desc else ""),
+                          flush=True)
+            except Exception:               # noqa: BLE001
                 pass
-        t = threading.Thread(target=_work, name="audio-watch", daemon=True)
-        t.start()
+            finally:
+                _audio_busy["on"] = False
+        threading.Thread(target=_work, name="audio-apply", daemon=True).start()
+
+    def _on_dev_change(kinds):
+        if not _tad:
+            return
+        before = _audio_snap["at"] or {}
+        after = _tad.snapshot()
+        text = _tad.describe_change(before, after) if before else ""
+        # 设备集合没变、默认输出也没变，只是 change（改音量、切端口）：不值得
+        # 重挑一次路由。遥控器长按音量键每秒要刷好几条 change，每条都跑
+        # ensure_audio 会跟音量键抢 pactl，还可能被「音量<=0 就补到 70%」的
+        # 兜底改回去——用户只会觉得音量键不听话。
+        if before and not text and kinds <= {"sink", "source"}:
+            _audio_snap["at"] = after
+            return
+        _audio_snap["at"] = after
+        # 只是 sink_input 起落这类与路由无关的事件不会走到这里（DeviceWatch 已过滤），
+        # 剩下的都值得把「谁走了、谁来了」写进日志——用户插拔后第一句问的就是这个。
+        _audio_apply("音频设备变化（%s）%s"
+                     % ("、".join(sorted(kinds)), ("：" + text) if text else ""))
+
+    if _tad:
+        _tad.DeviceWatch(_on_dev_change,
+                         log=lambda m: print("[tv] %s" % m, flush=True)).start()
+
+    def _audio_watch():
+        _audio_apply("")
         QTimer.singleShot(5000, _audio_watch)
     QTimer.singleShot(5000, _audio_watch)
 
@@ -12123,6 +12293,9 @@ def main():
     splash.start()
 
     win = MainWindow(conf, nas_url)
+    # 面板那边通过控制口发来的 audio_apply 要落到这个闭包上（它在 main 里，
+    # 窗口对象够不到），否则面板点了「手动切换」只会写配置，要等 5 秒巡检。
+    win._audio_apply_hook = _audio_apply
     if IS_TEST:
         win.probe = StateProbe(win)
     win.enter_kiosk()

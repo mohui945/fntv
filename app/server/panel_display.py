@@ -257,6 +257,14 @@ def ensure_tv_session():
         _P.ensure_media_tv()
     except Exception as _exc:
         _P.log("影视TV 部署异常：%r" % (_exc,))
+    try:
+        _P.ensure_music_tv()
+    except Exception as _exc:
+        _P.log("音乐TV 部署异常：%r" % (_exc,))
+    try:
+        _P.migrate_music_tv_cmd()
+    except Exception as _exc:
+        _P.log("音乐TV 磁贴迁移异常：%r" % (_exc,))
     # 0) 合成器：语音浮层的真透明靠它，装不上就退回抓屏
     try:
         _P.ensure_compositor()
@@ -375,6 +383,9 @@ def ensure_tv_session():
         ("wake_word.py", "fnos-tv-wake-word.py", 0o755),
         # 麦克风选源 + 回声消除：语音键和唤醒共用，少一份就有一路听回环
         ("tv_audio_sources.py", "tv_audio_sources.py", 0o644),
+        # 设备热插拔监听（pactl subscribe）：启动器和唤醒进程各订一份，
+        # 少了它插拔声卡只能等 5~15 秒的轮询，中间那段时间声音会落到没了的设备上
+        ("tv_audio_devices.py", "tv_audio_devices.py", 0o644),
         # 语音能力声明：启动器/面板共用的 schema 与匹配（纯标准库，0644 即可）
         ("fnos_tv_voice_registry.py", "fnos_tv_voice_registry.py", 0o644),
         # socket / http 落地调用器（启动器用 QProcess 起，必须可执行）
@@ -456,6 +467,26 @@ def ensure_tv_session():
             _P.log("离线语音引擎已部署：%s" % name)
         except Exception as exc:      # noqa: BLE001 — 语音次要，别拖垮桌面安装
             _P.log("离线语音引擎部署失败 %s：%r" % (name, exc))
+    # P2：随包第三方声明与许可证全文跟着语音资源一起落到 /usr/local/share/fnos-tv
+    # （该目录升级会被清空重建，所以每次安装都要补，且不依赖上面的目录是否存在）。
+    notices_src = _P.os.path.join(voice_assets, "THIRD_PARTY_NOTICES.md")
+    notices_dst = _P.os.path.join("/usr/local/share/fnos-tv", "THIRD_PARTY_NOTICES.md")
+    lic_src = _P.os.path.join(voice_assets, "licenses")
+    lic_dst = _P.os.path.join("/usr/local/share/fnos-tv", "licenses")
+    try:
+        if _P.os.path.isfile(notices_src):
+            _P.os.makedirs(_P.os.path.dirname(notices_dst), exist_ok=True)
+            _P.shutil.copyfile(notices_src, notices_dst)
+            _P.os.chmod(notices_dst, 0o644)
+        if _P.os.path.isdir(lic_src):
+            _P.shutil.copytree(lic_src, lic_dst, dirs_exist_ok=True)
+            for root, _dirs, files in _P.os.walk(lic_dst):
+                _P.os.chmod(root, 0o755)
+                for f in files:
+                    _P.os.chmod(_P.os.path.join(root, f), 0o644)
+            _P.log("随包第三方许可证已部署：%s" % lic_dst)
+    except Exception as exc:          # noqa: BLE001 — 声明文件次要，别拖垮安装
+        _P.log("随包第三方声明部署失败：%r" % (exc,))
     # 桌面宠物的贴图（骨骼版「豆芽」）：宠物插件必须是单文件、不允许带图片目录，
     # 所以贴图随包发到 /usr/local/share/fnos-tv/pet/<id>/，由启动器按 id 找。
     pet_assets = _P.os.path.join(_P.APPDEST, "server", "pet-assets")

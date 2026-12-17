@@ -39,8 +39,16 @@ from pathlib import Path
 
 CONF = Path.home() / ".config" / "fnos-desktop" / "voice.json"
 MIRROR = Path("/usr/local/share/fnos-tv/voice.json")
+# 语音运行时与模型有两处落点，必须都算候选：2.7.93 起面板把下载来的东西
+# （vosk 包、Vosk 模型、SenseVoice）统一放进 /usr/local/share/fnos-tv-voice，
+# 而 /usr/local/share/fnos-tv 仍是每次安装重铺的那一层，里面只剩随包的依赖
+# （cffi / srt / tqdm）。只认老路径的话，唤醒会在「模型没下载」上一直打转，
+# 实际上模型早就在新目录里下好了。
 VOICE_PY_DIR = Path("/usr/local/share/fnos-tv/voice-py")
-DEFAULT_VOSK_MODEL = Path("/usr/local/share/fnos-tv/vosk-model-small-cn-0.22")
+VOICE_STORE_DIR = Path("/usr/local/share/fnos-tv-voice")
+VOICE_PY_DIRS = (VOICE_STORE_DIR / "voice-py", VOICE_PY_DIR)
+DEFAULT_VOSK_MODELS = (VOICE_STORE_DIR / "vosk-model-small-cn-0.22",
+                       VOICE_PY_DIR.parent / "vosk-model-small-cn-0.22")
 TTS_DIR = Path("/usr/local/share/fnos-tv/tts")
 LOG_PATH = Path("/tmp/fnos-tv-wake.log")
 
@@ -657,18 +665,27 @@ class Listener:
         self.source = ""
         self.wav_path = wav or ""
         self.wav_fh = None
+        # 设备热插拔（tv_audio_devices 的订阅线程置位）：主循环每帧看一眼，
+        # 变成立刻复核输入源，而不是等下面那 15 秒一次的配置复核
+        self._dev_dirty = False
+        self._dev_checked_at = 0.0
 
     # --- 模型
     def load_model(self):
         if self.model is not None:
             return self.model
         model_dir = str(self.cfg.get("vosk_model") or "").strip()
-        if not model_dir and DEFAULT_VOSK_MODEL.is_dir():
-            model_dir = str(DEFAULT_VOSK_MODEL)
         if not model_dir:
-            raise RuntimeError("没有可用的 Vosk 中文模型")
-        if str(VOICE_PY_DIR) not in sys.path and VOICE_PY_DIR.is_dir():
-            sys.path.insert(0, str(VOICE_PY_DIR))
+            for _m in DEFAULT_VOSK_MODELS:
+                if _m.is_dir():
+                    model_dir = str(_m)
+                    break
+        if not model_dir:
+            raise RuntimeError("没有可用的 Vosk 中文模型（%s 都不存在）"
+                               % "、".join(str(m) for m in DEFAULT_VOSK_MODELS))
+        for _p in VOICE_PY_DIRS:
+            if _p.is_dir() and str(_p) not in sys.path:
+                sys.path.insert(0, str(_p))
         from vosk import Model, SetLogLevel
         SetLogLevel(-1)
         t0 = time.monotonic()
@@ -740,6 +757,56 @@ class Listener:
             buf += chunk
         return buf
 
+    def open_mic_wait(self):
+        """没有麦克风就等着，不要退出。
+
+        真机（2026-12-15）：USB 麦克风拔着开机、或者用户拔插了一下，
+        open_mic() 抛「找不到可用的麦克风」，进程随即退出；systemd 隔几秒
+        拉一次，日志刷满，而插回去之后仍要等下一次重启才活过来——用户看到
+        的就是「语音唤醒再也叫不醒了」。设备是外部条件，等它回来比死掉好。
+        设备回来了由 tv_audio_devices 的事件把状态机带上，这里只管别退出。
+        """
+        first = True
+        while not _STOP:
+            try:
+                self.open_mic()
+                if not first:
+                    log("麦克风回来了（%s），继续监听" % self.source)
+                return
+            except Exception as exc:        # noqa: BLE001
+                if first:
+                    log("暂时没有可用的麦克风（%s），等设备出现，期间不退出" % exc)
+                    first = False
+                time.sleep(2.0)
+        raise RuntimeError("已收到停止信号")
+
+    # --- 输入源复核
+    def resync_source(self):
+        """麦克风/默认输出变了就重开一路，不重启整个进程。
+
+        为什么要跟着默认输出走：回声消除的参考信号挂在默认 sink 上，插上
+        3.5mm 音响、默认输出从 HDMI 换成模拟口之后，参考信号还挂在旧 sink
+        就减错声音——电视对白漏进拾音，唤醒词和指令都会跟着乱。
+
+        返回 True 表示已经重开过（调用方要重建识别器）。
+        """
+        if self.wav_path or not self.source:
+            return False
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import tv_audio_sources as tas
+            want = (str(self.cfg.get("device") or "").strip()
+                    or tas.pick_input_source(aec=bool(self.cfg.get("aec", True))))
+        except Exception as exc:            # noqa: BLE001
+            log("复核输入源失败：%s" % exc)
+            return False
+        if not want or want == self.source:
+            return False
+        log("输入源变了（%s -> %s），重开监听" % (self.source, want))
+        self.close_mic()
+        self.open_mic()
+        return True
+
     # --- 主循环
     def run(self):
         try:
@@ -752,7 +819,20 @@ class Listener:
 
     def _run(self):
         self.load_model()
-        self.open_mic()
+        self.open_mic_wait()
+        # 设备事件订阅：只置标志，不动状态机——回调在工作线程里跑，
+        # 这里改成直接去合输入源会和主线程抢 parecord 句柄。
+        if not self.wav_path:
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import tv_audio_devices as tad
+
+                def _mark(_kinds):
+                    self._dev_dirty = True
+
+                tad.DeviceWatch(_mark, log=log).start()
+            except Exception as exc:        # noqa: BLE001
+                log("设备监听没起来（不影响唤醒）：%s" % exc)
         rec = self.new_recognizer()
         floor = -70.0
         tail_until = 0.0
@@ -782,6 +862,17 @@ class Listener:
                 self.open_mic()
                 rec = self.new_recognizer()
                 continue
+
+            # 设备热插拔：插上/拔掉声卡、音响、USB 麦克风立刻复核输入源。
+            # 以前只能等下面那 15 秒一次的配置复核，用户拔了麦克风再插回来，
+            # 中间十几秒唤醒词是聋的（「语音唤醒又用不了了」多半就是这段）。
+            # 2 秒一次就够：改音量也会刷 change 事件，没必要每帧都去合 pactl
+            if (self._dev_dirty
+                    and time.monotonic() - self._dev_checked_at > 2.0):
+                self._dev_dirty = False
+                self._dev_checked_at = time.monotonic()
+                if self.resync_source():
+                    rec = self.new_recognizer()
 
             # 面板可能刚改过唤醒词：定期重读，改词立即生效
             if time.monotonic() - cfg_check > 15:
@@ -818,18 +909,8 @@ class Listener:
                 # 默认输出换了（比如插上 3.5mm 音响）：回声消除的参考信号
                 # 还挂旧 sink 就减错声音，这里顺手让选源自我纠正一次，
                 # 源变了就重开一路，不重启整个进程。
-                if not self.wav_path and self.source:
-                    try:
-                        import tv_audio_sources as tas
-                        want = (str(self.cfg.get("device") or "").strip()
-                                or tas.pick_input_source(aec=bool(self.cfg.get("aec", True))))
-                    except Exception:
-                        want = self.source
-                    if want and want != self.source:
-                        log("输入源变了（%s -> %s），重开监听" % (self.source, want))
-                        self.close_mic()
-                        self.open_mic()
-                        rec = self.new_recognizer()
+                if self.resync_source():
+                    rec = self.new_recognizer()
 
             samples = struct.unpack("<%dh" % FRAME_SAMPLES, frame)
             rms = math.sqrt(sum(float(x) * x for x in samples) / FRAME_SAMPLES)

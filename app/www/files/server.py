@@ -843,16 +843,16 @@ def _ac_open(method, path, data, timeout):
     if method.upper() != "GET" and data is not None:
         headers["Content-Type"] = "application/json"
         body = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    opener = None
     try:
         opener = _ac.tls_pin.pinned_opener()
-    except Exception:
-        opener = None
+    except Exception as exc:
+        # 审计 2026-12-14：以前这里静默退回 _create_unverified_context()——
+        # 证书校验模块一缺（打包漏文件、导入期异常），整个应用中心会话就
+        # 在「不验证书」的状态下跑，而且没人知道。TLS 固定必须失败关闭。
+        raise AppCenterError("应用中心证书校验模块不可用：%s" % exc,
+                             kind="tls") from None
     if opener is None:
-        import ssl
-        ctx = ssl._create_unverified_context()
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ctx))
+        raise AppCenterError("应用中心证书校验模块未就绪", kind="tls")
     req = urllib.request.Request(url, data=body, headers=headers,
                                  method=method.upper())
     with opener.open(req, timeout=timeout) as resp:

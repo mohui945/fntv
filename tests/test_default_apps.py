@@ -44,22 +44,27 @@ def conf_env(tmp_path, monkeypatch):
 
 def test_default_is_three_apps():
     d = panel.default_tv_apps()
-    assert [a["name"] for a in d["apps"]] == ["影视TV", "直播", "相册"]
-    assert d["home"] == ["影视TV", "直播", "相册"]
+    assert [a["name"] for a in d["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
+    assert d["home"] == ["影视TV", "直播", "相册", "音乐TV"]
     assert d["schema"] == panel.TV_APPS_SCHEMA
+    assert d.get("defaults_rev") == panel.TV_DEFAULTS_REV
     # 原生入口必须带 cmd，否则启动器当网页打开是空白页
     by = {a["name"]: a for a in d["apps"]}
     assert by["影视TV"].get("type") == "native" and by["影视TV"].get("cmd")
     assert by["直播"].get("type") == "native" and by["直播"].get("cmd")
     assert by["相册"].get("url")
+    assert by["音乐TV"].get("type") == "native"
+    assert by["音乐TV"]["cmd"] == panel.MUSIC_TV_RUN
+    assert by["音乐TV"]["icon"] == "music.png"
+    assert by["音乐TV"].get("voice")
 
 
 def test_fresh_install_writes_three(conf_env):
     path, logs = conf_env
     panel.ensure_tv_apps_conf()
     data = json.load(open(path, encoding="utf-8"))
-    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册"]
-    assert any("默认三个应用" in m for m in logs)
+    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
+    assert any("默认四个应用" in m for m in logs)
 
 
 def test_old_catalog_is_collapsed_once_with_backup(conf_env):
@@ -86,12 +91,12 @@ def test_old_catalog_is_collapsed_once_with_backup(conf_env):
     panel.ensure_tv_apps_conf()
 
     data = json.load(open(path, encoding="utf-8"))
-    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册"]
-    assert data["home"] == ["影视TV", "直播", "相册"]
+    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
+    assert data["home"] == ["影视TV", "直播", "相册", "音乐TV"]
     assert data["schema"] == panel.TV_APPS_SCHEMA
     bak = json.load(open(str(path) + ".v1.bak", encoding="utf-8"))
     assert len(bak["apps"]) == 9, "备份必须是整份老清单，一条不丢"
-    assert any("收敛为默认三个应用" in m for m in logs)
+    assert any("收敛为默认应用" in m for m in logs)
     assert any("老清单已备份" in m for m in logs)
 
 
@@ -133,9 +138,9 @@ def test_schema_written_by_save_does_not_block_migration(conf_env):
     panel.sync_new_apps_into_conf()          # 同步循环里也要能收敛
 
     after = json.load(open(path, encoding="utf-8"))
-    assert [a["name"] for a in after["apps"]] == ["影视TV", "直播", "相册"]
+    assert [a["name"] for a in after["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
     assert after.get("slim_migrated") is True
-    assert any("收敛为默认三个应用" in m for m in logs)
+    assert any("收敛为默认应用" in m for m in logs)
 
 
 def test_manual_save_writes_schema(conf_env):
@@ -169,9 +174,10 @@ def test_default_apps_pinned_to_third_row():
     assert by["影视TV"]["pos"] == [0, 2]
     assert by["相册"]["pos"] == [1, 2]
     assert by["直播"]["pos"] == [2, 2]
-    # 三个都要在第一行第三排在视觉上连成一排，且互不重叠
+    assert by["音乐TV"]["pos"] == [3, 2]
+    # 四个都要在第三排在视觉上连成一排，且互不重叠
     xs = sorted(a["pos"][0] for a in by.values())
-    assert xs == [0, 1, 2]
+    assert xs == [0, 1, 2, 3]
     assert {a["pos"][1] for a in by.values()} == {2}
 
 
@@ -181,7 +187,8 @@ def test_default_apps_plan_lands_on_third_row():
     d = panel.default_tv_apps()
     placed, _holes = tv_home_grid.plan_home_grid(d["home"], d["apps"])
     pos = {p["app"]["name"]: (p["x"], p["y"]) for p in placed}
-    assert pos == {"影视TV": (0, 2), "相册": (1, 2), "直播": (2, 2)}
+    assert pos == {"影视TV": (0, 2), "相册": (1, 2), "直播": (2, 2),
+                   "音乐TV": (3, 2)}
     assert all(p["pinned"] for p in placed), "默认项应该是钉住的"
 
 
@@ -228,3 +235,60 @@ def test_apply_default_positions_skips_untouched_user_apps(conf_env):
     after = json.load(open(path, encoding="utf-8"))
     by = {a["name"]: a for a in after["apps"]}
     assert "pos" not in by["某站点"]
+
+
+def test_old_three_defaults_get_music_tv_once(conf_env):
+    """2.7.117：还保留旧三件套默认布局的老清单补一次音乐TV。"""
+    path, logs = conf_env
+    old = {
+        "schema": panel.TV_APPS_SCHEMA, "slim_migrated": True,
+        "nas_url": "", "hwaccel": True,
+        "home": ["影视TV", "直播", "相册"],
+        "apps": [
+            {"name": "影视TV", "type": "native", "cmd": panel.MEDIA_TV_RUN,
+             "icon": "media.png", "added_by": "default", "pos": [0, 2]},
+            {"name": "直播", "type": "native", "cmd": panel.LIVE_NATIVE_RUN,
+             "icon": "live.png", "added_by": "default", "pos": [2, 2]},
+            {"name": "相册", "url": "http://127.0.0.1:8766/", "icon": "photos.png",
+             "added_by": "default", "pos": [1, 2]},
+        ],
+    }
+    path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+
+    panel.ensure_tv_apps_conf()
+
+    after = json.load(open(path, encoding="utf-8"))
+    assert after["home"] == ["影视TV", "直播", "相册", "音乐TV"]
+    by = {a["name"]: a for a in after["apps"]}
+    assert by["音乐TV"]["cmd"] == panel.MUSIC_TV_RUN
+    assert by["音乐TV"]["pos"] == [3, 2]
+    assert after["defaults_rev"] == panel.TV_DEFAULTS_REV
+
+    # 用户之后自己删掉音乐TV，后续启动不能再加回来
+    after["home"] = ["影视TV", "直播", "相册"]
+    after["apps"] = [a for a in after["apps"] if a["name"] != "音乐TV"]
+    path.write_text(json.dumps(after, ensure_ascii=False), encoding="utf-8")
+    panel.ensure_tv_apps_conf()
+    again = json.load(open(path, encoding="utf-8"))
+    assert "音乐TV" not in [a["name"] for a in again["apps"]]
+
+
+def test_music_tv_default_avoids_occupied_pos(conf_env):
+    """用户先占了第三排第 4 格，补进来的音乐TV 顺延到下一格而不是重叠。"""
+    path, _logs = conf_env
+    old = {
+        "schema": panel.TV_APPS_SCHEMA, "slim_migrated": True,
+        "nas_url": "", "hwaccel": True,
+        "home": ["影视TV", "直播", "相册", "某应用"],
+        "apps": [
+            {"name": "影视TV", "type": "native", "cmd": panel.MEDIA_TV_RUN},
+            {"name": "直播", "type": "native", "cmd": panel.LIVE_NATIVE_RUN},
+            {"name": "相册", "url": "http://127.0.0.1:8766/"},
+            {"name": "某应用", "url": "http://example.com/", "pos": [3, 2]},
+        ],
+    }
+    path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+    panel.ensure_tv_apps_conf()
+    after = json.load(open(path, encoding="utf-8"))
+    by = {a["name"]: a for a in after["apps"]}
+    assert by["音乐TV"]["pos"] == [4, 2]

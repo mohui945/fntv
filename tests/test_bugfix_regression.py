@@ -147,17 +147,18 @@ def test_bug1_uninstall_init_has_shell_guard():
 # ---------------------------------------------------------------- BUG-4
 
 def test_bug4_password_change_revokes_old_token(panel_env):
-    _set_pwd("A")
+    # 口令统一走 8 位下限（审计 V4-A1）：这里用长口令，测的是「改密即吊销旧 token」。
+    _set_pwd("Passw0rdA")
     srv, base = _serve(panel.Handler)
     try:
-        old_cookie = _login(base, "A")
+        old_cookie = _login(base, "Passw0rdA")
         assert _http("GET", base + "/api/config", cookie=old_cookie)[0] == 200
         # A → B（带旧 Cookie 的合法改密）
-        assert _http("POST", base + "/api/config", {"panel_pwd": "B"},
+        assert _http("POST", base + "/api/config", {"panel_pwd": "Passw0rdB"},
                      cookie=old_cookie)[0] == 200
         # 用 B 登录再改回 A
-        cookie_b = _login(base, "B")
-        assert _http("POST", base + "/api/config", {"panel_pwd": "A"},
+        cookie_b = _login(base, "Passw0rdB")
+        assert _http("POST", base + "/api/config", {"panel_pwd": "Passw0rdA"},
                      cookie=cookie_b)[0] == 200
         # 改密前泄露的旧 Cookie 必须失效（修复前会复活）
         assert _http("GET", base + "/api/config", cookie=old_cookie)[0] == 401

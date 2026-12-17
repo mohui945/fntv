@@ -48,7 +48,17 @@ from pathlib import Path
 VOICE_PY_DIRS = (Path("/usr/local/share/fnos-tv/voice-py"),
                  Path("/usr/local/share/fnos-tv-voice/voice-py"))
 VOICE_PY_DIR = VOICE_PY_DIRS[0]
-DEFAULT_MODEL = Path("/usr/local/share/fnos-tv/vosk-model-small-cn-0.22")
+# Vosk 模型同样有两处落点：面板下到 fnos-tv-voice，老路径留给早前随包的机器。
+DEFAULT_MODELS = (Path("/usr/local/share/fnos-tv-voice/vosk-model-small-cn-0.22"),
+                  Path("/usr/local/share/fnos-tv/vosk-model-small-cn-0.22"))
+
+
+def default_model_dir():
+    """第一个真实存在的默认模型目录，都没有就返回空串。"""
+    for m in DEFAULT_MODELS:
+        if m.is_dir():
+            return str(m)
+    return ""
 SENSE_MODEL = Path("/usr/local/share/fnos-tv-voice/sense-voice")
 CONF = Path.home() / ".config" / "fnos-desktop" / "voice.json"
 SAMPLE_RATE = 16000
@@ -199,8 +209,9 @@ class AsrServer:
             engine = str(cfg.get("engine") or "auto")
             sense_dir = str(cfg.get("sense_model") or "").strip() or str(SENSE_MODEL)
             if engine == "vosk":
-                if DEFAULT_MODEL.is_dir():
-                    kind, target = "vosk", str(DEFAULT_MODEL)
+                found = default_model_dir()
+                if found:
+                    kind, target = "vosk", found
                 else:
                     log("engine=vosk 但默认 Vosk 模型不在，跳过预热")
                     return
@@ -296,7 +307,7 @@ class AsrServer:
                     "重新下载/校验")
             return "sensevoice", target
         if engine == "vosk":
-            target = model_dir or self.model_dir or str(DEFAULT_MODEL)
+            target = model_dir or self.model_dir or default_model_dir()
             if not os.path.isdir(target):
                 raise AsrRequestError(
                     "vosk_missing",
