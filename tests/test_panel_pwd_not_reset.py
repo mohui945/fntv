@@ -61,8 +61,12 @@ def test_stale_snapshot_cannot_reset_password(panel_env):
     panel.write_conf(stale)
 
     disk = panel.read_conf()
-    assert disk["panel_pwd"] == "fnos12345678", "密码被陈旧快照打回默认口令了"
+    assert panel.panel_pwd_matches("fnos12345678", disk["panel_pwd"]), \
+        "密码被陈旧快照打回默认口令了"
+    assert not panel.panel_pwd_stored_is_default(disk["panel_pwd"])
     assert disk["panel_must_change"] == "0", "改完密又被要求重新设置密码"
+    raw = open(panel.CONF_PATH, encoding="utf-8").read()
+    assert "panel_pwd=fnos12345678" not in raw, "密码不能明文落盘"
 
 
 def test_blank_password_write_keeps_existing(panel_env):
@@ -70,9 +74,11 @@ def test_blank_password_write_keeps_existing(panel_env):
     _set_pwd("fnos12345678", must_change="0")
     conf, err = panel.validate({"panel_pwd": ""})
     assert err is None, err
-    assert conf["panel_pwd"] == panel.DEFAULT_PANEL_PWD  # validate 归一成默认
+    assert conf["panel_pwd"] == panel.DEFAULT_PANEL_PWD_HASH  # validate 归一成默认口令哈希
     panel.write_conf(conf)
-    assert panel.read_conf()["panel_pwd"] == "fnos12345678"
+    disk = panel.read_conf()
+    assert panel.panel_pwd_matches("fnos12345678", disk["panel_pwd"])
+    assert disk["panel_must_change"] == "0"
 
 
 def test_first_install_still_gets_default_password(panel_env):
@@ -81,8 +87,11 @@ def test_first_install_still_gets_default_password(panel_env):
     assert err is None, err
     panel.write_conf(conf)
     disk = panel.read_conf()
-    assert disk["panel_pwd"] == panel.DEFAULT_PANEL_PWD
+    assert disk["panel_pwd"] == panel.DEFAULT_PANEL_PWD_HASH
+    assert panel.panel_pwd_matches(panel.DEFAULT_PANEL_PWD, disk["panel_pwd"])
     assert disk["panel_must_change"] == "1"
+    raw = open(panel.CONF_PATH, encoding="utf-8").read()
+    assert "panel_pwd=" + panel.DEFAULT_PANEL_PWD not in raw
 
 
 @pytest.mark.parametrize("pwd", ["fnos12345678", "another-pass-9"])
@@ -90,4 +99,42 @@ def test_real_change_password_always_applies(panel_env, pwd):
     """正常改密（新口令非默认）不受影响。"""
     _set_pwd(panel.DEFAULT_PANEL_PWD, must_change="1")
     _set_pwd(pwd, must_change="0")
-    assert panel.read_conf()["panel_pwd"] == pwd
+    disk = panel.read_conf()
+    assert panel.panel_pwd_matches(pwd, disk["panel_pwd"])
+    assert panel.panel_pwd_is_hash(disk["panel_pwd"])
+    assert pwd not in open(panel.CONF_PATH, encoding="utf-8").read()
+
+
+def test_legacy_plaintext_password_migrates_to_hash(panel_env):
+    """老版本 desktop.conf 里的明文口令：启动补齐时迁移为哈希，旧口令仍可登录。"""
+    path = panel_env / "desktop.conf"
+    path.write_text("de=tv\nuser=\npanel_user=admin\npanel_pwd=LegacyPass9\n"
+                    "panel_must_change=0\n", encoding="utf-8")
+    panel.ensure_default_panel_cred()
+    raw = path.read_text(encoding="utf-8")
+    assert "LegacyPass9" not in raw
+    disk = panel.read_conf()
+    assert panel.panel_pwd_is_hash(disk["panel_pwd"])
+    assert panel.panel_pwd_matches("LegacyPass9", disk["panel_pwd"])
+    assert not panel.panel_pwd_matches("wrong-pass", disk["panel_pwd"])
+    assert disk["panel_must_change"] == "0"
+
+
+def test_custom_password_clears_stale_must_change(panel_env):
+    """老配置自定义口令却残留 must_change=1：升级校验/启动补齐要清掉。"""
+    path = panel_env / "desktop.conf"
+    path.write_text("de=tv\npanel_user=admin\npanel_pwd=LegacyPass9\n"
+                    "panel_must_change=1\n", encoding="utf-8")
+    panel.ensure_default_panel_cred()
+    disk = panel.read_conf()
+    assert panel.panel_pwd_matches("LegacyPass9", disk["panel_pwd"])
+    assert disk["panel_must_change"] == "0"
+
+    conf, err = panel.validate({"panel_pwd": "AnotherPass9",
+                                "panel_must_change": "1"})
+    assert err is None
+    assert conf["panel_must_change"] == "0"
+    conf, err = panel.validate({"panel_pwd": panel.DEFAULT_PANEL_PWD,
+                                "panel_must_change": "0"})
+    assert err is None
+    assert conf["panel_must_change"] == "1"

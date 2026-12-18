@@ -50,6 +50,9 @@ import wave
 from pathlib import Path
 
 CONF = Path.home() / ".config" / "fnos-desktop" / "voice.json"
+# 2.7.119 起权威配置在 shared：面板用户写、桌面用户按 Users 组 0640 读。
+# 旧家目录 / 镜像留给升级前或迁移未完成时只读回退。
+SHARED = Path("/var/lib/fnos-tv/shared/voice.json")
 MIRROR = Path("/usr/local/share/fnos-tv/voice.json")
 # 唤醒词用的 Vosk 运行时/模型由面板安装后自动下载到固定目录；语音指令的
 # SenseVoice 在独立目录。这里保留两个路径给显式 Vosk 排障和本地兜底加载。
@@ -122,9 +125,9 @@ def fail(code, message):
 
 
 def load_config(path=None):
-    """用户配置优先；没有就用共享默认，再合并内置默认值。"""
+    """shared 权威配置优先；没有再回退旧家目录、共享默认，最后合并内置默认值。"""
     cfg = dict(DEFAULTS)
-    candidates = [Path(path)] if path else [CONF, MIRROR]
+    candidates = [Path(path)] if path else [SHARED, CONF, MIRROR]
     for p in candidates:
         try:
             with open(p, encoding="utf-8") as fh:

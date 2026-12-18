@@ -1,0 +1,18 @@
+#!/bin/bash
+# uninstall_callback —— 卸载后摘磁贴；用户配置（~/.config/<appname>）保留
+set -u
+APPNAME="@@APPNAME@@"
+TILE="@@TILE_NAME@@"
+LOG="${TRIM_PKGVAR}/install.log"
+PANEL="http://127.0.0.1:18620"
+MIRROR="/usr/local/share/fnos-tv/tv_apps.json"
+log() { echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null || true; }
+
+TILER="${TRIM_PKGVAR}/tv_tile.py"
+if [ -n "${TILE:-}" ] && [ -f "$TILER" ]; then
+  MERGEFLAG=""
+  [ -r "$MIRROR" ] && MERGEFLAG="--merge-json $MIRROR"
+  python3 "$TILER" --panel "$PANEL" --remove --name "$TILE" $MERGEFLAG >> "$LOG" 2>&1 || true
+  log "tile removed (merge=${MERGEFLAG:-none})"
+fi
+exit 0

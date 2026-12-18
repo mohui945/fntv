@@ -1670,14 +1670,16 @@ def install_now():
         else:
             _P.log("已关闭开机自启：不启动图形界面，登录管理器保持停止")
             _P.run(["systemctl", "stop", "lightdm"], timeout=120)
-        # 装完把入口写成明文端口（http://<NAS>:18620/）。以前这里核对的是
-        # 统一网关的上游注册，可网关式入口正是「客户端拿 https 去拼、被自签
-        # 证书拦下、点开只有拒绝连接」的源头，现在整条链路改成端口式。
+        # 装完把入口写成飞牛统一网关 socket 式（/app/fnos-desktop/ +
+        # app.sock），再核对网关里确实有这条上游。裸端口入口会让手机 App
+        # 走虚拟主机代理并拼出 fnos-desktop. 这个坏主机名。
         try:
-            if _P._apply_port_entry():
-                _P.log("入口已设为明文端口 http://<host>:%d/" % _P.C_PORTS.PANEL)
+            if _P._apply_gateway_entry():
+                _P.log("入口已设为统一网关 %s（socket=%s）"
+                       % (_P.GATEWAY_PREFIX, _P.GATEWAY_SOCKET))
+                _P.ensure_gateway_upstream()
             else:
-                _P.log("入口改写失败：应用中心里的地址可能仍是网关式")
+                _P.log("入口改写失败：应用中心里的地址可能仍是端口式")
         except Exception as exc:                   # noqa: BLE001
             _P.log("入口改写异常：%r" % (exc,))
     else:
@@ -1999,13 +2001,14 @@ def fix_runtime_ownership():
             _P.os.chmod(shared_dir, 0o755)
         except OSError:
             pass
-        fp = _P.os.path.join(shared_dir, "local.token")
-        if _P.os.path.isfile(fp):
-            try:
-                _P.os.chown(fp, uid, sgid)
-                _P.os.chmod(fp, 0o640)
-            except OSError:
-                pass
+        for name in ("local.token", "voice.json"):
+            fp = _P.os.path.join(shared_dir, name)
+            if _P.os.path.isfile(fp) and not _P.os.path.islink(fp):
+                try:
+                    _P.os.chown(fp, uid, sgid)
+                    _P.os.chmod(fp, 0o640)
+                except OSError:
+                    pass
 
     # 本机口令 / 数据库口令：内容敏感，保持 0600
     for rel in ("local.token", "db.pass"):

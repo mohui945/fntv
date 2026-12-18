@@ -166,6 +166,14 @@ def test_rekick_uses_fixed_unit_not_shell():
     assert "run(" not in code
 
 
+def test_panel_user_gets_dri_groups_and_traversable_parent():
+    """面板用户必须进 render/video 组，且能穿越到自己的 HOME。"""
+    setup = open(os.path.join(ROOT, "cmd", "privileged_setup.sh"),
+                 encoding="utf-8").read()
+    assert "audio OfficialAppUsers video render" in setup
+    assert "install -d -m 0751 -o root -g root /var/lib/fnos-desktop" in setup
+
+
 def test_no_sudoers_whitelist_remains():
     """2.7.83：提权只走 fntv-privd 守护进程，仓库里不再有 sudoers 白名单。
 

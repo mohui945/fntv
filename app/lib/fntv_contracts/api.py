@@ -79,6 +79,9 @@ ROUTES = (
     ("POST", P_DISPLAY, "session"),
     ("GET", "/api/entry-diag", "session"),
     ("GET", P_HW_DRIVERS, "session"),
+    # 2.7.128：驱动卡的「检测并安装 / 回滚」走 POST，此前只登记了 GET，
+    # 导致按钮被权限闸拦成 404「接口不存在」。
+    ("POST", P_HW_DRIVERS, "session"),
     ("GET", "/api/installed-apps", "session"),
     ("GET", P_LIVE_SOURCE, "session"),
     ("POST", P_LIVE_SOURCE, "session"),

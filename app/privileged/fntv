@@ -261,6 +261,13 @@ def act_local_token(conf, args):
     return rc, out.decode("utf-8", "replace")
 
 
+def act_voice_config(conf, args):
+    if args:
+        raise UsageError("voice-config 不接受参数")
+    rc, out = run(panel_cmd(conf, "voice-save"), timeout=30)
+    return rc, out.decode("utf-8", "replace")
+
+
 def act_status(conf, args):
     if args:
         raise UsageError("status 不接受参数")
@@ -346,6 +353,7 @@ ACTIONS = {
     "mediatv-state": act_mediatv_state,
     "mediatv-login": act_mediatv_login,
     "local-token": act_local_token,
+    "voice-config": act_voice_config,
     "status": act_status,
     "mic-boost": act_mic_boost,
     "app-start": act_app_start,

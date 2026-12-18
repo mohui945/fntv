@@ -5,7 +5,8 @@
 # 不再用 nohup + pid 文件：
 #   - 进程归 systemd 管，异常退出自动拉起（Restart=on-failure）；
 #   - 用户身份固定在 unit 里，应用中心怎么调都改不回 root；
-#   - 不再需要 app.sock（入口已改成裸端口 http://<host>:${PORT}/）。
+#   - 同时监听 ${TRIM_APPDEST}/app.sock，供飞牛统一网关 /app/fnos-desktop/
+#     反代；局域网仍直接访问 http://<host>:${PORT}/。
 # 为了兼容旧机器，stop 仍保留「按端口找本包面板」的兜底：手工以 root 起过
 # 的旧进程不会因为换成 systemd 就一直占着端口。
 set -u
@@ -40,7 +41,7 @@ unit_active() {
     systemctl is-active --quiet "${UNIT}" 2>/dev/null
 }
 
-# 入口自愈：点开这条应用必须走「裸端口 + 明文 http」。
+# 入口自愈：点开这条应用必须走「统一网关 socket 式」（/app/fnos-desktop/）。
 # entry.url 是 varchar(1024)，不能带 ::jsonb 强转（2.7.50 的教训）。
 # 优先用数据库专用角色 fntv_gw；角色还没建出来（首次安装）时才用 postgres。
 db_psql() {
@@ -54,24 +55,26 @@ db_psql() {
     fi
 }
 
-ensure_port_entry() {
+ensure_gateway_entry() {
     local rc1 rc2
     db_psql appcenter "UPDATE app_service SET
-  url = 'http://\${host}:${PORT}/',
-  default_url = 'http://\${host}:${PORT}/',
-  gateway_socket = '',
-  gateway_prefix = ''
+  type = 'iframe',
+  url = '://\${host}/app/fnos-desktop/',
+  default_url = '://\${host}/app/fnos-desktop/',
+  gateway_socket = '/var/apps/fnos-desktop/target/app.sock',
+  gateway_prefix = '/app/fnos-desktop'
 WHERE service_name = 'fnos-desktop.Application';"
     rc1=$?
     db_psql trim_sac "UPDATE entry SET
   state = 'running',
-  gateway_socket = '',
-  gateway_prefix = '',
-  url = '{\"protocol\":\"http\",\"port\":\"${PORT}\",\"path\":\"/\"}'
+  open_type = 'iframe',
+  gateway_socket = '/var/apps/fnos-desktop/target/app.sock',
+  gateway_prefix = '/app/fnos-desktop',
+  url = '{\"path\":\"/app/fnos-desktop/\"}'
 WHERE service_name = 'fnos-desktop.Application';"
     rc2=$?
     if [ "${rc1}" -eq 0 ] && [ "${rc2}" -eq 0 ]; then
-        log_msg "入口校验完成：明文端口 http://<host>:${PORT}/"
+        log_msg "入口校验完成：统一网关 /app/fnos-desktop/"
     else
         log_msg "入口校验失败（appcenter rc=${rc1} / trim_sac rc=${rc2}）"
     fi
@@ -138,7 +141,7 @@ stop_process() {
 case "${1:-}" in
     start)
         start_process || exit 1
-        ensure_port_entry
+        ensure_gateway_entry
         ;;
     stop)
         stop_process || exit 1

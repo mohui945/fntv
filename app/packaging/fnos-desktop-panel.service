@@ -11,6 +11,10 @@ Environment=HOME=@@HOME@@
 Environment=TRIM_PKGETC=@@ETC@@
 Environment=TRIM_PKGVAR=@@VAR@@
 Environment=TRIM_APPDEST=@@DEST@@
+# 统一网关（trim_http_cgi）把 /app/fnos-desktop/ 原样转发到 app.sock：
+# 需要网关挂载前缀（剥前缀走路由）和 unix socket 路径。
+Environment=FNOS_TV_PATH_PREFIX=/app/fnos-desktop
+Environment=FNOS_TV_UNIX_SOCKET=@@DEST@@/app.sock
 EnvironmentFile=-/etc/fnos-desktop/panel.env
 ExecStart=@@PY@@ @@PANEL@@ serve --port 18620
 Restart=on-failure
@@ -28,7 +32,7 @@ PrivateTmp=yes
 # /usr /boot /etc 设只读，正好够用：面板自己不需要改系统文件。
 ProtectSystem=full
 ProtectControlGroups=yes
-ReadWritePaths=@@ETC@@ @@VAR@@ /usr/local/share/fnos-tv /usr/local/share/fnos-tv-voice /var/lib/fnos-tv /run/fntv @@HOME@@ @@USERTOKDIR@@
+ReadWritePaths=@@DEST@@ @@ETC@@ @@VAR@@ /usr/local/share/fnos-tv /usr/local/share/fnos-tv-voice /var/lib/fnos-tv /run/fntv @@HOME@@ @@USERTOKDIR@@
 
 [Install]
 WantedBy=multi-user.target

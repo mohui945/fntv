@@ -57,16 +57,22 @@ fi
 # 读回直接 permission denied，入口自愈静默失败 —— 首装必须一次给全。
 su - postgres -c "psql -d appcenter -q -v ON_ERROR_STOP=1" >> "${LOG}" 2>&1 <<'SQL'
 GRANT USAGE ON SCHEMA public TO fntv_gw;
-GRANT SELECT (service_name, url, default_url, gateway_socket, gateway_prefix),
-      UPDATE (url, default_url, gateway_socket, gateway_prefix)
+GRANT SELECT (id, app_id, service_name, type, url, default_url, gateway_socket, gateway_prefix),
+      UPDATE (type, url, default_url, gateway_socket, gateway_prefix)
   ON TABLE app_service TO fntv_gw;
+-- 应用中心每次升级都会重建 app_service（自增新 id），但 app_shortcut 仍指着
+-- 旧 service_id，导致 service/list 的 shortcuts 变空、手机端快捷方式点不开。
+-- 入口自愈顺手把这条应用的快捷方式对到当前 service 行。
+GRANT SELECT (id, app_id, service_id, type),
+      UPDATE (service_id)
+  ON TABLE app_shortcut TO fntv_gw;
 SQL
 rc_app=$?
 
 su - postgres -c "psql -d trim_sac -q -v ON_ERROR_STOP=1" >> "${LOG}" 2>&1 <<'SQL'
 GRANT USAGE ON SCHEMA public TO fntv_gw;
-GRANT SELECT (service_name, state, url, gateway_socket, gateway_prefix),
-      UPDATE (state, gateway_socket, gateway_prefix, url)
+GRANT SELECT (service_name, open_type, state, url, gateway_socket, gateway_prefix),
+      UPDATE (open_type, state, gateway_socket, gateway_prefix, url)
   ON TABLE entry TO fntv_gw;
 SQL
 rc_sac=$?

@@ -116,9 +116,11 @@ def test_apply_only_changes_given_field(panel):
     after = _conf(panel)
     assert after["audio"] == "0"
     # version 是 write_conf 每次按当前包重算的，不算「被改动的配置项」。
-    skip = {"audio", "version"}
+    skip = {"audio", "version", "panel_pwd"}
     assert {k: v for k, v in after.items() if k not in skip} == \
            {k: v for k, v in before.items() if k not in skip}
+    assert panel.panel_pwd_matches("s3cret", after["panel_pwd"])
+    assert panel.panel_pwd_is_hash(after["panel_pwd"])
 
 
 def test_apply_explicit_empty_value_does_clear(panel):
@@ -137,7 +139,10 @@ def test_keep_pwd_preserves_saved_password(panel):
     (panel._etc / "desktop.conf").write_text(EXISTING, encoding="utf-8")
 
     assert _run(panel, ["apply", "--de", "tv", "--keep-pwd"]) == 0
-    assert _conf(panel)["panel_pwd"] == "s3cret"
+    after = _conf(panel)
+    assert panel.panel_pwd_matches("s3cret", after["panel_pwd"])
+    assert panel.panel_pwd_is_hash(after["panel_pwd"])
+    assert "panel_pwd=s3cret" not in (panel._etc / "desktop.conf").read_text(encoding="utf-8")
 
 
 def test_apply_on_fresh_install_equals_defaults(panel):
@@ -197,7 +202,8 @@ def test_fresh_install_enables_default_password(panel):
     assert _run(panel, ["apply", "--de", "tv", "--panel-pwd", ""]) == 0
 
     conf = _conf(panel)
-    assert conf["panel_pwd"] == "123456789", "空值必须回落成默认口令"
+    assert panel.panel_pwd_matches("123456789", conf["panel_pwd"]), "空值必须回落成默认口令"
+    assert panel.panel_pwd_is_hash(conf["panel_pwd"])
     assert conf["panel_must_change"] == "1", "默认口令必须带着改密标记"
     assert conf["panel_user"] == "admin"
     assert not Path(panel.INITIAL_PWD_PATH).exists(), "不再留初始随机口令文件"
@@ -211,6 +217,8 @@ def test_apply_empty_password_removes_stale_initial_file(panel):
     assert _run(panel, ["apply", "--de", "tv", "--panel-pwd", ""]) == 0
 
     conf = _conf(panel)
-    assert conf["panel_pwd"] == "123456789"
-    assert conf["panel_must_change"] == "1"
+    # 已有自定义口令时，陈旧/空白快照不得把口令打回默认（BUG-5 守卫）。
+    assert panel.panel_pwd_matches("old-secret", conf["panel_pwd"])
+    assert panel.panel_pwd_is_hash(conf["panel_pwd"])
+    assert conf["panel_must_change"] == "0"
     assert not Path(panel.INITIAL_PWD_PATH).exists()

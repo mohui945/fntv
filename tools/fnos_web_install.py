@@ -281,7 +281,6 @@ def main():
         {"key": "wizard_stop_deps", "value": "true"},
         {"key": "wizard_user", "value": ""},
         {"key": "wizard_root_login", "value": "false"},
-        {"key": "wizard_panel_pwd", "value": ""},
     ]
     r2 = api(c, base + "/app-center/v1/update/task",
              {"appName": a.app,

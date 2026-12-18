@@ -1,0 +1,28 @@
+; @@APPNAME@@ 网页设置服务（由 fpk install_callback 渲染安装，勿手改）
+; 浏览器/应用中心面板打开 http://<NAS地址>:@@WEB_PORT@@ 配置全部设置。
+; 以电视桌面登录用户运行：读写的是该用户 ~/.config/@@APPNAME@@/config.json，
+; 电视端进程与它共用同一份配置，保存后电视端重启即生效。
+[Unit]
+Description=@@APPNAME@@ 网页设置
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@@TV_USER@@
+Environment=HOME=/home/@@TV_USER@@
+Environment=PYTHONUNBUFFERED=1
+; 统一网关 socket（FN Connect 外网）：局域网走 TCP 端口，外网走这个 socket
+Environment=APP_UNIX_SOCKET=@@APPDIR@@/app.sock
+Environment=APP_PATH_PREFIX=/app/@@APPNAME@@
+WorkingDirectory=@@APPDIR@@
+ExecStart=/usr/bin/env python3 @@APPDIR@@/webconfig.py --port @@WEB_PORT@@
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=8
+Nice=5
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -157,6 +157,11 @@ def test_config_api_rejects_short_password(panel_env):
         code, body, _h = _http("POST", base + "/api/config", {"panel_pwd": "B"},
                                cookie=cookie)
         assert code == 400, body
+        assert "修改面板密码" in json.loads(body)["error"]
+        # 专用改密接口同样不能把口令改成 1 位
+        code, body, _h = _http("POST", base + "/api/panel/change-password",
+                               {"old": "Passw0rdA", "new": "B"}, cookie=cookie)
+        assert code == 400, body
         assert "至少" in json.loads(body)["error"]
     finally:
         srv.shutdown()

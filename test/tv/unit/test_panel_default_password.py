@@ -217,7 +217,8 @@ def test_legacy_empty_password_upgrades_to_forced_change(panel, http):
         "panel_pwd=\n", encoding="utf-8")
     panel.ensure_default_panel_cred()
     conf = panel.read_conf()
-    assert conf["panel_pwd"] == DEFAULT_PWD
+    assert conf["panel_pwd"] == panel.DEFAULT_PANEL_PWD_HASH
+    assert panel.panel_pwd_matches(DEFAULT_PWD, conf["panel_pwd"])
     assert conf["panel_must_change"] == "1"
     assert conf["panel_user"] == "admin"
 
@@ -242,7 +243,8 @@ def test_blank_password_box_in_settings_keeps_current_password(panel, http):
                          cookie=cookie)
     assert code == 200, body[:200]
     conf = panel.read_conf()
-    assert conf["panel_pwd"] == NEW_PWD, "空密码框把已设的密码清掉了"
+    assert panel.panel_pwd_matches(NEW_PWD, conf["panel_pwd"]), "空密码框把已设的密码清掉了"
+    assert panel.panel_pwd_is_hash(conf["panel_pwd"])
     assert conf["panel_must_change"] == "0"
 
 

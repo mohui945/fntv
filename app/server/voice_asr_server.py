@@ -61,6 +61,8 @@ def default_model_dir():
     return ""
 SENSE_MODEL = Path("/usr/local/share/fnos-tv-voice/sense-voice")
 CONF = Path.home() / ".config" / "fnos-desktop" / "voice.json"
+SHARED = Path("/var/lib/fnos-tv/shared/voice.json")
+MIRROR = Path("/usr/local/share/fnos-tv/voice.json")
 SAMPLE_RATE = 16000
 CHUNK = 1600                      # 100ms 一帧，和识别器的内部帧长对齐
 PROTOCOL = 5                      # 和启动器的 ping/pong 握手版本，改协议就 +1
@@ -122,14 +124,15 @@ def sense_ready(path) -> bool:
 
 
 def read_voice_conf():
-    """读桌面用户的 voice.json，只取预热需要的三项；读不到就当 auto。"""
-    try:
-        with open(CONF, encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            return data
-    except (OSError, ValueError):
-        return {}
+    """读 shared/voice.json（兼容旧家目录与旧镜像），读不到就当空配置。"""
+    for path in (SHARED, CONF, MIRROR):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            continue
     return {}
 
 

@@ -113,8 +113,13 @@ def test_packaging_metadata_matches_contracts():
 
     ui = json.loads(open(os.path.join(ROOT, "app", "ui", "config"),
                          encoding="utf-8").read())
-    raw = json.dumps(ui, ensure_ascii=False)
-    assert '"%d"' % C_PORTS.PANEL in raw
+    entry = ui[".url"]["fnos-desktop.Application"]
+    # 统一网关式入口不再写独立端口，改走同源 /app/fnos-desktop/ + app.sock。
+    assert entry["type"] == "iframe"
+    assert entry["url"] == "/app/fnos-desktop/"
+    assert entry["gatewayPrefix"] == "/app/fnos-desktop"
+    assert entry["gatewaySocket"] == "app.sock"
+    assert "port" not in entry
 
     panel_unit = open(os.path.join(ROOT, "app", "packaging",
                                    "fnos-desktop-panel.service"),

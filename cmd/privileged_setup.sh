@@ -38,7 +38,9 @@ id -u "${BUNDLE_USER}" >/dev/null 2>&1 || {
 # OfficialAppUsers：本机 postgres 的 unix socket 只授这个组 rw（socket 文件
 # 0660 + ACL group:OfficialAppUsers）。不给这个组，面板连不上 socket，数据库
 # 专用角色用不了 —— 真机首测就在这里栽过。
-for g in audio OfficialAppUsers; do
+# video/render：面板的硬解体检子进程要打开 /dev/dri/renderD128 做真实
+# vaInitialize；不在 render 组里会直接 EACCES，把正常显卡误判成「硬解不可用」。
+for g in audio OfficialAppUsers video render; do
     getent group "${g}" >/dev/null 2>&1 || continue
     if id -nG "${BUNDLE_USER}" 2>/dev/null | tr ' ' '\n' | grep -qx "${g}"; then
         continue
@@ -144,7 +146,9 @@ fi
 rm -f /etc/sudoers.d/fnos-desktop.tmp 2>/dev/null || true
 
 # ---------------------------------------------------------------- 4. 目录属主
-install -d -m 0750 -o root -g root /var/lib/fnos-desktop
+install -d -m 0751 -o root -g root /var/lib/fnos-desktop
+# 0751：/var/lib/fnos-desktop 是面板 HOME 的父目录，包用户必须能穿越进入
+# home；不给 r 所以列不出 root 的 monitor/rollback 等目录（它们仍是 0700）。
 install -d -m 0700 -o root -g root /var/lib/fnos-desktop/monitor
 install -d -m 0750 -o "${BUNDLE_USER}" -g "${BUNDLE_USER}" /var/lib/fnos-desktop/home
 install -d -m 0700 -o "${BUNDLE_USER}" -g "${BUNDLE_USER}" /run/fntv
@@ -209,6 +213,14 @@ if [ -s "${SHARED_TOKEN}" ]; then
     chown "${BUNDLE_USER}:${DESKTOP_GROUP}" "${SHARED_TOKEN}" 2>/dev/null
     chmod 0640 "${SHARED_TOKEN}" 2>/dev/null
     plog "本机口令已就绪：${BUNDLE_USER}:${DESKTOP_GROUP} 0640"
+fi
+# 语音配置从桌面用户家目录（0700，面板降权后读写都 EACCES）迁到 shared。
+# 旧文件保留不动，只复制一份到新路径；已是合法 shared 配置时不覆盖。
+if [ -n "${DESKTOP_HOME}" ]; then
+    FNTV_DESKTOP_USER="${DESKTOP_USER}" \
+    TRIM_APPDEST="${APPDEST}" TRIM_PKGETC="${PKGETC}" TRIM_PKGVAR="${PKGVAR}" \
+        "${PYBIN}" "${PANEL}" voice-migrate-root >> "${LOG}" 2>&1 \
+        || plog "旧语音配置迁移失败（不影响安装，保存一次语音配置即可重建）"
 fi
 # 两个口令文件必须 0600：本机口令、数据库口令
 for f in /var/lib/fnos-tv/local.token /var/lib/fnos-tv/db.pass; do

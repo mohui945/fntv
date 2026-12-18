@@ -6,7 +6,7 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['_ai_quota_load', '_ai_quota_save', 'ai_quota_take', 'Handler', '_native_path_allowed', 'native_cmd_ok', 'normalize_tv_app_entries', '_carry_voice', '_tv_apps_write', '_tv_conf_load', '_layout_key', '_layout_catalog', '_layout_home', '_layout_state', '_layout_auto_pos', '_layout_reset', '_layout_move', 'builtin_plugins_dir', 'ensure_builtin_plugins', 'plugin_sandbox_status', '_plugins_state', '_drop_plugin_from_conf', 'app_start_pkg', '_plugin_cli', '_report_dead_entries', 'sync_new_apps_into_conf', '_sync_new_apps_into_conf_unlocked', '_self_signed_cert', '_panel_tls_context', '_PanelHTTPServer', '_UnixHTTPServer', 'cmd_serve', 'LOCAL_API_PREFIX', 'LOCAL_APP_PREFIX', 'LOCAL_VOICE_PREFIX', 'SECRET_PATHS', 'SECRET_POST_PATHS', 'APP_PKG_RE', 'MUST_CHANGE_PATHS']
+__all__ = ['_ai_quota_load', '_ai_quota_save', 'ai_quota_take', 'Handler', '_native_path_allowed', 'native_cmd_ok', 'normalize_tv_app_entries', '_carry_voice', '_tv_apps_write', '_tv_conf_load', '_layout_key', '_layout_catalog', '_layout_home', '_layout_state', '_layout_auto_pos', '_layout_reset', '_layout_move', 'builtin_plugins_dir', 'ensure_builtin_plugins', 'plugin_sandbox_status', '_plugins_state', '_drop_plugin_from_conf', 'app_start_pkg', '_plugin_cli', '_report_dead_entries', 'sync_new_apps_into_conf', '_sync_new_apps_into_conf_unlocked', '_self_signed_cert', '_panel_tls_context', '_PanelHTTPServer', '_UnixHTTPServer', '_gateway_socket_path', '_serve_gateway_socket', 'cmd_serve', 'LOCAL_API_PREFIX', 'LOCAL_APP_PREFIX', 'LOCAL_VOICE_PREFIX', 'SECRET_PATHS', 'SECRET_POST_PATHS', 'APP_PKG_RE', 'MUST_CHANGE_PATHS']
 
 def _ai_quota_load():
     try:
@@ -69,9 +69,10 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
     TOKEN_COOKIE = "fdpwd"
 
     def _password(self):
-        # 兜底默认口令：老配置里 panel_pwd 为空（升级前是「局域网免密」）时，
-        # 不能退回空密码分支，而是按默认口令要求登录、再强制改密。
-        return _P.read_conf().get("panel_pwd") or _P.DEFAULT_PANEL_PWD
+        # 返回配置里存的凭据域键：正常是 PBKDF2 哈希；老配置可能是明文/空。
+        # 只作为 TOKENS 的分域键，不参与密码明文比较（比较走
+        # _P.panel_pwd_matches）。空值按默认口令语义处理。
+        return _P.read_conf().get("panel_pwd") or _P.DEFAULT_PANEL_PWD_HASH
 
     def _panel_user(self):
         return str(_P.read_conf().get("panel_user") or _P.DEFAULT_PANEL_USER).strip() \
@@ -86,7 +87,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         conf = _P.read_conf()
         if _P.norm_bool(conf.get("panel_must_change"), "0") == "1":
             return True
-        return (conf.get("panel_pwd") or "") in ("", _P.DEFAULT_PANEL_PWD)
+        return _P.panel_pwd_stored_is_default(conf.get("panel_pwd"))
 
     def _strip_prefix(self, path):
         """剥掉飞牛统一网关留下的 /app/<app> 前缀。
@@ -628,7 +629,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         want = self._password()
         # 账号 + 密码都对才发 token。账号只是登录标识（不做权限分级），
         # 但仍然要校验——否则登录页上的「账号」就是摆设。
-        if (supplied and _P._const_eq(supplied, want)
+        if (supplied and _P.panel_pwd_matches(supplied, want)
                 and _P._const_eq(supplied_u, self._panel_user())):
             _P._login_note(ip, True)
             tok = self._issue_token()
@@ -649,10 +650,12 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         return
 
     def _post_change_password(self, data):
-        data = self._body()
+        # 请求体已在 POST 分发处统一读好并传入（POST_ROUTES 语义），这里
+        # 不能再调 _body()：第二次 read(Content-Length) 会把连接卡满超时。
+        data = data if isinstance(data, dict) else {}
         old = str(data.get("old") or "")
         new = str(data.get("new") or "")
-        if not _P._const_eq(old, self._password()):
+        if not _P.panel_pwd_matches(old, self._password()):
             _P._login_note(self.client_address[0], False)
             self._json({"ok": False, "error": "当前密码不正确"}, 403)
             return
@@ -663,20 +666,19 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
             self._json({"ok": False, "error": why}, 400)
             return
         conf = _P.read_conf()
-        conf["panel_pwd"] = new
+        conf["panel_pwd"] = _P.hash_panel_pwd(new)
         conf["panel_must_change"] = "0"
         _P.write_conf(conf)      # 写盘顺手清空全部旧 token
-        tok = self._issue_token()
         _P.log("面板密码已修改（账号 %s，来源 %s）"
             % (self._panel_user(), self.client_address[0]))
-        # 换发新 token：write_conf 清空了全部旧 token，不在这里补一张
-        # Cookie，用户改完密码立刻跳首页就会被踢回登录页。
-        body = _P.json.dumps({"ok": True}).encode("utf-8")
+        # 改密成功后不换发新 token：所有已登录页面（包括当前页）都应立即
+        # 退出，浏览器清掉旧 Cookie 后由前端跳到登录页，用新密码重新登录。
+        body = _P.json.dumps({"ok": True, "relogin": True}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Set-Cookie",
-                         "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
-                         % (self.TOKEN_COOKIE, tok, _P.TOKEN_TTL))
+                         "%s=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                         % self.TOKEN_COOKIE)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1495,6 +1497,7 @@ class _UnixHTTPServer(_P.ThreadingMixIn, _P.UnixStreamServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
     # Linux: SO_PEERCRED = 17，struct ucred {pid, uid, gid}
     _SO_PEERCRED = 17
@@ -1511,6 +1514,54 @@ class _UnixHTTPServer(_P.ThreadingMixIn, _P.UnixStreamServer):
         except (OSError, ValueError, ImportError):
             pass
         return sock, (peer, 0)
+
+
+def _gateway_socket_path():
+    """统一网关转发的 unix socket 路径（由 systemd 单元注入）。"""
+    path = _P.os.environ.get("FNOS_TV_UNIX_SOCKET") or ""
+    if not path:
+        path = _P.os.path.join(_P.APPDEST, "app.sock")
+    return path
+
+
+def _serve_gateway_socket(sock_path=None):
+    """在 unix socket 上监听飞牛统一网关（trim_http_cgi）转发的请求。
+
+    app.sock 由面板用户创建、权限 0600（只有 root 的网关进程连得进来）；
+    异常退出后 3 秒重建。与 TCP 18620 共存：局域网直连走 18620，手机 App /
+    Web UI 走 /app/fnos-desktop/ 网关路径。
+    """
+    path = sock_path or _gateway_socket_path()
+
+    def _run():
+        while True:
+            srv = None
+            try:
+                _P.os.makedirs(_P.os.path.dirname(path), exist_ok=True)
+                try:
+                    _P.os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                srv = _UnixHTTPServer(path, _P.Handler)
+                try:
+                    _P.os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                _P.log("应用网关 socket 已启动：%s（prefix=%s）"
+                       % (path, _P._path_prefix()))
+                srv.serve_forever()
+            except Exception as exc:               # noqa: BLE001
+                _P.log("应用网关 socket 启动失败：%r（3 秒后重试）" % (exc,))
+                if srv is not None:
+                    try:
+                        srv.server_close()
+                    except Exception:              # noqa: BLE001
+                        pass
+                _P.time.sleep(3)
+
+    th = _P.threading.Thread(target=_run, name="gateway-socket", daemon=True)
+    th.start()
+    return th
 
 
 def cmd_serve(args):
@@ -1587,6 +1638,10 @@ def cmd_serve(args):
         raise SystemExit("本机口令写不进去（%s）：面板拒绝启动" % _P.local_auth.AUTH_PATH)
     _P.log("本机口令就绪：%s（%s）" % (_P.local_auth.AUTH_PATH,
                                   "新建" if _created else "已有"))
+
+    # 统一网关 socket 与 TCP 面板双栈监听：手机 App/Web UI 经 /app/fnos-desktop/
+    # 网关路径进来，局域网仍可直接访问 18620。
+    _serve_gateway_socket()
 
     server = _P._PanelHTTPServer(("0.0.0.0", args.port), _P.Handler)
     server.daemon_threads = True

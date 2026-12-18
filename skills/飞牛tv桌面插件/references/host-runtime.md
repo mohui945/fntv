@@ -1,0 +1,134 @@
+# 清单字段与宿主运行时
+
+## PLUGIN 清单（宿主 `app/server/fnos_tv_plugin.py::normalize_manifest()` 校验）
+
+| 字段 | 规则 | 备注 |
+|---|---|---|
+| `api` | 只能是 1，可省略（单文件插件自动补） | 比桌面新的契约会被拒 |
+| `id` | 2–32 位 `[a-z0-9_-]` | 决定安装目录，装上后不可改 |
+| `name` | ≤16 字 | 首页卡片下面的名字 |
+| `version` | `x.y.z` | 升级只改它，位置/数据保留 |
+| `author` | ≤32 字 | |
+| `desc` | ≤120 字 | 面板里显示 |
+| `kind` | `tile`（默认）/ `pet` | `pet` 不能带 `tile`，见 SKILL.md 桌面宠物一节 |
+| `tile.layout` | `custom`/`hero`/`gauge`/`list`/`media`/`spark` | 非 custom 走内置模板，缺省 `hero` |
+| `tile.size` | `[列, 行]`，1–5 × 1–4 | 首页 5 列 × 4 排；旧写法 `span` 1/2 仍兼容 |
+| `tile.canvas` | `[宽, 高]`，各 2–24，缺省 10×10 | 见 blocks.md |
+| `tile.refresh` | 30–3600 秒，缺省 600 | 桌面按点请一次 `tile.render` |
+| `tile.fallback_text` | ≤24 字 | 拿不到数据时的占位 |
+| `pages` | ≤4 个，id `[a-z0-9_-]{1,24}`；`kind=web` 给 `port`(1024–65535，只许回环)+`path`(≤120)+`title`(≤24)；`kind=native` 给包内相对 `cmd`+`args`(≤8 个、每个 ≤64) | 插件自带全屏页面时用 |
+| `on_ok` | `page`(要指向 pages 里的 id) / `cmd` / `event`(转给 `@p.on("ok")`) | 不写就是「没有页面」提示 |
+| `config` | 面板可改的键值项，进 `ctx.config`，≤12 项：`{key,label,type,default}`，key `[a-zA-Z0-9_.-]{1,24}`，type `text/number/select/bool`，label ≤24，select options ≤12 | |
+| `permissions` | ≤12 项，前缀 `net.` / `exec:` / `read:` / `notify.` | 只是声明，按需写 |
+| `voice` | 语音关键词声明（可选） | 让「打开仪表盘」这类说法能路由到插件 |
+| `icon` | 面板里显示的图标名（可选） | |
+| `pet` | 仅 `kind="pet"`：`size` 48–720（缺省 200）、`fps` 帧版 2–24（`engine="rig"` 时 2–60）、`speed` 40–900、`say` `bubble`/`subtitle`（缺省 subtitle）、`engine` `frames`/`rig`（`rig` 需 `assets` 贴图目录名，缺省 `pet_douya`） | |
+
+`PLUGIN` 必须是字面量：面板用 `ast.literal_eval` 静态读，**不 import**（面板不执行插件代码，
+只做静态校验）。写成 `PLUGIN = dict(id=...)` 或引用变量会被判成「PLUGIN 只能是字面量」。
+单文件插件源码上限 512KB（`MAX_SOURCE_BYTES`）；兼容老 `.fntvp` zip 包（解压上限 20MB）。
+
+## SDK 用法（`app/server/fntv_plugin.py`，部署为 `fntv_plugin`）
+
+```python
+from fntv_plugin import Plugin
+p = Plugin(PLUGIN["id"])
+
+@p.tile                                  # 磁贴渲染：返回 payload，宿主超时 0.8s
+def tile(ctx):
+    return {"canvas": [5, 15], "blocks": [...]}
+
+@p.on("ok")                              # 遥控器 OK（清单 on_ok 要写 event/ok）
+def on_ok(ctx):
+    p.toast("刷新了")                     # 16 字内浮层
+    return None                          # 返回 dict 也会被当成新 payload
+
+p.every(2, _sample)                      # 周期任务：普通调用，不是装饰器！
+p.run()                                  # 阻塞读 stdin，必须最后一行
+```
+
+| 方法 | 作用 |
+|---|---|
+| `p.push(payload)` | 主动更新磁贴。桌面侧有合并窗口：1 秒内多次 push 只留最后一份并触发一次重绘；单条超 256KB 本地拦下并回 error `payload_too_large` |
+| `p.toast(text, ms=1600)` | 屏幕浮层提示，60 字截断 |
+| `p.speak(text)` | 走助手朗读通道（没装语音资源时静默跳过） |
+| `p.open(page_id)` | 让桌面跳到本插件的某个页面 |
+| `p.log(msg, level="info")` | 写插件日志（`fnos-tv-plugin logs <id>`） |
+| `p.pet_def(frames)` | 宠物：交贴图/帧表规格（`kind="pet"` 用） |
+| `p.pet_state(state, to=None, flip=None)` | 宠物：报状态（走/坐/睡）、目标与朝向 |
+| `p.ctx.get(key, default)` | 读面板里配的 `config` |
+| `p.ctx.unit` | 当前 unit（卡片短边 × 0.78） |
+| `p.ctx.data_dir` / `p.ctx.path(...)` | 可写数据目录（= 插件进程 `HOME`，`~/.cache/fnos-tv/plugins`；**所有插件共用**，存自己的东西请带插件名前缀） |
+
+`ctx` 还带 `screen`（屏幕逻辑尺寸/unit）、`tile`（本卡尺寸）、`theme`、`locale`、`host`。
+
+## 消息与超时（宿主 `app/server/fnos_tv_plugin_host.py`）
+
+- 每个插件一个子进程，一行一条 JSON（单行上限 1MB，超长行整条丢并记日志）。
+- 宿主发：`hello`(2s) / `tile.render`(0.8s) / `tile.action`(0.4s) / `config.set` /
+  `suspend` / `resume` / `shutdown`。
+- 插件发不带 `id` 的通知：`tile.update` / `toast` / `speak` / `open` / `log` /
+  `pet.def` / `pet.state`（宠物专用）。
+- 宿主维护的等待回包表 `_inbox` 上限 `MAX_INBOX=256`（正常只有一个在途请求），满或超时会
+  清掉对应 id；payload 上限 `MAX_PAYLOAD_BYTES=256KB`（整条丢）；push 合并窗口
+  `PAYLOAD_MIN_INTERVAL=1.0s`，落盘合并 `CACHE_MIN_INTERVAL=1.0s`。
+- 连续 3 次失败 → 状态 `error`，磁贴右上角黄点；进程退出后按 5/15/60 秒退避重起。
+- 首页不可见满 60 秒发 `suspend`，10 分钟杀进程；回到前台重起，先画磁盘缓存的旧 payload。
+- `status`：`idle` / `starting` / `ready` / `error` / `asleep`。磁贴「加载中…」= 还没拿到 payload。
+- **沙箱**：2.7.35 起子进程套 `bwrap`（`/usr/bin/bwrap`）；2.7.83 起找不到 bwrap 直接拒跑
+  （fail-closed，`SANDBOX_UNAVAILABLE_MSG`），面板 `/api/tv-plugins/upload` 此时回 409。
+  沙箱内 `/home`、`/root`、`/tmp`、`/run`、`/var`、`/vol1`–`/vol4`、`/media`、`/mnt`、`/opt`、
+  `/srv`、`/boot` 是空 tmpfs；`/proc` 单独挂载；`/etc` 等系统目录只读（还挂回 DNS
+  `/etc/resolv.conf`）；插件目录只读、`data_dir` 可写；`--unshare-pid/ipc/uts/cgroup`。
+
+## 文件系统布局
+
+| 路径 | 内容 |
+|---|---|
+| `/var/lib/fnos-tv/plugins/<id>/<ver>/main.py` | 插件本体（安装时拷进来，root 才可写） |
+| `/var/lib/fnos-tv/plugins.json` | 注册表（v:1）：启用状态、首页 `pos`、manifest 摘要；旧位置 `/usr/local/share/fnos-tv/plugins.json` 自动迁移 |
+| `/var/lib/fnos-tv/plugin-logs/<id>.log` | 插件日志（launcher 有写权限）；launcher 写不了才退到 `~/.cache/fnos-tv/plugins/logs/<id>.log`，CLI 依次找这两处和 `/tmp/fnos-tv-plugin-logs` |
+| `~/.cache/fnos-tv/plugins/` | 插件进程 `HOME` 与 `ctx.data_dir`（桌面用户下，如 `/home/mohui945/.cache/fnos-tv/plugins`），**所有插件共用**；宿主也把 payload 快照 `<id>.json` 放这里 |
+| `/tmp/fnos-tv-ctl-1000` | 桌面控制口（unix socket，uid=1000 时；随登录用户 uid 变） |
+| `/usr/local/apps/@appcenter/fnos-desktop/server/builtin-plugins/` | 内置插件（weather/sysmon/pet_douya，打包时从 `plugins/examples/` 拷入），安装后自动登记但默认停用，不可卸载 |
+
+插件源码不在 fpk 插件目录里：`plugins/examples/*.py` 只是仓库里的源码，装法永远是
+`fnos-tv-plugin install <文件>` 或面板「桌面插件」上传。
+
+## 调试命令（CLI 源 `app/server/tv_plugin_register.py`，装为 `/usr/local/bin/fnos-tv-plugin`）
+
+```bash
+sudo fnos-tv-plugin install <file.py|file.fntvp>   # 装/升级（写 /var/lib/fnos-tv 要 root）
+fnos-tv-plugin list                                # id / name / version / size / 位置 / permissions
+fnos-tv-plugin validate <file.py>                  # 只跑清单校验，不装
+fnos-tv-plugin info <id>                           # 清单与安装详情
+fnos-tv-plugin logs [id] [-n 行数]                 # 插件自己 log() 的内容
+fnos-tv-plugin enable <id> / disable <id>          # 启停
+fnos-tv-plugin uninstall <id> [--purge-data]       # 卸载（--purge-data 连数据一起清）
+
+echo '{"t":"plugin_state"}' | nc -U /tmp/fnos-tv-ctl-1000
+# {"workers":["weather","sysmon"],"tiles":[{"pid":"sysmon","version":12,"status":"ready","blocks":9}]}
+```
+
+`version` 每变一次说明桌面重画过一帧——数字一直涨而屏幕不动，问题在渲染不在数据。
+
+## 首页落位
+
+- 装完即进首页空格：宿主按 `size` 找第一块放得下的空矩形，放不下先减行再减列；
+  完全放不下就**不上首页**（面板「桌面插件」页仍显示已装/可调），不会进「全部应用」。
+- 内置插件装好后首次都在停用状态（`enabled=false`），面板点开启才上桌面。
+- 面板「桌面插件」页有一块 5×4 的格子，拖动能改 `pos`（不能重叠/越界），存进注册表，
+  电视端 3 秒内跟随。
+- 想强制某个位置：改注册表里的 `pos`（或面板拖），别在插件里做。
+
+## 与宿主代码的分工
+
+| 只改插件文件 | 改宿主（要重新打包装机） |
+|---|---|
+| 数据怎么取、排版怎么写、`p.every` 节奏 | 新增块类型、新增内置图标、新权限前缀、新的 `on_ok` 类型、新清单字段 |
+| `fnos-tv-plugin install` 即可 | `tools/build_fpk.sh` → 应用中心装 → 再验证 |
+
+宿主相关文件：`app/server/fnos_tv_plugin.py`（清单/块校验）、`fnos_tv_tile.py`（渲染）、
+`fnos_tv_plugin_host.py`（进程/超时/沙箱）、`fnos-tv-launcher.py`（首页落位与 1 秒 tick）、
+`fnos_tv_pet.py` / `fnos_tv_pet_rig.py`（宠物引擎）、`fntv_plugin.py`（SDK 本体）、
+`tv_plugin_register.py`（CLI）。接口全文另见仓库 `docs/plugin-api.md`。

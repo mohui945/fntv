@@ -22,6 +22,14 @@ def test_every_mapped_route_is_registered_and_has_handler():
     registered = {p for _m, p, _c in contracts_api.ROUTES}
     missing = mapped - registered
     assert not missing, "路由表含未登记接口：%r" % sorted(missing)
+    # 权限表按 (方法, 路径) 匹配，只登记 GET 不够：2.7.83 漏登记 POST /api/install、
+    # 2.7.128 漏登记 POST /api/hw-drivers 都是按钮直接吃 404「接口不存在」。
+    for method, routes in (("GET", handler.GET_ROUTES),
+                           ("POST", dict(list(handler.POST_RAW_ROUTES.items())
+                                         + list(handler.POST_ROUTES.items())))):
+        for path in routes:
+            assert contracts_api.route_class(method, path) is not None, (
+                "%s %s 未在权限表登记" % (method, path))
     for path, name in handler.GET_ROUTES.items():
         assert callable(getattr(handler, name, None)), (path, name)
     for path, name in list(handler.POST_RAW_ROUTES.items()) + list(handler.POST_ROUTES.items()):
@@ -48,3 +56,9 @@ def test_raw_body_routes_stay_before_json_body_parse():
     import inspect
     src = inspect.getsource(panel.Handler.do_POST)
     assert src.index("POST_RAW_ROUTES") < src.index("data = self._body()")
+
+
+def test_hw_driver_post_route_is_registered():
+    """2.7.128：驱动卡「检测并安装 / 回滚」POST 必须过权限表，不再 404。"""
+    assert contracts_api.route_class("POST", "/api/hw-drivers") == "session"
+    assert contracts_api.route_class("GET", "/api/hw-drivers") == "session"

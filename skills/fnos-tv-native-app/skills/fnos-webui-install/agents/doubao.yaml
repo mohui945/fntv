@@ -1,0 +1,7 @@
+interface:
+  display_name: "飞牛应用网页安装"
+  short_description: "通过 fnOS Web UI 手动安装 fpk 并验证"
+  default_prompt: "使用 $fnos-webui-install 帮我完成……"
+
+policy:
+  allow_implicit_invocation: true

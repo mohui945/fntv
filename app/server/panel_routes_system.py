@@ -130,30 +130,17 @@ class SystemRoutesMixin:
                             "error": "息屏时间要在 0～%d 秒之间（0 = 不自动息屏）"
                                      % _P.SCREEN_IDLE_MAX}, 400)
                 return
-        if "panel_pwd" in data:
-            pwd_val = str(data["panel_pwd"])
-            # 2026-12-11：空串不再等于「免密」，而是「保持原密码」。
-            # 设置页每次保存都会把这个框原样交上来，如果按旧语义当成
-            # 清空，用户改个音量就会把密码打回默认口令、连带被踢去改密页。
-            if pwd_val in ("", "__KEEP__"):
-                merged["panel_pwd"] = current["panel_pwd"]
-            elif pwd_val == current["panel_pwd"]:
-                # 原样交回同一份口令（含老机器上少于 8 位的）：不算改密。
-                merged["panel_pwd"] = pwd_val
-            else:
-                # 审计 V4-A1（2026-12-14）：这条通用入口以前只看长度上限，
-                # 于是拿得到会话的人可以把口令改成 1 位，跟专用改密接口
-                # 的 8～64 位策略对不上。统一走 pwd_policy_error()。
-                why = _P.pwd_policy_error(pwd_val)
-                if why:
-                    self._json({"ok": False, "error": why}, 400)
-                    return
-                merged["panel_pwd"] = pwd_val
+        if data.get("panel_pwd") not in (None, "", "__KEEP__"):
+            # 面板密码修改只允许走专用接口 /api/panel/change-password
+            # （必须验证当前密码），通用保存配置不能直接改密。
+            self._json({"ok": False,
+                        "error": "修改面板密码请使用「修改面板密码」入口（需验证当前密码）"},
+                       400)
+            return
         if strict and (
-                merged["panel_pwd"] != current["panel_pwd"]
-                or str(merged.get("nas_pass") or "") != str(current.get("nas_pass") or "")):
+                str(merged.get("nas_pass") or "") != str(current.get("nas_pass") or "")):
             self._json({"ok": False, "auth_required": True, "secret": True,
-                        "error": "空密码时改面板密码 / NAS 账号口令只允许"
+                        "error": "空密码时修改 NAS 账号口令只允许"
                                  "在 NAS 本机操作，请先设置面板访问密码"},
                        403)
             return

@@ -161,7 +161,17 @@ def _pkg_tampered(pkg):
     rc, out = _run(["dpkg", "-V", pkg], timeout=180)
     if rc != 0:
         return []
-    return [ln.strip() for ln in out.splitlines() if ln.strip()]
+    changed = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # dpkg -V 会把「打不开 $HOME/.dpkg.cfg」这类警告混进 stdout/stderr，
+        # 只有真正带 9 位校验标记（?/字母/数字）的行才是文件被改过。
+        if line.startswith("dpkg:") or not re.match(r"^[A-Za-z?0-9]{6,12}\s+/\S+", line):
+            continue
+        changed.append(line)
+    return changed
 
 
 def _pkg_driver_files(pkg):

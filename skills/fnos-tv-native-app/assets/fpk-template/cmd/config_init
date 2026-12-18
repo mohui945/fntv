@@ -1,0 +1,3 @@
+#!/bin/bash
+# config_init —— 安装向导没有配置项：全部设置走应用中心面板（http://<NAS地址>:@@WEB_PORT@@）
+exit 0

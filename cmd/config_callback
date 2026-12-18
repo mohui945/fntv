@@ -9,25 +9,17 @@ APPDEST="${TRIM_APPDEST}"
 PANEL="${APPDEST}/server/panel.py"
 mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}" 2>/dev/null
 
-# 面板密码留空表示"不改"，避免设置页把已有密码清掉
-if [ -z "${wizard_panel_pwd:-}" ]; then
-    keep="--keep-pwd"
-else
-    keep=""
-fi
-
-# 审计 v2 F-16：口令只走 stdin，不进 argv（argv 在 /proc/<pid>/cmdline 里
-# 全机可读）。保号变体传空行，面板侧语义仍然是「不改」。
-# shellcheck disable=SC2086
-printf '%s\n' "${wizard_panel_pwd:-}" | python3 "${PANEL}" apply \
+# 应用中心运行设置不接收/不修改面板密码：密码必须走面板内的改密接口
+# （校验当前密码 + 只存哈希）。即使旧版应用中心缓存里还带着
+# wizard_panel_pwd，也一律忽略，面板侧固定 --keep-pwd。
+python3 "${PANEL}" apply \
     --de tv \
     --user "${wizard_user:-}" \
     --root-login "${wizard_root_login:-0}" \
     --audio "${wizard_audio:-1}" \
     --autostart "${wizard_autostart:-0}" \
     --stop-deps "${wizard_stop_deps:-1}" \
-    ${keep} \
-    --panel-pwd-stdin >/dev/null 2>"${TRIM_PKGVAR}/config.err"
+    --keep-pwd >/dev/null 2>"${TRIM_PKGVAR}/config.err"
 rc=$?
 if [ "${rc}" != "0" ]; then
     err=$(tail -n3 "${TRIM_PKGVAR}/config.err" 2>/dev/null | tr '\n' ' ')

@@ -12,6 +12,8 @@ touch "${TRIM_PKGVAR}/install.log" 2>/dev/null
 HERE="$(cd "$(dirname "$0")" && pwd)"
 step() { [ -f "${HERE}/record_step.py" ] && python3 "${HERE}/record_step.py" "$@" >/dev/null 2>&1 || true; }
 step upgrade start 1 "upgrade_callback 开始"
+# 清理旧版本残留在应用中心的 wizard_panel_pwd（面板密码不再经应用中心存储）
+bash "${HERE}/scrub_appcenter_pwd.sh" || true
 if ! bash "${HERE}/privileged_setup.sh"; then
     step upgrade privileged_setup 0 "特权分离部署失败"
     echo "[upgrade_callback] 特权分离部署失败：面板仍会以旧方式（root）运行" \
@@ -29,7 +31,7 @@ fi
 if [ ! -f "${TRIM_PKGETC}/desktop.conf" ] && [ -f "${APPDEST}/server/panel.py" ]; then
     # 配置意外丢失时按 TV 桌面的默认值重建。
     python3 "${APPDEST}/server/panel.py" apply --de tv --audio 1 \
-        --autostart 1 --panel-pwd "" >/dev/null 2>&1
+        --autostart 1 --keep-pwd >/dev/null 2>&1
 fi
 # 幂等重跑安装，把新版本修复带进已有安装（已装包会跳过，只补配置）。
 # 顺序有讲究：会话脚本与启动器先同步部署一次，再排队后台安装。
@@ -64,15 +66,14 @@ if not ok:
     fi
 fi
 
-# 升级同样要把应用切成网关 socket 式：应用中心重建 app_service 行时写的是
+# 升级同样要把应用写成统一网关 socket 式：应用中心重建 app_service 行时写的是
 # 端口式（http://host:18620/），trim_sac.entry 的 gateway_socket 也会被清空，
-# 外网 /app/fnos-desktop/ 立刻 403。之前只有 install_callback 做了这件事，
-# 升级路径整个漏掉 —— 装完当天能用，开一晚机（应用中心重扫）就废。
+# 外网 /app/fnos-desktop/ 立刻 403，手机 App 还会拼出坏主机名。
 # shellcheck source=gateway_fix.sh
 . "$(dirname "$0")/gateway_fix.sh"
 if fix_gateway; then
-    step upgrade gateway_fix 1 "入口已写为网关 socket/端口"
-    echo "[upgrade_callback] 入口已写为明文端口 http://<host>:${FNTV_PANEL_PORT}/" \
+    step upgrade gateway_fix 1 "入口已写为统一网关 socket 式"
+    echo "[upgrade_callback] 入口已写为统一网关 /app/fnos-desktop/" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 else
     step upgrade gateway_fix 0 "网关改写失败"
@@ -118,5 +119,7 @@ except Exception as exc:
     print('[upgrade_callback] 本地探活定时器启动失败：%r' % (exc,))
 " >> "${TRIM_PKGVAR}/install.log" 2>&1
 fi
+# 应用中心可能在回调返回后才回写旧向导值，再排一次延迟清理收尾。
+bash "${HERE}/scrub_appcenter_pwd.sh" --delayed || true
 step upgrade callback_done 1 "upgrade_callback 完成"
 exit 0

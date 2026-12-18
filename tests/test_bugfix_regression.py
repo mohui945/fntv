@@ -154,11 +154,13 @@ def test_bug4_password_change_revokes_old_token(panel_env):
         old_cookie = _login(base, "Passw0rdA")
         assert _http("GET", base + "/api/config", cookie=old_cookie)[0] == 200
         # A → B（带旧 Cookie 的合法改密）
-        assert _http("POST", base + "/api/config", {"panel_pwd": "Passw0rdB"},
+        assert _http("POST", base + "/api/panel/change-password",
+                     {"old": "Passw0rdA", "new": "Passw0rdB"},
                      cookie=old_cookie)[0] == 200
         # 用 B 登录再改回 A
         cookie_b = _login(base, "Passw0rdB")
-        assert _http("POST", base + "/api/config", {"panel_pwd": "Passw0rdA"},
+        assert _http("POST", base + "/api/panel/change-password",
+                     {"old": "Passw0rdB", "new": "Passw0rdA"},
                      cookie=cookie_b)[0] == 200
         # 改密前泄露的旧 Cookie 必须失效（修复前会复活）
         assert _http("GET", base + "/api/config", cookie=old_cookie)[0] == 401

@@ -45,20 +45,20 @@ if [ -f "${TRIM_PKGETC}/desktop.conf" ]; then
     _c_au=$(conf_get audio);         [ -n "${_c_au}" ] && wizard_audio="${_c_au}"
     _c_as=$(conf_get autostart);     [ -n "${_c_as}" ] && wizard_autostart="${_c_as}"
     _c_sd=$(conf_get stop_deps);     [ -n "${_c_sd}" ] && wizard_stop_deps="${_c_sd}"
-    _c_pwd=$(conf_get panel_pwd);    wizard_panel_pwd="${_c_pwd}"
     echo "[install_callback] 已有配置（${TRIM_APP_STATUS:-INSTALL}）：沿用 user=${wizard_user}" >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 fi
 
 # 保存向导配置；校验失败直接中断并弹窗
-# 审计 v2 F-16：口令只走 stdin（argv 会出现在 /proc/<pid>/cmdline，全机可读）
-printf '%s\n' "${wizard_panel_pwd:-}" | python3 "${PANEL}" apply \
+# 面板密码不来自安装向导（应用中心会原样存储并可回显向导字段）：首次安装
+# 落默认口令哈希 + 首登强制改密；升级/重装固定 --keep-pwd 沿用旧哈希。
+python3 "${PANEL}" apply \
     --de tv \
     --user "${wizard_user:-}" \
     --root-login "${wizard_root_login:-0}" \
     --audio "${wizard_audio:-1}" \
     --autostart "${wizard_autostart:-1}" \
     --stop-deps "${wizard_stop_deps:-1}" \
-    --panel-pwd-stdin >/dev/null 2>"${TRIM_PKGVAR}/apply.err"
+    --keep-pwd >/dev/null 2>"${TRIM_PKGVAR}/apply.err"
 rc=$?
 if [ "${rc}" != "0" ]; then
     err=$(tail -n3 "${TRIM_PKGVAR}/apply.err" 2>/dev/null | tr '\n' ' ')
@@ -67,6 +67,8 @@ if [ "${rc}" != "0" ]; then
     exit 1
 fi
 step install save_config 1 "配置已保存"
+# 旧版本向导把面板密码存在 appcenter.app_env；升级/重装后顺手清掉
+bash "$(dirname "$0")/scrub_appcenter_pwd.sh" || true
 
 # 幂等：无论重装/恢复都保证目录与日志存在
 touch "${TRIM_PKGVAR}/install.log" 2>/dev/null
@@ -96,13 +98,13 @@ panel.start_install_async()
 " >> "${TRIM_PKGVAR}/install.log" 2>&1
 step install queue_install 1 "后台安装任务已排队"
 
-# 把本应用从「端口式」改成「统一网关 socket 式」。
+# 把本应用入口写成「统一网关 socket 式」（app.sock + /app/fnos-desktop/）。
 # 细节见 cmd/gateway_fix.sh（两个库都要写，少写一个升降级后外网就 403）。
 # shellcheck source=gateway_fix.sh
 . "$(dirname "$0")/gateway_fix.sh"
 if fix_gateway; then
-    step install gateway_fix 1 "入口已写为网关 socket/端口"
-    echo "[install_callback] 入口已写为明文端口 http://<host>:${FNTV_PANEL_PORT}/" \
+    step install gateway_fix 1 "入口已写为统一网关 socket 式"
+    echo "[install_callback] 入口已写为统一网关 /app/fnos-desktop/" \
         >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
 else
     step install gateway_fix 0 "网关改写失败"
@@ -123,5 +125,7 @@ if [ -f "${RL_SRC}" ]; then
     }
 fi
 
+# 应用中心可能在回调返回后才回写旧向导值，再排一次延迟清理收尾。
+bash "$(dirname "$0")/scrub_appcenter_pwd.sh" --delayed || true
 step install callback_done 1 "install_callback 完成"
 exit 0

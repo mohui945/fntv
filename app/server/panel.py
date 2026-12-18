@@ -476,6 +476,82 @@ def _const_eq(a, b):
         return False
 
 
+# ---------------------------------------------------------------- 面板密码存储
+# desktop.conf 不再保存可逆的 panel_pwd 明文：统一存 PBKDF2-HMAC-SHA256 哈希。
+# 默认口令是公开常量（页面会提示），用固定盐生成确定性哈希，便于快速识别
+# 「仍是默认口令」；用户自己设的密码每次随机盐。
+PANEL_PWD_HASH_SCHEME = "pbkdf2_sha256"
+PANEL_PWD_HASH_ITERS = 200000
+_DEFAULT_PWD_SALT = b"fnos-tv-default-panel-pwd-salt-v1"
+
+
+def _pwd_hash_with_salt(pwd, salt):
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", str(pwd or "").encode("utf-8"), salt, PANEL_PWD_HASH_ITERS)
+    return "%s$%d$%s$%s" % (
+        PANEL_PWD_HASH_SCHEME, PANEL_PWD_HASH_ITERS, salt.hex(), dk.hex())
+
+
+DEFAULT_PANEL_PWD_HASH = _pwd_hash_with_salt(DEFAULT_PANEL_PWD, _DEFAULT_PWD_SALT)
+
+
+def panel_pwd_is_hash(value):
+    return str(value or "").startswith(PANEL_PWD_HASH_SCHEME + "$")
+
+
+def panel_pwd_hash_valid(value):
+    """校验哈希字符串结构，防止坏值/伪造前缀把账号锁死。"""
+    try:
+        scheme, iters_s, salt_hex, dk_hex = str(value or "").split("$", 3)
+        if scheme != PANEL_PWD_HASH_SCHEME:
+            return False
+        iters = int(iters_s)
+        if iters < 1000 or iters > 2000000:
+            return False
+        salt = bytes.fromhex(salt_hex)
+        dk = bytes.fromhex(dk_hex)
+        return len(salt) >= 8 and len(dk) == 32
+    except (TypeError, ValueError):
+        return False
+
+
+def hash_panel_pwd(pwd):
+    pwd = str(pwd or "")
+    if pwd == DEFAULT_PANEL_PWD:
+        return DEFAULT_PANEL_PWD_HASH
+    return _pwd_hash_with_salt(pwd, secrets.token_bytes(16))
+
+
+def panel_pwd_matches(pwd, stored):
+    """校验输入口令与配置里存的值（哈希或旧版明文/空）是否一致。"""
+    stored = str(stored or "")
+    if not panel_pwd_is_hash(stored):
+        return _const_eq(str(pwd or ""), stored or DEFAULT_PANEL_PWD)
+    if _const_eq(stored, DEFAULT_PANEL_PWD_HASH):
+        return _const_eq(str(pwd or ""), DEFAULT_PANEL_PWD)
+    if not panel_pwd_hash_valid(stored):
+        return False
+    try:
+        _scheme, iters_s, salt_hex, dk_hex = stored.split("$", 3)
+        iters = int(iters_s)
+        salt = bytes.fromhex(salt_hex)
+        want = bytes.fromhex(dk_hex)
+        got = hashlib.pbkdf2_hmac(
+            "sha256", str(pwd or "").encode("utf-8"), salt, iters)
+        return hmac.compare_digest(got, want)
+    except (TypeError, ValueError):
+        return False
+
+
+def panel_pwd_stored_is_default(stored):
+    stored = str(stored or "")
+    if not stored:
+        return True
+    if panel_pwd_is_hash(stored):
+        return _const_eq(stored, DEFAULT_PANEL_PWD_HASH)
+    return _const_eq(stored, DEFAULT_PANEL_PWD)
+
+
 _DESKTOP_PORTS = {"5666": "http", "5667": "https"}
 
 
@@ -678,6 +754,7 @@ _PRIVD_MOD_ERR = ""
 SPOOL_DIR = "/run/fntv"                    # 归 fnos-desktop 所有，root 只读不写
 MEDIATV_SPOOL = os.path.join(SPOOL_DIR, "mediatv.json")
 MUSIC_SPOOL = os.path.join(SPOOL_DIR, "musicweb.json")
+VOICE_SPOOL = os.path.join(SPOOL_DIR, "voice.json")
 DB_PASS_FILE = "/var/lib/fnos-tv/db.pass"  # 数据库专用角色口令（0600）
 DB_ROLE = "fntv_gw"
 BUNDLE_USER = "fnos-desktop"          # 应用中心为本包建的用户（uid 每机不同）
@@ -1736,6 +1813,16 @@ def write_conf(values):
     conf = dict(DEFAULTS)
     conf.update({k: v for k, v in values.items() if k in DEFAULTS})
     os.makedirs(PKGETC, exist_ok=True)
+    # 落盘前兜底归一：无论调用方传的是新明文 password 还是旧配置里的
+    # 明文/空值，写进 desktop.conf 的 panel_pwd 一律是 PBKDF2 哈希。
+    raw_pwd = str(conf.get("panel_pwd") or "")
+    if not panel_pwd_is_hash(raw_pwd):
+        if not raw_pwd:
+            raw_pwd = DEFAULT_PANEL_PWD
+            conf["panel_must_change"] = "1"
+        conf["panel_pwd"] = hash_panel_pwd(raw_pwd)
+        if raw_pwd == DEFAULT_PANEL_PWD:
+            conf["panel_must_change"] = "1"
     # BUG-4 修复（源头闸）：write_conf 是所有改密路径（HTTP / CLI apply /
     # setup）的唯一落盘点。密码一变就清空全部会话 token——TOKENS 以密码值
     # 为键，只删旧键的话，改回原密码会让改密前泄露的 token 在 TTL 内复活。
@@ -1749,10 +1836,13 @@ def write_conf(values):
     # 请求一律不认，沿用盘上的口令与 must_change。空盘/首装（空或默认 → 默认）
     # 不受影响；设置页「留空＝保持原密码」也由这条兜住。
     disk_pwd = str(on_disk.get("panel_pwd") or "")
-    if disk_pwd and disk_pwd != DEFAULT_PANEL_PWD and \
-            str(conf.get("panel_pwd") or "") == DEFAULT_PANEL_PWD:
+    new_pwd = str(conf.get("panel_pwd") or "")
+    if disk_pwd and not panel_pwd_stored_is_default(disk_pwd) and \
+            panel_pwd_stored_is_default(new_pwd):
         log("拒绝把面板密码写回默认口令：沿用已有口令（疑似陈旧配置快照）")
-        conf["panel_pwd"] = disk_pwd
+        # 旧盘上可能是明文，沿用时要顺手迁移成哈希，绝不能原样写回明文。
+        conf["panel_pwd"] = (disk_pwd if panel_pwd_is_hash(disk_pwd)
+                             else hash_panel_pwd(disk_pwd))
         conf["panel_must_change"] = str(on_disk.get("panel_must_change") or "0")
     body = "# fnos-desktop 配置（由应用中心写入，勿手工改格式）\n"
     body += "version=%s\n" % _detect_version()
@@ -1795,22 +1885,41 @@ def ensure_default_panel_cred():
             pass
         cur_pwd = str(conf.get("panel_pwd") or "")
         changed = False
+        migrated = False
         if "panel_user" not in keys or not str(conf.get("panel_user") or "").strip():
             conf["panel_user"] = DEFAULT_PANEL_USER
             changed = True
-        if not cur_pwd:
-            conf["panel_pwd"] = DEFAULT_PANEL_PWD
+        if "panel_pwd" not in keys or not cur_pwd:
+            conf["panel_pwd"] = DEFAULT_PANEL_PWD_HASH
             conf["panel_must_change"] = "1"
             changed = True
-        elif cur_pwd == DEFAULT_PANEL_PWD and \
-                norm_bool(conf.get("panel_must_change"), "0") != "1":
-            conf["panel_must_change"] = "1"
+        elif not panel_pwd_is_hash(cur_pwd):
+            # 老配置里的明文口令：原样校验语义不变，只把落盘形态换成哈希。
+            if cur_pwd == DEFAULT_PANEL_PWD:
+                conf["panel_pwd"] = DEFAULT_PANEL_PWD_HASH
+                conf["panel_must_change"] = "1"
+            else:
+                conf["panel_pwd"] = hash_panel_pwd(cur_pwd)
+                if norm_bool(conf.get("panel_must_change"), "0") == "1":
+                    conf["panel_must_change"] = "0"
+            changed = True
+            migrated = True
+        elif panel_pwd_stored_is_default(cur_pwd):
+            if norm_bool(conf.get("panel_must_change"), "0") != "1":
+                conf["panel_must_change"] = "1"
+                changed = True
+        elif norm_bool(conf.get("panel_must_change"), "0") == "1":
+            # 老版本经应用中心改密后可能残留 must_change=1；既然已经是
+            # 自定义口令，就不应再把人锁在强制改密页。
+            conf["panel_must_change"] = "0"
             changed = True
         if changed:
             write_conf(conf)
-            log("面板凭据已补齐：账号 %s%s" % (
+            log("面板凭据已补齐：账号 %s%s%s" % (
                 conf["panel_user"],
-                "，首次登录必须修改密码" if conf["panel_pwd"] == DEFAULT_PANEL_PWD else ""))
+                "，首次登录必须修改密码"
+                if panel_pwd_stored_is_default(conf["panel_pwd"]) else "",
+                "（面板密码已改为哈希存储）" if migrated else ""))
     except Exception as exc:                      # noqa: BLE001
         log("补齐面板默认凭据失败：%r" % (exc,))
 
@@ -1950,22 +2059,35 @@ def validate(values):
     conf["panel_user"] = user_val
 
     pwd_val = str(conf.get("panel_pwd") or "")
-    if len(pwd_val) > 64:
-        return None, "面板访问密码过长（最多 64 字符）"
-    if re.search(r"[\r\n]", pwd_val):
-        return None, "面板访问密码不能包含换行"
-    # 2026-12-11：不再允许「留空 = 免密」。空值（含老配置、CLI 传空串）
-    # 一律回落成默认口令，并把 must_change 打开——面板默认就是有密码的，
-    # 想空着进门只能先拿默认口令登录再改。
-    if not pwd_val:
-        pwd_val = DEFAULT_PANEL_PWD
-        conf["panel_must_change"] = "1"
-    conf["panel_pwd"] = pwd_val
-    conf["panel_must_change"] = norm_bool(
-        conf.get("panel_must_change"), "0")
-    # 兜底：口令只要还是默认值，就必须改密，不允许把默认口令当成品长期用。
-    if pwd_val == DEFAULT_PANEL_PWD:
-        conf["panel_must_change"] = "1"
+    if panel_pwd_is_hash(pwd_val):
+        if len(pwd_val) > 512:
+            return None, "面板密码哈希值过长"
+        if re.search(r"[\r\n]", pwd_val):
+            return None, "面板访问密码不能包含换行"
+        if not panel_pwd_hash_valid(pwd_val):
+            return None, "面板密码哈希格式不正确"
+        if panel_pwd_stored_is_default(pwd_val):
+            conf["panel_must_change"] = "1"
+    else:
+        if len(pwd_val) > 64:
+            return None, "面板访问密码过长（最多 64 字符）"
+        if re.search(r"[\r\n]", pwd_val):
+            return None, "面板访问密码不能包含换行"
+        # 2026-12-11：不再允许「留空 = 免密」。空值（含老配置、CLI 传空串）
+        # 一律回落成默认口令，并把 must_change 打开——面板默认就是有密码的，
+        # 想空着进门只能先拿默认口令登录再改。
+        if not pwd_val:
+            pwd_val = DEFAULT_PANEL_PWD
+            conf["panel_must_change"] = "1"
+        conf["panel_pwd"] = hash_panel_pwd(pwd_val)
+        # 兜底：口令只要还是默认值，就必须改密，不允许把默认口令当成品长期用。
+        if pwd_val == DEFAULT_PANEL_PWD:
+            conf["panel_must_change"] = "1"
+    # must_change 只由「是否仍为默认口令」决定，不再相信调用方传入的旧
+    # 标记：老版本经应用中心改过密但残留 must_change=1，会把人困在改密页；
+    # 反过来默认口令也绝不允许标 0 绕过强制改密。
+    conf["panel_must_change"] = (
+        "1" if panel_pwd_stored_is_default(conf.get("panel_pwd")) else "0")
     return conf, None
 
 
@@ -4356,7 +4478,7 @@ def collect_status():
         "panel_pwd_set": bool(conf.get("panel_pwd")),
         "panel_must_change": bool(
             norm_bool(conf.get("panel_must_change"), "0") == "1"
-            or (conf.get("panel_pwd") or "") in ("", DEFAULT_PANEL_PWD)),
+            or panel_pwd_stored_is_default(conf.get("panel_pwd"))),
         "de_label": DE_MAP[de][0] if de in DE_MAP else de,
         "de_ready": bool(de_ready),
         "de_session": bool(de_session),
@@ -4711,6 +4833,76 @@ def cmd_local_token_sync(_args):
     return 0 if ok else 1
 
 
+def cmd_voice_save(_args):
+    """helper 动作 voice-config：把投递的语音配置以 root 写入 shared。
+
+    面板以 fnos-desktop 运行，不能直接写桌面用户家目录（0700）也不能
+    改属组；这里用 safe_paths 不跟随链接地原子写 canonical 路径，并把
+    属主设成面板用户、属组设成桌面用户主组、权限 0640。
+    """
+    if not am_root():
+        print(json.dumps({"ok": False, "error": "需要 root 权限"},
+                         ensure_ascii=False))
+        return 1
+    try:
+        body = safe_paths.read_file(VOICE_SPOOL, max_bytes=256 * 1024)
+        req = json.loads(body)
+        if not isinstance(req, dict):
+            raise ValueError("投递内容不是 JSON 对象")
+        saved = write_voice_config(req)
+    except Exception as exc:                       # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)},
+                         ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": True, "engine": saved.get("engine")},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_voice_migrate_root(_args):
+    """安装/升级时把旧家目录 voice.json 迁到 shared（root 动作）。"""
+    if not am_root():
+        print(json.dumps({"ok": False, "error": "需要 root 权限"},
+                         ensure_ascii=False))
+        return 1
+    shared = voice_conf_path()
+    result = {"ok": True, "migrated": False, "path": shared}
+    try:
+        if shared and os.path.lexists(shared):
+            existing = None
+            try:
+                existing = json.loads(
+                    safe_paths.read_file(shared, max_bytes=256 * 1024))
+            except Exception:                      # noqa: BLE001
+                existing = None
+            if isinstance(existing, dict):
+                result["reason"] = "shared-exists"
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+        user = (os.environ.get("FNTV_DESKTOP_USER")
+                or read_conf().get("user") or detect_user())
+        home = user_home(user)
+        legacy = (os.path.join(home, ".config", "fnos-desktop", "voice.json")
+                  if home else "")
+        if not legacy or not os.path.lexists(legacy):
+            result["reason"] = "no-legacy"
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        data = json.loads(safe_paths.read_file(legacy, max_bytes=256 * 1024))
+        if not isinstance(data, dict):
+            raise ValueError("旧语音配置不是 JSON 对象")
+        saved = write_voice_config(data)
+        result["migrated"] = True
+        result["engine"] = saved.get("engine")
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except Exception as exc:                       # noqa: BLE001
+        result["ok"] = False
+        result["error"] = str(exc)
+        print(json.dumps(result, ensure_ascii=False))
+        return 1
+
+
 def cmd_status_root(_args):
     print(json.dumps(_root_status_impl(), ensure_ascii=False))
     return 0
@@ -4918,6 +5110,14 @@ def build_parser():
     p = sub.add_parser("voice-vosk-ensure")
     p.set_defaults(func=lambda a: cmd_voice_vosk_ensure(a))
 
+    # 特权 helper 写语音配置：面板非 root，经 /run/fntv/voice.json 投递。
+    p = sub.add_parser("voice-save")
+    p.set_defaults(func=cmd_voice_save)
+
+    # 升级迁移：旧版语音配置在桌面用户家目录，搬迁到 shared/voice.json。
+    p = sub.add_parser("voice-migrate-root")
+    p.set_defaults(func=cmd_voice_migrate_root)
+
     # 手动验启动画面用：splash start 顶上，看显示器；splash stop 收回。
     p = sub.add_parser("splash")
     p.add_argument("action", choices=["start", "stop", "status"])
@@ -4955,33 +5155,53 @@ def build_parser():
 
 
 _ENTRY_PORT = C_PORTS.PANEL
-# ${host} 是 psql 里的变量，不在 Python 里替换；端口只在这一处拼进 SQL。
-PORT_ENTRY_SQL = (
+GATEWAY_SOCKET = "/var/apps/%s/target/app.sock" % APP
+GATEWAY_WEB_URL = "://${host}/app/fnos-desktop/"
+GATEWAY_PATH = "/app/fnos-desktop/"
+# 飞牛统一网关式入口：app_service/trim_sac.entry 都登记 gateway_socket +
+# gateway_prefix，客户端走与主站同源的 /app/fnos-desktop/，由 trim_http_cgi
+# 反代到本应用的 app.sock。不能再写成裸端口 http://host:18620/：飞牛 App
+# 的 Web UI 本地代理会把独立端口/iframe 入口当虚拟主机，用应用名 + FN
+# Connect 基础域名拼上游主机，取不到基础域名时就成了 fnos-desktop.
+GATEWAY_ENTRY_SQL = (
     ("appcenter",
-     ("UPDATE app_service SET url='http://${host}:%d/',"
-      " default_url='http://${host}:%d/',"
-      " gateway_socket='', gateway_prefix=''"
+     ("UPDATE app_service SET type='iframe', url='%s', default_url='%s',"
+      " gateway_socket='%s', gateway_prefix='%s'"
       " WHERE service_name='fnos-desktop.Application';")
-     % (_ENTRY_PORT, _ENTRY_PORT)),
+     % (GATEWAY_WEB_URL, GATEWAY_WEB_URL, GATEWAY_SOCKET, GATEWAY_PREFIX)),
+    # 应用中心升级会重建 app_service 行（id 变新），但 app_shortcut.service_id
+    # 还指着旧行；飞牛 App 的 service/list 靠 shortcut 反查服务，失配后
+    # shortcuts.desktop 为空、点快捷方式会拼出坏主机名（如 fnos-desktop.）。
+    ("appcenter",
+     ("UPDATE app_shortcut s SET service_id = a.id"
+      " FROM app_service a"
+      " WHERE a.service_name='fnos-desktop.Application'"
+      " AND s.app_id = a.app_id AND s.service_id IS DISTINCT FROM a.id;")),
     # entry.url 是 varchar(1024)，不是 jsonb：2.7.50 这里带了 ::jsonb 强转，
     # 整条 UPDATE 直接被 PostgreSQL 拒（column "url" is of type character
-    # varying but expression is of type jsonb）——app_service 那条改了，
-    # entry 这条没改，于是全新安装的机器点桌面图标还走网关式入口，只有
-    # 等到 app-center 自己重启应用、按 app_service 重写 entry 才自愈。
+    # varying but expression is of type jsonb）。
     ("trim_sac",
-     ("UPDATE entry SET state='running', gateway_socket='', gateway_prefix='',"
-      ' url=\'{"protocol":"http","port":"%d","path":"/"}\''
-      " WHERE service_name='fnos-desktop.Application';") % _ENTRY_PORT),
+     ("UPDATE entry SET state='running', open_type='iframe',"
+      " gateway_socket='%s', gateway_prefix='%s',"
+      " url='{\"path\":\"%s\"}'"
+      " WHERE service_name='fnos-desktop.Application';")
+     % (GATEWAY_SOCKET, GATEWAY_PREFIX, GATEWAY_PATH)),
 )
+
+# 兼容旧引用名（2.7.59–2.7.126 的错误方向）；新代码一律用 GATEWAY_ENTRY_SQL。
+PORT_ENTRY_SQL = GATEWAY_ENTRY_SQL
 
 # 读回用（诊断）：把两个库里这条应用的实际入口原样取出来。
 ENTRY_READ_SQL = (
     ("appcenter",
-     "SELECT coalesce(url,'(null)')||' | gw='||coalesce(gateway_socket,'(null)')"
+     "SELECT coalesce(type,'(null)')||' | '||coalesce(url,'(null)')||' | gw='||coalesce(gateway_socket,'(null)')"
      "||' | pfx='||coalesce(gateway_prefix,'(null)')"
+     "||' | shortcut='||coalesce((SELECT service_id::text FROM app_shortcut"
+     " WHERE app_id=app_service.app_id ORDER BY id DESC LIMIT 1),'(none)')"
+     "||'/'||id::text"
      " FROM app_service WHERE service_name='fnos-desktop.Application';"),
     ("trim_sac",
-     "SELECT coalesce(state,'(null)')||' | '||coalesce(url,'(null)')"
+     "SELECT coalesce(open_type,'(null)')||' | '||coalesce(state,'(null)')||' | '||coalesce(url,'(null)')"
      "||' | gw='||coalesce(gateway_socket,'(null)')"
      " FROM entry WHERE service_name='fnos-desktop.Application';"),
 )
@@ -5060,20 +5280,20 @@ def _entry_rows():
 
 
 
-def _apply_port_entry():
-    """把两个库的入口改成「裸端口 + 明文 http」（和 fn-music-tv 同款）。
+def _apply_gateway_entry():
+    """把两个库的入口改回「统一网关 socket 式」。
 
-    app_service.url = http://${host}:18620/、gateway_* 清空；
-    entry.url = {"protocol":"http","port":"18620","path":"/"}。
-    飞牛客户端读到的就是 protocol=http + port=18620，拼出来
-    http://<NAS>:18620/，不碰 TLS，自签证书也就拦不到它。
+    与夸克网盘/光鸭云盘/红果TV 同款：type=iframe、url=://${host}/app/fnos-desktop/、
+    gateway_socket=/var/apps/fnos-desktop/target/app.sock、gateway_prefix=/app/fnos-desktop；
+    trim_sac.entry 对应 iframe + {"path":"/app/fnos-desktop/"}。
 
-    反过来说：只要入口是网关式（scheme 留空、path=/app/fnos-desktop/），
-    客户端就拿主界面的 https 去补，NAS 的自签证书不被信任，点开应用只会
-    显示「<主机> 拒绝连接」—— 2.7.48/2.7.49 两次翻车的根因就在这里。
+    手机 App 对独立端口/裸端口式入口会走「本地代理虚拟主机」分支，拼成
+    <应用名>.<FN Connect 基础域名>；服务端没有基础域名时域名就只剩
+    「fnos-desktop.」，于是报 Failed host lookup。网关式入口与主站同源，
+    走受信任的主界面地址 + 统一网关路径，不经过虚拟主机拼域名。
     """
     ok = True
-    for db, sql in PORT_ENTRY_SQL:
+    for db, sql in GATEWAY_ENTRY_SQL:
         rc, text = _psql(db, sql, timeout=30)
         if rc != 0:
             ok = False
@@ -5089,25 +5309,26 @@ def _apply_port_entry():
 
 
 def _gateway_selfheal(delay=15):
-    """启动期兜底：把入口修成端口式（后台延迟执行，幂等）。
+    """启动期兜底：把入口修成统一网关式（后台延迟执行，幂等）。
 
     应用中心每次安装/升级/重扫都会重建 app_service 那一行，install_callback
     写完之后它还会再写一遍收尾，所以只能由活着的面板兜底：延迟 15 秒，
-    排在应用中心收尾之后。
-
-    实测教训：2.7.49 这个线程写的还是网关式，于是 cmd/gateway_fix.sh 刚改
-    成的 http://host:18620/ 在 15 秒后又被它改回去，白折腾一轮。现在两处
-    用同一套 SQL（PORT_ENTRY_SQL），谁最后写都是端口式。
+    排在应用中心收尾之后。写完入口再核对统一网关的上游注册，缺了就重启
+    网关或安排一次停/起让 sac 重新推 register。
     """
     import threading
     import time
 
     def run():
         time.sleep(delay)
-        if _apply_port_entry():
-            log("入口已修正为明文端口 http://<host>:%d/" % C_PORTS.PANEL)
+        if _apply_gateway_entry():
+            log("入口已修正为统一网关 %s（socket=%s）" % (GATEWAY_PREFIX, GATEWAY_SOCKET))
+            try:
+                ensure_gateway_upstream()
+            except Exception as exc:               # noqa: BLE001
+                log("统一网关上游核对失败：%r" % (exc,))
         else:
-            log("入口修正失败：应用中心里的地址可能仍是网关式")
+            log("入口修正失败：应用中心里的地址可能仍是端口式")
 
     threading.Thread(target=run, name="gateway-selfheal", daemon=True).start()
 

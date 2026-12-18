@@ -468,3 +468,13 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_pkg_tampered_ignores_dpkg_warnings(monkeypatch):
+    """dpkg -V 的权限警告不能当成「驱动文件被第三方替换」。"""
+    out = ("dpkg: 警告: 无法打开配置文件 /var/lib/fnos-desktop/home/.dpkg.cfg "
+           "以便读取：权限不够\n"
+           "??5??????   /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so\n")
+    monkeypatch.setattr(hw, "_run", lambda cmd, timeout=60, env=None: (0, out))
+    got = hw._pkg_tampered("i965-va-driver")
+    assert got == ["??5??????   /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so"], got

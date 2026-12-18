@@ -1,0 +1,7 @@
+# packaging/fpk/vars —— build_fpk.sh 读取，全部为必填（TILE_NAME 可为空表示不进桌面）
+APPNAME=fn-xxx-tv
+DISPLAY_NAME=某某TV
+TILE_NAME=某某tv
+# 网页设置面板端口：18630-18699，避开面板 18620 / 遥控 18690 / 影视 876x
+WEB_PORT=18632
+MAINTAINER=你的名字

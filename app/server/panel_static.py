@@ -270,7 +270,6 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
       按任意键、手机遥控、说话都能唤醒。改完 10 秒内生效，不用重启桌面。</span>
   </div>
   <div class="row"><label>依赖服务</label><input type="checkbox" id="stopdeps"><span class="hint">关闭桌面时一并停用「会把桌面拉起来」的服务（如 x11vnc 远程桌面）</span></div>
-  <div class="row"><label>面板密码</label><input type="password" id="pwd" placeholder="留空=保持原密码"><span class="hint">登录账号固定 <code>admin</code>；首次安装默认密码 <code>123456789</code>，不改成别的就只开放改密页</span></div>
   <div class="row"><label>NAS 账号</label><input type="text" id="nasUser" placeholder="飞牛 NAS 登录用户名（所有应用共用）"></div>
   <div class="row"><label>NAS 密码</label><input type="password" id="nasPass" placeholder="留空=保持原密码"></div>
   <div class="row" id="nasStateRow" style="display:none">
@@ -295,6 +294,17 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <span id="pct" class="sub">0%</span>
   </div>
   <div id="msg2"></div>
+</div>
+
+<div class="card" data-tab="basic">
+  <h2>修改面板密码</h2>
+  <div class="row"><label>当前密码</label><input type="password" id="pwdOld" autocomplete="current-password" placeholder="请输入当前面板密码"></div>
+  <div class="row"><label>新密码</label><input type="password" id="pwdNew" autocomplete="new-password" placeholder="8～64 位"></div>
+  <div class="row"><label>确认新密码</label><input type="password" id="pwdNew2" autocomplete="new-password" placeholder="再输入一次新密码"></div>
+  <div class="row"><label>操作</label><button id="btnPwdChange">修改密码</button>
+    <span class="hint">修改后其他已登录页面会自动退出，需要用新密码重新登录</span></div>
+  <div id="pwdMsg"></div>
+  <p class="hint">登录账号固定 <code>admin</code>；密码只保存加盐哈希，不存明文。首次安装默认密码 <code>123456789</code>，不改成别的就只开放改密页。</p>
 </div>
 
 <div class="card" data-tab="basic">
@@ -853,7 +863,7 @@ function refresh(){
           (x.detail?(' — '+x.detail):''));
       });
     }
-    setIfChanged($('opsHist'),hist.length?hist.join('\n'):'-',true);
+    setIfChanged($('opsHist'),hist.length?hist.join('\\n'):'-',true);
     if(s.login_diag&&s.login_diag.length)
       setIfChanged($('diag'),s.login_diag.join('\\n'),true);
     else setIfChanged($('diag'),'-',true);
@@ -957,7 +967,7 @@ function collect(){return {de:'tv',user:$('user').value.trim(),
   ops_webhook_clear:!!($('opsWebhookClear')&&$('opsWebhookClear').checked),
   ops_auto_rollback:!!($('opsAutoRb')&&$('opsAutoRb').checked),
   ops_auto_rollback_confirm:!!($('opsAutoRbConfirm')&&$('opsAutoRbConfirm').checked),
-  screen_idle_sec:($('idleSec')||{value:'600'}).value,panel_pwd:$('pwd').value};}
+  screen_idle_sec:($('idleSec')||{value:'600'}).value};}
 
 function doing(on){$('btnStart').disabled=on;$('btnStop').disabled=on;}
 $('btnStart').onclick=function(){msg('msg','正在开启桌面，请稍候（最长约 2 分钟）...',true);
@@ -1692,6 +1702,24 @@ loadDisplay();
 loadModels();
 loadApps();
 
+$('btnPwdChange').onclick=function(){
+  var oldv=$('pwdOld').value, n1=$('pwdNew').value, n2=$('pwdNew2').value;
+  if(!oldv){msg('pwdMsg','请输入当前密码',false);return;}
+  if(!n1){msg('pwdMsg','请输入新密码',false);return;}
+  if(n1!==n2){msg('pwdMsg','两次输入的新密码不一致',false);return;}
+  msg('pwdMsg','正在修改面板密码…',true);
+  post('/api/panel/change-password',{old:oldv,new:n1},function(r){
+    if(r&&r.ok){
+      msg('pwdMsg','面板密码已修改，请使用新密码重新登录',true);
+      $('pwdOld').value='';$('pwdNew').value='';$('pwdNew2').value='';
+      setTimeout(function(){
+        location.href=(window._ftvP||function(u){return u})('/login');
+      },400);
+    }else{
+      msg('pwdMsg','修改失败：'+((r&&r.error)||'未知原因'),false);
+    }
+  });
+};
 $('btnSave').onclick=function(){
   // 顶部「保存配置」也把电视首页设置一起存：很多人只会按这个按钮
   try{ tvSave(true); }catch(e){}
@@ -2292,15 +2320,21 @@ setTimeout(function(){
 
 
 LOGIN_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>飞牛TV桌面 - 访问验证</title><style>
-body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
- background:#f5f6f8;font:14px/1.6 sans-serif}
-.box{background:#fff;border:1px solid #e3e5e8;border-radius:8px;padding:26px;width:320px}
-h1{font-size:17px;margin:0 0 16px}
-label{display:block;color:#666;font-size:12px;margin:0 0 4px}
-input{width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;margin-bottom:12px}
-button{width:100%;padding:9px;border:0;border-radius:4px;background:#2b7de9;color:#fff;cursor:pointer}
-p{color:#888;font-size:12px;margin:10px 0 0}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;min-height:100vh;padding:16px;display:flex;align-items:center;justify-content:center;
+ background:#f5f6f8;font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.box{background:#fff;border:1px solid #e3e5e8;border-radius:10px;padding:24px;
+ width:min(360px,100%);max-width:100%}
+h1{font-size:18px;margin:0 0 18px}
+label{display:block;color:#666;font-size:13px;margin:0 0 6px}
+input{display:block;width:100%;padding:11px 12px;border:1px solid #ccc;border-radius:6px;
+ margin-bottom:14px;font-size:16px;min-height:44px}
+button{display:block;width:100%;padding:12px;border:0;border-radius:6px;background:#2b7de9;
+ color:#fff;cursor:pointer;font-size:16px;min-height:44px}
+p{color:#888;font-size:13px;margin:12px 0 0}
 </style></head><body><form class="box" method="post" action="/login">
 <h1>登录「飞牛TV桌面」面板</h1>
 <label>账号</label><input type="text" name="u" value="__USER__" autocomplete="username" autofocus>
@@ -2312,19 +2346,24 @@ p{color:#888;font-size:12px;margin:10px 0 0}
 
 
 FORCE_PWD_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>飞牛TV桌面 - 必须先修改默认密码</title><style>
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
- background:#f5f6f8;font:14px/1.6 sans-serif}
-.box{background:#fff;border:1px solid #e3e5e8;border-radius:8px;padding:26px;width:360px}
-h1{font-size:17px;margin:0 0 8px}
-.tip{color:#8a6d3b;background:#fcf8e3;border:1px solid #faebcc;border-radius:4px;
- padding:8px 10px;font-size:12px;margin:0 0 16px}
-label{display:block;color:#666;font-size:12px;margin:0 0 4px}
-input{width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;margin-bottom:12px}
-button{width:100%;padding:9px;border:0;border-radius:4px;background:#2b7de9;color:#fff;cursor:pointer}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;min-height:100vh;padding:16px;display:flex;align-items:center;justify-content:center;
+ background:#f5f6f8;font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.box{background:#fff;border:1px solid #e3e5e8;border-radius:10px;padding:24px;
+ width:min(420px,100%);max-width:100%}
+h1{font-size:18px;margin:0 0 8px}
+.tip{color:#8a6d3b;background:#fcf8e3;border:1px solid #faebcc;border-radius:6px;
+ padding:10px 12px;font-size:13px;margin:0 0 16px}
+label{display:block;color:#666;font-size:13px;margin:0 0 6px}
+input{display:block;width:100%;padding:11px 12px;border:1px solid #ccc;border-radius:6px;
+ margin-bottom:14px;font-size:16px;min-height:44px}
+button{display:block;width:100%;padding:12px;border:0;border-radius:6px;background:#2b7de9;
+ color:#fff;cursor:pointer;font-size:16px;min-height:44px}
 button[disabled]{background:#9bbef0}
-p.msg{font-size:12px;margin:10px 0 0;color:#d9534f;min-height:18px}
+p.msg{font-size:13px;margin:12px 0 0;color:#d9534f;min-height:18px}
 </style></head><body><form class="box" id="f">
 <h1>请先修改默认密码</h1>
 <div class="tip">面板当前用的是安装时的默认密码（<code>123456789</code>）。
@@ -2332,7 +2371,7 @@ p.msg{font-size:12px;margin:10px 0 0;color:#d9534f;min-height:18px}
 <label>当前密码</label><input type="password" id="old" autocomplete="current-password" value="">
 <label>新密码（至少 8 位，不能是默认密码）</label><input type="password" id="new" autocomplete="new-password">
 <label>确认新密码</label><input type="password" id="new2" autocomplete="new-password">
-<button type="submit" id="b">保存并进入面板</button>
+<button type="submit" id="b">保存并重新登录</button>
 <p class="msg" id="m"></p>
 </form><script>
 (function(){
@@ -2353,8 +2392,8 @@ p.msg{font-size:12px;margin:10px 0 0;color:#d9534f;min-height:18px}
       body:JSON.stringify({old:o,new:n})})
     .then(function(r){return r.json();})
     .then(function(d){
-      if(d&&d.ok){m.style.color='#3c763d';m.textContent='已保存，正在进入面板…';
-        location.href=PFX+'/';return;}
+      if(d&&d.ok){m.style.color='#3c763d';m.textContent='已保存，请用新密码登录…';
+        location.href=PFX+'/login';return;}
       b.disabled=false;m.style.color='#d9534f';
       m.textContent=(d&&d.error)||'保存失败';
     })

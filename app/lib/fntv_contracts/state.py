@@ -71,10 +71,11 @@ SCREEN = ConfigFile(
     "screen", SHARED_DIR + "/screen.json", writer="panel", mode=0o644)
 DISPLAY = ConfigFile(
     "display", SHARED_DIR + "/display.json", writer="panel", mode=0o644)
-# voice.json 的家目录那份是桌面用户（面板以该用户身份跑）的权威副本，
-# /usr/local/share 下是给 root 侧（systemd 单元）读的镜像。
+# voice.json 的权威副本在 /var/lib/fnos-tv/shared：面板用户写、桌面用户
+# 通过 Users 组读（0640）；旧 /usr/local/share 位置仅作只读回退镜像。
 VOICE = ConfigFile(
-    "voice", SHARED_DIR + "/voice.json", writer="panel", mode=0o644)
+    "voice", "/var/lib/fnos-tv/shared/voice.json",
+    mirrors=(SHARED_DIR + "/voice.json",), writer="panel", mode=0o640)
 # 手动指定的音频输出。面板（root）写，启动器（桌面用户）读，所以必须
 # 落在 /usr/local/share 这层 0644 的共享目录，不能放 @appconf（有 ACL）。
 # 空 sink = 自动；last_manual 记住「上一次手动选过谁」，恢复自动时用它

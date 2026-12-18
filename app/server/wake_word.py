@@ -14,8 +14,8 @@
   * 识别器带语法白名单（只允许唤醒词的几个词 + [unk]），既省 CPU 又几乎
     不会把电视对白听成唤醒词。
   * 录音不设固定时长：靠 VAD。唤醒后交给语音键那套（默认 3 秒无人声收尾）。
-  * 唤醒词、回应语、开关都在面板 ~/.config/fnos-desktop/voice.json 里，本进程
-    每 15 秒重读一次，面板改完不用重开桌面。
+  * 唤醒词、回应语、开关都在 shared/voice.json（/var/lib/fnos-tv/shared）里，
+    本进程每 15 秒重读一次，面板改完不用重开桌面；旧家目录配置只作回退。
 
 日志：/tmp/fnos-tv-wake.log（同时写 stderr，启动器收进自己的日志）。
 """
@@ -38,6 +38,7 @@ import time
 from pathlib import Path
 
 CONF = Path.home() / ".config" / "fnos-desktop" / "voice.json"
+SHARED = Path("/var/lib/fnos-tv/shared/voice.json")
 MIRROR = Path("/usr/local/share/fnos-tv/voice.json")
 # 语音运行时与模型有两处落点，必须都算候选：2.7.93 起面板把下载来的东西
 # （vosk 包、Vosk 模型、SenseVoice）统一放进 /usr/local/share/fnos-tv-voice，
@@ -88,7 +89,7 @@ def log(msg):
 
 def load_config(path=None):
     cfg = dict(DEFAULTS)
-    for p in ([Path(path)] if path else [CONF, MIRROR]):
+    for p in ([Path(path)] if path else [SHARED, CONF, MIRROR]):
         try:
             data = json.loads(Path(p).read_text(encoding="utf-8"))
         except (OSError, ValueError):

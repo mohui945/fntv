@@ -24,7 +24,7 @@ print("   JSON 合法")
 PY
 for f in cmd/main cmd/install_init cmd/install_callback cmd/upgrade_init \
          cmd/upgrade_callback cmd/uninstall_init cmd/uninstall_callback \
-         cmd/config_init cmd/config_callback cmd/gateway_fix.sh; do
+         cmd/config_init cmd/config_callback cmd/scrub_appcenter_pwd.sh cmd/gateway_fix.sh; do
     bash -n "$ROOT/$f" || { echo "语法错误: $f"; exit 1; }
 done
 "${PY:-python3}" "$ROOT/tools/bundle_debs_manifest.py" --check || { echo "离线 deb 清单校验失败"; exit 1; }

@@ -9,51 +9,122 @@
 __all__ = ['voice_conf_path', 'read_voice_config', 'write_voice_config', 'voice_public_config', 'sense_model_dir', 'sense_model_ready', 'vosk_assets_ready', 'ensure_vosk_assets', '_ensure_vosk_links', '_voice_extract_model_zip', '_voice_vosk_job', '_voice_dir_mb', '_voice_manifest', '_vosk_manifest', '_voice_job_pub', '_voice_job_set', '_voice_job_bytes', '_voice_new_job', '_voice_check_stop', '_voice_http', '_voice_fetch_span', '_voice_fetch_file', '_voice_sha_ok', '_voice_extract_wheel', '_voice_install_sense', '_voice_download_job', '_voice_verify_job', 'voice_models_payload', 'voice_migrate_legacy', 'voice_model_delete', 'voice_model_use', 'voice_patch']
 
 def voice_conf_path():
-    """语音配置给桌面用户自己读：API Key 不能放 @appconf（0600/700）。"""
-    conf = _P.read_conf()
-    user = conf.get("user") or _P.detect_user()
-    home = _P.user_home(user)
-    if not home:
-        return ""
-    return _P.os.path.join(home, ".config", "fnos-desktop", "voice.json")
+    """语音配置的权威路径：面板用户可写、桌面用户按属组 0640 可读。
+
+    2.7.119 起从桌面用户家目录（0700/0600，面板以 fnos-desktop 运行后
+    读写都 EACCES）迁到 fntv_contracts.paths.SHARED_VOICE；旧家目录和
+    /usr/local/share 镜像只作为升级前/迁移失败时的只读回退。
+    """
+    return _P.C_PATHS.SHARED_VOICE
+
+
+def _voice_legacy_paths():
+    out = []
+    try:
+        conf = _P.read_conf()
+        user = conf.get("user") or _P.detect_user()
+        home = _P.user_home(user)
+        if home:
+            out.append(_P.os.path.join(home, ".config", "fnos-desktop",
+                                       "voice.json"))
+    except Exception:                 # noqa: BLE001 — 兼容回退不能挡住读取
+        pass
+    out.append("/usr/local/share/fnos-tv/voice.json")
+    return out
+
+
+def _read_voice_file(path):
+    try:
+        text = _P.safe_paths.read_file(path, max_bytes=256 * 1024)
+    except (OSError, ValueError, _P.safe_paths.UnsafePath):
+        return None
+    try:
+        loaded = _P.json.loads(text)
+    except ValueError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
 
 
 def read_voice_config():
-    path = "/usr/local/share/fnos-tv/voice.json"
-    user_path = _P.voice_conf_path()
-    if user_path and _P.os.path.isfile(user_path):
-        path = user_path
     data = dict(_P.VOICE_DEFAULTS)
-    try:
-        with open(path, encoding="utf-8") as fh:
-            loaded = _P.json.load(fh)
-        if isinstance(loaded, dict):
-            data.update({k: v for k, v in loaded.items() if k in _P.VOICE_KEYS})
-    except (OSError, ValueError):
-        pass
+    seen = set()
+    for path in [_P.voice_conf_path()] + _voice_legacy_paths():
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        loaded = _read_voice_file(path)
+        if loaded is None:
+            continue
+        data.update({k: v for k, v in loaded.items() if k in _P.VOICE_KEYS})
+        break
     return data
 
 
-def write_voice_config(data):
+def _voice_desktop_gid():
+    """桌面用户的主组 gid（fnOS 上是 Users），用于 shared 文件 0640。"""
+    try:
+        conf = _P.read_conf()
+        user = conf.get("user") or _P.detect_user()
+        home = _P.user_home(user)
+        if home:
+            return _P.os.stat(home).st_gid
+    except Exception:                 # noqa: BLE001
+        pass
+    return None
+
+
+def _write_voice_conf_root(clean):
+    """root 侧写入权威共享配置：属主面板用户、属组桌面用户、0640。"""
     path = _P.voice_conf_path()
     if not path:
-        raise OSError("找不到桌面用户的家目录")
-    clean = dict(_P.VOICE_DEFAULTS)
-    clean.update({k: data[k] for k in _P.VOICE_KEYS if k in data})
-    conf = _P.read_conf()
-    user = conf.get("user") or _P.detect_user()
-    # 审计 2026-12-09（F-07）：旧实现对 ~/.config/fnos-desktop 直接
-    # chown/chmod，父目录若是符号链接就把 /etc 交出去了。现在父目录逐级
-    # O_NOFOLLOW，属主/权限都作用在 fd 上。
+        raise OSError("语音配置路径不可用")
+    uid = gid = None
     try:
-        pw = _P.pwd.getpwnam(user)
-        _P.safe_paths.write_file(path, _P.json.dumps(clean, ensure_ascii=False, indent=2),
-                              mode=0o600, uid=pw.pw_uid, gid=pw.pw_gid,
-                              dir_mode=0o700, log=_P.log)
+        uid = _P.pwd.getpwnam(_P.BUNDLE_USER).pw_uid
+    except KeyError:
+        pass
+    gid = _voice_desktop_gid()
+    try:
+        _P.safe_paths.write_file(
+            path, _P.json.dumps(clean, ensure_ascii=False, indent=2) + "\n",
+            mode=0o640, uid=uid, gid=gid, dir_mode=0o755, log=_P.log)
     except _P.safe_paths.UnsafePath as exc:
         raise OSError("语音配置目录不安全，已拒绝写入：%s" % exc)
-    except (KeyError, OSError) as exc:
+    except OSError as exc:
         raise OSError("语音配置写入失败：%r" % (exc,))
+
+
+def _voice_helper_error(out):
+    text = (out or "").strip()
+    try:
+        obj = _P.json.loads(text)
+        if isinstance(obj, dict):
+            return str(obj.get("error") or obj.get("message") or "").strip()
+    except ValueError:
+        pass
+    return text[:240]
+
+
+def write_voice_config(data):
+    clean = dict(_P.VOICE_DEFAULTS)
+    clean.update({k: data[k] for k in _P.VOICE_KEYS if k in data})
+    if _P.am_root():
+        _write_voice_conf_root(clean)
+        return clean
+    # 面板以 fnos-desktop 运行，shared 目录与桌面用户家目录都不归它；
+    # 固定把配置投递到 /run/fntv/voice.json，由特权 helper 以 root 落到
+    # canonical 路径并校正属主/属组（避免 0640 属组继承错导致桌面读不到）。
+    try:
+        body = _P.json.dumps(clean, ensure_ascii=False)
+        if not _P.spool_write("voice.json", body):
+            raise OSError("投递文件写入失败")
+        rc, out = _P.helper("voice-config", timeout=30)
+    except OSError as exc:
+        raise OSError("语音配置写入失败：%s" % (exc,))
+    if rc != 0:
+        err = _voice_helper_error(out)
+        raise OSError("语音配置写入失败：%s"
+                      % (err or ("特权服务返回 %s" % rc)))
     return clean
 
 

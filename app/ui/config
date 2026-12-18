@@ -4,9 +4,10 @@
             "title": "飞牛TV桌面",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
-            "protocol": "http",
-            "port": "18620",
-            "url": "/",
+            "protocol": "",
+            "url": "/app/fnos-desktop/",
+            "gatewaySocket": "app.sock",
+            "gatewayPrefix": "/app/fnos-desktop",
             "allUsers": false,
             "control": { "accessPerm": "editable" }
         }
