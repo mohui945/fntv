@@ -32,6 +32,7 @@ class MpvAudio:
         self._extra_args = extra_args or []
         self._stopped = False
         self._headers: dict = {}
+        self._headers_lock = threading.Lock()
 
     # ---------- 进程 ----------
     def build_args(self) -> list:
@@ -54,8 +55,10 @@ class MpvAudio:
             "--audio-display=no",
             "--input-ipc-server=" + self.sock_path,
         ]
-        if self._headers:
-            fields = ",".join("%s: %s" % (k, v) for k, v in self._headers.items())
+        with self._headers_lock:
+            headers = dict(self._headers)
+        if headers:
+            fields = ",".join("%s: %s" % (k, v) for k, v in headers.items())
             args.append("--http-header-fields=" + fields)
         # 音频输出：电视桌面用 PulseAudio（XDG_RUNTIME_DIR 由入口壳兜底）；
         # 离屏自检/无声环境用 FN_MUSIC_TV_AO=null。auto 会先试 pipewire 并报错，显式指定更稳。
@@ -64,9 +67,28 @@ class MpvAudio:
         args += self._extra_args
         return args
 
-    def set_headers(self, headers: dict):
-        """更新鉴权头（换 token 后调用；需要重启进程生效）。"""
-        self._headers = dict(headers or {})
+    def set_headers(self, headers: dict) -> bool:
+        """更新鉴权头；mpv 已启动时通过 IPC 热更新，后续 loadfile 立即生效。
+
+        mpv 0.35 的 http-header-fields 是可写属性（set_property），不必重启进程。
+        旧实现只改 Python 里的字典，进程命令行仍带启动时的旧 token，换 token 后
+        所有 track/stream 都被服务端判 401。
+        """
+        new_headers = dict(headers or {})
+        with self._headers_lock:
+            changed = new_headers != self._headers
+            self._headers = new_headers
+        if not changed:
+            return True
+        running = (self._sock is not None and self.proc is not None
+                   and self.proc.poll() is None)
+        if not running:
+            return True
+        fields = ["%s: %s" % (k, v) for k, v in new_headers.items()]
+        msg = self.command_raw("set_property", "http-header-fields", fields, timeout=2.0)
+        ok = bool(msg) and msg.get("error") == "success"
+        self._log("headers update -> %s" % (msg,))
+        return ok
 
     def start(self, timeout: float = 10.0):
         if self.proc is not None and self.proc.poll() is None:

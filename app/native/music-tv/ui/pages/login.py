@@ -1,7 +1,7 @@
 """连接/登录页：服务器地址 + 账号 + 密码，自绘虚拟键盘（遥控器可用）。
 
-正常情况下不用在这里输入：先在浏览器打开 http://<电视IP>:18631 用网页设置配好，
-应用启动时直接是已登录状态。这一页只作兜底（网页设置服务没起来/临时换服务器）。
+正常情况下不用在这里输入：先在飞牛TV桌面面板「影视 / 音乐TV」页签配好，
+应用启动时直接是已登录状态。这一页只作兜底（面板还没配或临时换服务器）。
 登录成功：保存 token/账号到配置，navigate("home")。
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from ui.async_bg import run_bg
 from ui.pages.base import Page
 
 FIELDS = [
-    ("server", "服务器地址", "192.168.5.17:5666/music"),
+    ("server", "服务器地址", "<NAS-IP>:5666/music"),
     ("username", "用户名", ""),
     ("password", "密码", ""),
 ]
@@ -257,7 +257,7 @@ class LoginPage(Page):
             p.setPen(QColor("#f26a3d"))
             p.drawText(QRect(x, h - T.S(44), card_w, T.S(26)),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                       "不想用遥控器输入？浏览器打开 http://<电视IP>:18631 用网页设置")
+                       "不想用遥控器输入？请在飞牛TV桌面面板「影视 / 音乐TV」配置")
         p.end()
 
     def _paint_keyboard(self, p: QPainter, w: int, h: int):

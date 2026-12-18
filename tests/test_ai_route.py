@@ -56,3 +56,35 @@ def test_route_failure(monkeypatch):
                         lambda *a, **k: (False, "还没填接口地址", {}))
     ok, payload, _meta = ai_bridge.route("随便")
     assert not ok and payload["kind"] == "error"
+
+
+def test_route_music_context_tells_model_bare_title_is_song(monkeypatch):
+    seen = {}
+
+    def fake_ask(prompt, **kwargs):
+        seen["prompt"] = prompt
+        seen["sys_prompt"] = kwargs.get("sys_prompt") or ""
+        seen["search"] = kwargs.get("search")
+        seen["use_history"] = kwargs.get("use_history")
+        return True, '{"cmd":"播放算你狠"}', {}
+
+    monkeypatch.setattr(ai_bridge, "ask", fake_ask)
+    ok, payload, _meta = ai_bridge.route("算你狠", context="music")
+    assert ok and payload == {"kind": "command", "text": "播放算你狠"}
+    assert "音乐 TV" in seen["sys_prompt"]
+    assert "播放<用户原话>" in seen["sys_prompt"]
+    assert seen["prompt"] == "算你狠"
+    assert seen["search"] is False and seen["use_history"] is False
+
+
+def test_route_without_music_context_keeps_original_prompt(monkeypatch):
+    seen = {}
+
+    def fake_ask(prompt, **kwargs):
+        seen["sys_prompt"] = kwargs.get("sys_prompt") or ""
+        return True, '{"answer":"你好"}', {}
+
+    monkeypatch.setattr(ai_bridge, "ask", fake_ask)
+    ok, payload, _meta = ai_bridge.route("你好")
+    assert ok and payload == {"kind": "answer", "text": "你好"}
+    assert "补充上下文" not in seen["sys_prompt"]

@@ -44,7 +44,7 @@
 | 唤醒词 | `app/server/wake_word.py`（928 行） | 常驻、PulseAudio AEC、Vosk 语法白名单、VAD 收尾、socket 通知启动器 |
 | 语音输入 | `voice_input.py`（806 行）+ `voice_asr_server.py` | VAD 切句、常驻 ASR（SenseVoice int8 指令 / Vosk 仅唤醒词） |
 | 问答 | `ai_bridge.py`（826 行） | OpenAI 兼容、`stream=false`、`messages=[system,user]`、回答 ≤120 字、DeepSeek 服务端搜索 |
-| 朗读 | `tts_engine.py`（368 行） | 三级：克隆声线（**未安装**）/ edge-tts（在 `/vol2/1000/edge-tts`）/ espeak 兜底；分段 + 边播边合成 |
+| 朗读 | `tts_engine.py`（368 行） | 三级：克隆声线（**未安装**）/ edge-tts（在 `/usr/local/share/fnos-tv-voice/edge-tts`，可用 `FNTV_EDGE_TTS_DIR` 覆盖）/ espeak 兜底；分段 + 边播边合成 |
 | 宠物 × AI | `fnos-tv-launcher.py` 5370–5470 | `pet.say` 二选一、`hold()`、气泡 120ms/2 字、`BUBBLE_LINGER_MS=2200` |
 | 打断 | 同上 `_speak_stop` | 只有"按任意键"，**没有语音打断** |
 

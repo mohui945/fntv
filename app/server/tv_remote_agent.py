@@ -297,8 +297,13 @@ def app_version():
     global APP_VERSION
     if APP_VERSION:
         return APP_VERSION
-    for path in ("/var/apps/fnos-desktop/manifest",
-                 "/vol1/@appcenter/fnos-desktop/../manifest"):
+    appdest = (os.environ.get("TRIM_APPDEST") or "").strip()
+    candidates = ["/var/apps/fnos-desktop/manifest",
+                  "/usr/local/apps/@appcenter/fnos-desktop/manifest",
+                  "/usr/local/apps/@appconf/fnos-desktop/manifest"]
+    if appdest and os.path.basename(appdest.rstrip("/")) == "fnos-desktop":
+        candidates.insert(0, os.path.join(appdest, "manifest"))
+    for path in candidates:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 for line in f:

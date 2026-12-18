@@ -839,7 +839,6 @@ exec python3 "$ENTRY" "$@" >> "$LOG" 2>&1
 MUSIC_TV_DIR = "/usr/local/bin/fnos-tv-music"
 MUSIC_TV_RUN = "/usr/local/bin/fn-music-tv-run"
 MUSIC_TV_LOG = "/tmp/fn-music-tv.log"
-MUSIC_TV_WEB_PORT = 18631
 MUSIC_TV_RUN_BODY = """#!/bin/sh
 # 音乐TV 入口壳（由 fnos-desktop 生成，勿手改）。职责与 fnos-tv-media-run 相同：
 # 显式环境、日志落盘（4MB 轮转）、exec 接管。
@@ -867,10 +866,10 @@ fi
     echo "    DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}"
 } >> "$LOG" 2>&1 || true
 
-# 网页设置服务：2.7.106 起设置页整体并入面板（页面 /music，API /api/music/*），
+# 网页设置服务：2.7.106 起设置页整体并入面板「影视 / 音乐TV」页签，
 # 18631 端口退役，入口壳不再拉 webconfig。这里只留一句日志说明，删了怕排查
 # 时有人在 18631 上等半天没反应。
-echo "    设置页已并入面板 /music（18631 已退役）" >> "$LOG" 2>&1 || true
+echo "    设置页已并入面板「影视 / 音乐TV」（18631 已退役）" >> "$LOG" 2>&1 || true
 
 cd "$APP_DIR" 2>/dev/null || true
 exec python3 "$ENTRY" "$@" >> "$LOG" 2>&1

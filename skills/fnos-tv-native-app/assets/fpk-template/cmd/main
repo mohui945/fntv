@@ -21,7 +21,11 @@ fi
 [ -n "$TV_USER" ] || TV_USER=nobody
 
 APPDEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/$APPNAME}"
-[ -d "$APPDEST" ] || APPDEST="/vol1/@appcenter/$APPNAME"
+# root 安装（manifest install_type=root）固定在 /usr/local/apps；
+# /vol1/@appcenter 只适用于 package 安装，不能当 root 形态的兜底。
+if [ ! -d "$APPDEST" ] && [ -d "/usr/local/apps/@appcenter/$APPNAME" ]; then
+  APPDEST="/usr/local/apps/@appcenter/$APPNAME"
+fi
 
 web_up() {
   code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/" 2>/dev/null || echo 000)"

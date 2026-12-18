@@ -469,6 +469,29 @@ _MUTE_LOCK = {"ids": [], "apps": [], "sink": False, "at": 0.0}
 # 两件事必须分开：手动静音要常驻角标提示，自动静音这几秒要是也去亮角标，
 # 用户会以为电视被静音了。
 AUTO_MUTE_MARK = "/tmp/fnos-tv-auto-mute"
+# 回复播报期间跨进程互斥：桌面进程在播 TTS 时，唤醒进程的
+# restore_after_command() 看到这里有活着的持有者，就先把恢复动作让出来，
+# 否则音乐会在 AI 回答念到一半时自己恢复出声。每个持有 token 一个文件，
+# 进程异常退出后靠 pid 存活探测清理。
+SPEECH_HOLD_DIR = Path(tempfile.gettempdir()) / ("fnos-tv-speech-hold-%d" % os.getuid())
+_SPEECH_HOLD_TTL = 1800.0
+_SPEECH_APPS = frozenset((
+    "fnos-tv-ai-answer",
+    "fnos-tv-wake-reply",
+    "fnos-tv-wake-reply-warm",
+    "fnos-tv-tts-preview",
+))
+_HOLD_SEQ = 0
+_HOLD = {
+    "lock": threading.RLock(),
+    "generation": 0,
+    "tokens": {},          # token -> marker Path / None
+    "ids": set(),
+    "apps": set(),
+    "stop": None,
+    "thread": None,
+    "unmuted_sink": False,
+}
 
 
 def _pactl(*args):
@@ -518,6 +541,8 @@ def _recover_sweep():
     播放器在这几秒里重建一条流，新流会自动带回静音；一次性扫一遍抓不到它，
     所以在 8 秒窗口里每帧顺手把同名应用的静音流解掉。
     """
+    if speech_hold_active():
+        return
     if not _RECOVER["apps"] or time.monotonic() > _RECOVER["until"]:
         return
     for sid, muted, app in _sink_inputs():
@@ -592,7 +617,9 @@ def stop_output_for_listen():
     log("开始录音，输出已静默")
 
 
-def restore_after_command():
+def restore_after_command(force=False):
+    if not force and speech_hold_active():
+        return False
     ids, _MUTE_LOCK["ids"] = _MUTE_LOCK["ids"], []
     apps, _MUTE_LOCK["apps"] = _MUTE_LOCK["apps"], []
     sink, _MUTE_LOCK["sink"] = _MUTE_LOCK["sink"], False
@@ -616,6 +643,216 @@ def restore_after_command():
         _RECOVER["until"] = time.monotonic() + 8.0
     if ids or sink:
         log("指令录完，恢复输出（%d 条流%s）" % (left, "，输出已解除静默" if sink else ""))
+    return True
+
+
+def _is_speech_app(app):
+    name = str(app or "").strip()
+    return name in _SPEECH_APPS or name.startswith("fnos-tv-tts-")
+
+
+def _auto_mute_active(ttl=30.0):
+    try:
+        return time.time() - os.path.getmtime(AUTO_MUTE_MARK) < ttl
+    except OSError:
+        return False
+
+
+def _write_hold_file(token):
+    try:
+        d = Path(SPEECH_HOLD_DIR)
+        d.mkdir(parents=True, exist_ok=True, mode=0o755)
+        base = "%d-%s" % (os.getpid(),
+                          hashlib.sha1(str(token).encode("utf-8")).hexdigest()[:12])
+        path = d / base
+        tmp = d / (base + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("%d\n" % os.getpid())
+        os.chmod(str(tmp), 0o644)
+        os.replace(str(tmp), str(path))
+        return path
+    except OSError as exc:
+        log("写回复静音标记失败：%r" % (exc,))
+        return None
+
+
+def _remove_hold_file(path):
+    if path is None:
+        return
+    try:
+        os.unlink(str(path))
+    except OSError:
+        pass
+
+
+def speech_hold_active():
+    """是否有人正在播报回复（跨进程，靠标记目录里的存活 pid 判断）。"""
+    try:
+        d = Path(SPEECH_HOLD_DIR)
+        if not d.is_dir():
+            return False
+        now = time.time()
+    except OSError:
+        return False
+    active = False
+    for p in d.iterdir():
+        try:
+            if now - p.stat().st_mtime > _SPEECH_HOLD_TTL:
+                os.unlink(str(p))
+                continue
+            pid = int(p.read_text(encoding="utf-8").split()[0])
+        except (OSError, ValueError, IndexError):
+            continue
+        if pid <= 0:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            _remove_hold_file(p)
+            continue
+        except PermissionError:
+            active = True
+            continue
+        active = True
+    return active
+
+
+def _hold_sweep_locked():
+    """回复播报期间，新出现的其他音频流也一并压住（跳过 TTS 自己）。"""
+    st = _HOLD
+    added = 0
+    for sid, muted, app in _sink_inputs():
+        if _is_speech_app(app) or muted:
+            continue
+        if _input_mute(sid, True):
+            st["ids"].add(sid)
+            if app:
+                st["apps"].add(app)
+            added += 1
+    if added:
+        log("回复播报：补静下新出现的音频流（%d 条）" % added)
+
+
+def _hold_watch(gen, stop):
+    while not stop.wait(0.25):
+        with _HOLD["lock"]:
+            if _HOLD.get("generation") != gen or not _HOLD["tokens"]:
+                return
+            try:
+                _hold_sweep_locked()
+            except Exception as exc:          # noqa: BLE001
+                log("回复播报巡检异常：%r" % (exc,))
+
+
+def _hold_begin_locked(token):
+    st = _HOLD
+    st["tokens"][token] = _write_hold_file(token)
+    if len(st["tokens"]) > 1:
+        return
+    st["ids"] = set()
+    st["apps"] = set()
+    st["unmuted_sink"] = False
+    auto = _auto_mute_active()
+    if auto and _sink_mute_state() is True:
+        if _sink_mute(False):
+            st["unmuted_sink"] = True
+            try:
+                os.unlink(AUTO_MUTE_MARK)
+            except OSError:
+                pass
+            log("回复播报：解除聆听期的输出静默")
+    ids, apps = [], []
+    for sid, muted, app in _sink_inputs():
+        if _is_speech_app(app):
+            continue
+        if auto:
+            # 唤醒流程自己静过音的流也要记上账，播报结束后一并还给用户；
+            # 此时如果刚好被别处解开，补一刀重新静音。
+            if not muted and not _input_mute(sid, True):
+                continue
+            ids.append(sid)
+            if app:
+                apps.append(app)
+        elif not muted and _input_mute(sid, True):
+            ids.append(sid)
+            if app:
+                apps.append(app)
+    st["ids"].update(ids)
+    st["apps"].update(apps)
+    if ids:
+        log("回复播报：先静下其他声音（%d 条流：%s）"
+            % (len(ids), "、".join(sorted(set(apps)) or ["未命名"])))
+    st["generation"] += 1
+    gen = st["generation"]
+    stop = threading.Event()
+    st["stop"] = stop
+    st["thread"] = threading.Thread(target=_hold_watch, args=(gen, stop),
+                                    name="speech-audio-hold", daemon=True)
+    st["thread"].start()
+
+
+def hold_other_audio(token=None):
+    """豆芽开始回复时调用：静下其他音频流，返回本次持有 token。
+
+    只静音其他流，不静整条输出，否则 TTS 自己也被静掉。多个 token 嵌套时
+    按引用计数，最后一个释放才恢复。跨进程标记让唤醒进程不要提前恢复输出。
+    """
+    global _HOLD_SEQ
+    with _HOLD["lock"]:
+        if token is None:
+            _HOLD_SEQ += 1
+            token = "speech-%d-%d" % (os.getpid(), _HOLD_SEQ)
+        token = str(token)
+        if token in _HOLD["tokens"]:
+            return token
+        _hold_begin_locked(token)
+        return token
+
+
+def release_other_audio(token=None):
+    """回复播报结束：恢复被本次播报压住的其他音频流。"""
+    with _HOLD["lock"]:
+        st = _HOLD
+        if not st["tokens"]:
+            return False
+        paths = []
+        if token is None:
+            paths = list(st["tokens"].values())
+            st["tokens"].clear()
+        else:
+            token = str(token)
+            if token not in st["tokens"]:
+                return False
+            paths.append(st["tokens"].pop(token))
+        if st["tokens"]:
+            for p in paths:
+                _remove_hold_file(p)
+            return True
+        # 最后一个持有者：停巡检、恢复声音，再撤跨进程标记
+        st["generation"] += 1
+        stop, st["stop"] = st["stop"], None
+        if stop is not None:
+            stop.set()
+        ids = set(st["ids"])
+        apps = set(st["apps"])
+        st["ids"].clear()
+        st["apps"].clear()
+        st["unmuted_sink"] = False
+        try:
+            targets = set(ids)
+            for sid, muted, app in _sink_inputs():
+                if muted and app in apps and not _is_speech_app(app):
+                    targets.add(sid)
+            restored = 0
+            for sid in sorted(targets, key=lambda x: (not str(x).isdigit(), str(x))):
+                if _input_mute(sid, False):
+                    restored += 1
+            if targets:
+                log("回复播报结束，恢复其他声音（%d 条流）" % restored)
+        finally:
+            for p in paths:
+                _remove_hold_file(p)
+        return bool(targets)
 
 
 def trigger_launcher():
@@ -815,7 +1052,7 @@ class Listener:
         finally:
             # 自检模式（--wav）命中后直接结束，也要把静音还回去，
             # 否则整条输出会一直哑着，用户只能以为电视坏了
-            restore_after_command()
+            restore_after_command(force=bool(self.wav_path) or not speech_hold_active())
             self.close_mic()
 
     def _run(self):
@@ -850,7 +1087,8 @@ class Listener:
             _recover_sweep()
             if ((_MUTE_LOCK["ids"] or _MUTE_LOCK["sink"])
                     and time.monotonic() - _MUTE_LOCK["at"] > 2.0
-                    and not voice_session_active(0.3)):
+                    and not voice_session_active(0.3)
+                    and not speech_hold_active()):
                 restore_after_command()
             frame = self.read_frame()
             if frame is None and self.wav_fh is not None:
@@ -962,9 +1200,14 @@ class Listener:
             log("命中唤醒词 %r（听到 %r）" % (word, text))
             rec = self.new_recognizer()
             reply = str(self.cfg.get("wake_reply") or "")
-            # 先压住正在播的内容，再放「主人我在」：回应语是另一条流，不受影响
+            # 先压住正在播的内容，再放「主人我在」：回应语是另一条流，不受影响。
+            # 回复期间挂跨进程标记，避免其他路径提前恢复声音跟回应语叠在一起。
             mute_for_command()
-            speak(reply, cache=True)
+            reply_token = hold_other_audio("wake-reply")
+            try:
+                speak(reply, cache=True)
+            finally:
+                release_other_audio(reply_token)
             # 回应语放完再停整条输出：说话人的指令要在干净环境里录
             stop_output_for_listen()
             _MUTE_LOCK["at"] = time.monotonic()

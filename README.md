@@ -7,7 +7,7 @@
 
 本项目以 fnOS 应用包（`.fpk`）形式发布，安装后出现在飞牛桌面的应用列表里。
 
-> **版本**：最新 **v0.0.14**（2026-12-18），对应桌面本体内部版本 **2.7.131**。
+> **版本**：最新 **v0.0.15**（2026-12-19），对应桌面本体内部版本 **2.7.136**。
 > 仓库里的源码沿用内部版本号，两者是「发布线」与「开发线」的关系：对外发布按 0.0.x 起算，内部迭代照旧 2.x。
 
 ## 功能
@@ -22,6 +22,16 @@
 - **只装一个桌面**：安装器只提供 TV 电视桌面（X + lightdm + openbox + Qt6 WebEngine），不再提供 XFCE / GNOME 等通用桌面，也不装输入法、系统浏览器、VNC。运行期依赖清单、真机基线版本与自检方式见 `docs/dependencies.md`（`panel.py deps` 可一键检查）。
 
 ## 更新日志
+
+### v0.0.15（2026-12-19）对比 v0.0.14
+
+本体从 2.7.131 升到 2.7.136。主线是运行路径清理、语音点歌链路修复与显示输出健壮性。
+
+- **路径审计（2.7.132）**：播音腔运行时的 edge-tts 改放升级不清的 `/usr/local/share/fnos-tv-voice/edge-tts`（可用 `FNTV_EDGE_TTS_DIR` 覆盖），不再引用开发机 `/vol2`；语音点歌改查 `/usr/local/bin/fnos-tv-music`（已退役的独立音乐TV 目录不再查找）；移除遥控版本读取的错误 `/vol1` 兜底路径；修正音乐TV 登录页残留的 18631 与写死内网 IP；统一安装脚本 / 技能模板的 root 安装目录兜底并去除预览与测试里的固定仓库路径。
+- **音乐TV 401 修复与语音收尾（2.7.133）**：token 过期自动重登后 mpv 仍带旧 Authorization 头导致播放 401——现在 mpv 运行时经 IPC 热更新 http-header-fields，登录接口不再携带旧 token，并发 401 只重登一次并复用新 token；同时修复语音子进程结束时最后一行识别 JSON 可能丢失、唤醒后转写出文字却静默回待机的问题。
+- **显示器晚接入自动点亮（2.7.134）**：启动器每秒巡检显示器接入，自动 `xrandr --auto` 点亮 connected 但 disabled 的输出；禁用无效几何 resize 窗口（防止窗口缩成 2x2）；输出接通后强制铺回全屏并重绘；输出未点亮时跳过息屏巡检。
+- **语音回复播报时静下其他音频（2.7.135）**：豆芽回复/试听期间先静下电视正在播放的其他声音，播完再恢复；唤醒听指令期间的临时静默在回复开始时自动解除；回复期间新出现的音频流也会压住，TTS 自己的流不受影响。
+- **音乐场景裸歌名直接点歌（2.7.136）**：音乐播放中只念歌名（如「爱江山更爱美人」）时先用本地曲库索引确认整句是否歌曲/歌手，命中直接交给音乐TV 搜索点歌；未命中的短句交 AI 二次识别时带「当前正在音乐TV」上下文。
 
 ### v0.0.14（2026-12-18）对比 v0.0.13
 
@@ -581,19 +591,19 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 ## 下载安装包
 
 所有公开安装包都挂在 [Releases](https://github.com/mohui945/fntv/releases) 的附件里：
-最新公开版 [v0.0.14](https://github.com/mohui945/fntv/releases/tag/v0.0.14)（桌面 2.7.131 + 夸克网盘 1.13.32 + 红果短剧TV 1.4.0；音乐TV 已并入本体随桌面分发，不再单独发包）。
+最新公开版 [v0.0.15](https://github.com/mohui945/fntv/releases/tag/v0.0.15)（桌面 2.7.136 + 夸克网盘 1.13.32 + 红果短剧TV 1.4.0；音乐TV 已并入本体随桌面分发，不再单独发包）。
 仓库本身只放源码，不提交二进制（避免仓库随每次发版无限膨胀）。
 
 > 请只下最新公开 Release。旧版（v0.0.2 2.5.49 / v0.0.3 2.7.17 / v0.0.4 2.7.45 / v0.0.5 2.7.49 / v0.0.6 2.7.75 / v0.0.8 2.7.92 / v0.0.10 2.7.94）
-> 还挂在旧 Release 里，装旧包会遇到已经修掉的入口、连接、语音点歌等问题；桌面本体直接用 v0.0.11。
-> 开发线 2.7.106+ 起音乐TV 已并入桌面本体、18631 设置服务退役，该变化尚未对外发版。
+> 还挂在旧 Release 里，装旧包会遇到已经修掉的入口、连接、语音点歌等问题；桌面本体直接用 v0.0.15。
+> 2.7.106+ 起音乐TV 已并入桌面本体、18631 设置服务退役，不再提供独立音乐TV 包。
 
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [fnos-tv-desktop_2.7.105_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fnos-tv-desktop_2.7.105_x86.fpk) | 飞牛TV桌面（本体） | 2.7.105 | 电视桌面 + 面板 + 内置入口；含 2.7.83–2.7.105 架构收口、安全复核修复、音频设备事件驱动、手动音频输出与直通判定 |
-| [fn-music-tv_1.1.21_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fn-music-tv_1.1.21_x86.fpk) | 音乐TV（公开版独立包） | 1.1.21 | 音乐播放，对接 fnOS 音乐库；开发线 2.7.106+ 已并入桌面本体 |
-| [fn-hongguo-tv_1.4.0_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fn-hongguo-tv_1.4.0_x86.fpk) | 红果短剧 TV | 1.4.0 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
-| [quarkdrive_1.13.25_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/quarkdrive_1.13.25_x86.fpk) | 夸克网盘 | 1.13.25 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
+| [fnos-tv-desktop_2.7.136_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.15/fnos-tv-desktop_2.7.136_x86.fpk) | 飞牛TV桌面（本体） | 2.7.136 | 电视桌面 + 面板 + 内置入口；含 2.7.106–2.7.136 音乐TV 并入、面板密码安全闭环、手机端入口修复、路径审计与语音点歌/显示输出修复 |
+| [fn-music-tv_1.1.21_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fn-music-tv_1.1.21_x86.fpk) | 音乐TV（公开版独立包） | 1.1.21 | 音乐播放，对接 fnOS 音乐库；2.7.106+ 已并入桌面本体，仅留作旧版参考 |
+| [fn-hongguo-tv_1.4.0_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.15/fn-hongguo-tv_1.4.0_x86.fpk) | 红果短剧 TV | 1.4.0 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
+| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.15/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
 | [guangyapan-tv_2.9.2_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/guangyapan-tv_2.9.2_x86.fpk) | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | [fnos-tv-remote_0.3-m12_debug.apk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fnos-tv-remote_0.3-m12_debug.apk) | 安卓遥控器 | 0.3-m12 | 手机当遥控器（debug 签名，安装时需允许未知来源） |
 

@@ -202,7 +202,8 @@ class PlaybackController(QObject):
                             self.trackChanged.emit(new_t)
                 except Exception:
                     pass
-                self.mpv.set_headers(playable.headers)
+                if not self.mpv.set_headers(playable.headers):
+                    raise MpvError("mpv header update failed")
                 if not self.mpv.loadfile(playable.stream_url, start=start):
                     raise MpvError("loadfile failed")
                 self.mpv.set_volume(int(self.ctx.config.get("volume") or 100))

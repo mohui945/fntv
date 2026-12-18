@@ -167,7 +167,10 @@ class AiVoiceRoutesMixin:
         if data.get("route"):
             # 二次识别：桌面规则没看懂的句子，让模型决定是「给指令」还是
             # 「直接回答」。回包仍是 answer 字段，命令放 route 里。
-            ok, payload, meta = _P.ai_bridge.route(q, timeout=120)
+            # context 是桌面当前前台品类（music/video/live），只用于给模型
+            # 补充场景（例如音乐播放中只念歌名应按点歌处理）。
+            ctx = str(data.get("context") or "").strip().lower()[:24]
+            ok, payload, meta = _P.ai_bridge.route(q, timeout=120, context=ctx)
             _P.log("AI 路由 %s %s 用时 %ss 思考=%s"
                 % ("成功" if ok else "失败", payload.get("kind"),
                    meta.get("seconds"), meta.get("reasoning") or "-"))

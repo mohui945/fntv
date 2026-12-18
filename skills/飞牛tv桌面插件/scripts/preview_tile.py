@@ -18,7 +18,7 @@
     --cell    手动覆盖单元格像素（如 687x458 按 4K 物理像素看），默认按 --screen 算
     --gap     手动覆盖单元格间距，默认按 --screen 算
     --scale   输出缩放倍数，默认 1，2 相当于 200% 放大看细节
-    --src     仓库根目录，默认 /vol2/1000/fnos-tv-desktop
+    --src     仓库根目录，默认从脚本位置自动推导（也可用 FNOS_TV_SRC）
 """
 from __future__ import annotations
 
@@ -183,8 +183,9 @@ def main():
     ap.add_argument("--gap", type=float, default=None,
                     help="手动覆盖单元格间距，默认按 --screen 的 home_metrics 算")
     ap.add_argument("--scale", type=float, default=1.0)
-    ap.add_argument("--src", default=os.environ.get("FNOS_TV_SRC",
-                                                    "/vol2/1000/fnos-tv-desktop"))
+    default_src = os.environ.get("FNOS_TV_SRC") or os.path.abspath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+    ap.add_argument("--src", default=default_src)
     ap.add_argument("--out", default="/tmp/tile_preview.png")
     args = ap.parse_args()
 

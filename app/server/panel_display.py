@@ -379,6 +379,8 @@ def ensure_tv_session():
         ("voice_trigger.py", "fnos-tv-voice-trigger", 0o755),
         ("music_voice.py", "fnos-tv-voice-music.py", 0o755),
         ("fnos_tv_voice_intent.py", "fnos_tv_voice_intent.py", 0o644),
+        # 本地曲库索引匹配：音乐场景下裸歌名（不带「播放」）直接命中点歌
+        ("fnos_tv_music_lookup.py", "fnos_tv_music_lookup.py", 0o644),
         # 常驻唤醒词监听（启动器按绝对路径拉起）
         ("wake_word.py", "fnos-tv-wake-word.py", 0o755),
         # 麦克风选源 + 回声消除：语音键和唤醒共用，少一份就有一路听回环

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,8 +56,11 @@ class MusicApi:
         self.base = (base or "").rstrip("/")
         self.token = token or ""
         self.timeout = timeout
-        # 会话失效时由上层注入的“重新登录”回调（返回新 token 或抛异常）
+        # 会话失效时由上层注入的“重新登录”回调（返回新 token 或抛异常）。
+        # 串行化重登：启动阶段 auth 检查、漫游、封面等多个请求可能同时撞 401，
+        # 并发 login 会互相顶掉 token，并让其中一个调用方抛 120001。
         self.relogin = None
+        self._relogin_lock = threading.Lock()
 
     # ---------- 基础 ----------
     def api(self, path: str) -> str:
@@ -72,8 +76,11 @@ class MusicApi:
         if data is not None:
             body = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        if self.token:
-            headers["Authorization"] = self.token
+        used_token = self.token
+        # 登录接口不需要旧 token；旧会话失效时继续带 Authorization 容易让
+        # 服务端在登录前先按旧会话拒绝（真机曾返回 120001）。
+        if used_token and not path.startswith("user/password-login"):
+            headers["Authorization"] = used_token
         req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
@@ -85,7 +92,7 @@ class MusicApi:
         except Exception as e:  # 网络层错误
             raise MusicApiError(-1, str(e), path, status=None)
         if status == 401:
-            if _retry and self._try_relogin(path):
+            if _retry and self._try_relogin(path, used_token):
                 return self.request(path, method, params, data, timeout, _retry=False)
             raise MusicApiError(99999, "unauthorized", path, status)
         if status >= 400:
@@ -97,23 +104,31 @@ class MusicApi:
         if isinstance(obj, dict):
             code = obj.get("code")
             if code not in (None, 0):
-                if _retry and code in CODE_UNAUTHENTICATED and self._try_relogin(path):
+                if _retry and code in CODE_UNAUTHENTICATED and self._try_relogin(path, used_token):
                     return self.request(path, method, params, data, timeout, _retry=False)
                 raise MusicApiError(code, obj.get("msg"), path, status)
             return obj.get("data")
         return obj
 
-    def _try_relogin(self, path: str) -> bool:
-        """会话失效时调用上层注入的回调重新登录一次；成功返回 True。"""
+    def _try_relogin(self, path: str, failed_token: str = "") -> bool:
+        """会话失效时调用上层注入的回调重新登录一次；成功返回 True。
+
+        failed_token 是本次请求实际带出去的 token。并发请求都拿着旧 token
+        撞 401 时，只有第一个真正登录；后面的拿到锁发现 token 已被同伴换新，
+        直接复用新 token 重试，避免重复 login 把刚换的新会话顶掉。
+        """
         if self.relogin is None or path.startswith("user/password-login"):
             return False
-        old_token = self.token
-        try:
-            self.relogin()
-        except Exception as e:
-            print("[api] 自动重新登录失败:", e, flush=True)
-            return False
-        return bool(self.token) and self.token != old_token
+        with self._relogin_lock:
+            if failed_token and self.token and self.token != failed_token:
+                return True
+            old_token = self.token
+            try:
+                self.relogin()
+            except Exception as e:
+                print("[api] 自动重新登录失败:", e, flush=True)
+                return False
+            return bool(self.token) and self.token != old_token
 
     def get(self, path, params=None, **kw):
         return self.request(path, "GET", params=params, **kw)

@@ -28,10 +28,13 @@ SAY = VOICE_DIR / "say.py"
 VENV_PY = VOICE_DIR / "venv" / "bin" / "python"
 LOG_PATH = Path("/tmp/fnos-tv-wake.log")
 
-# 播音腔：edge-tts（微软神经语音，免费无 key）。装在下面任一目录即可，
-# 目录里要有 edge_say.py 和带 edge_tts 包的 python。
-EDGE_DIRS = (Path("/usr/local/share/fnos-tv/edge-tts"),
-             Path("/vol2/1000/edge-tts"))
+# 播音腔：edge-tts（微软神经语音，免费无 key）。运行时放在升级不会清空的
+# fnos-tv-voice 目录；需要换位置时可用 FNTV_EDGE_TTS_DIR 指定，代码里不写死
+# 某个数据卷或开发机路径。目录里要有带 edge_tts 包的 venv（bin/python）。
+EDGE_DIRS = (Path("/usr/local/share/fnos-tv-voice/edge-tts"),)
+_EDGE_ENV = (os.environ.get("FNTV_EDGE_TTS_DIR") or "").strip()
+if _EDGE_ENV:
+    EDGE_DIRS = (Path(_EDGE_ENV),) + EDGE_DIRS
 EDGE_SAY_NAME = "edge_say.py"
 EDGE_VOICE_DEFAULT = "zh-CN-XiaoxiaoNeural"
 

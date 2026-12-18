@@ -9,10 +9,13 @@
 """
 import json
 import os
+from pathlib import Path
 
 import pytest
 
 import live_native as L
+
+LAUNCHER_PY = Path(__file__).resolve().parents[3] / "app" / "server" / "fnos-tv-launcher.py"
 
 
 # ---------------------------------------------------------------- 1. 双高亮
@@ -181,7 +184,7 @@ def _legacy_url():
 def test_launcher_migrates_legacy_live_entry(tmp_path):
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "launcher_mod", "/vol2/1000/fnos-tv-desktop/app/server/fnos-tv-launcher.py")
+        "launcher_mod", str(LAUNCHER_PY))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     conf_path = tmp_path / "tv_apps.json"
@@ -202,7 +205,7 @@ def test_launcher_migrates_legacy_live_entry(tmp_path):
 def test_launcher_keeps_user_custom_live_url(tmp_path):
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "launcher_mod2", "/vol2/1000/fnos-tv-desktop/app/server/fnos-tv-launcher.py")
+        "launcher_mod2", str(LAUNCHER_PY))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     conf_path = tmp_path / "tv_apps.json"

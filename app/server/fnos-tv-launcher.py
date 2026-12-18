@@ -115,6 +115,12 @@ try:
     import fnos_tv_voice_intent as voice_intent
 except Exception:                     # 模块没部署时语音只影响听写，不影响启动
     voice_intent = None
+# 本地曲库索引：音乐场景下用户只念歌名时，先确认它真是曲库里的歌，
+# 确认命中直接走点歌；不是歌名（闲聊/提问）仍交给 AI。
+try:
+    import fnos_tv_music_lookup as music_lookup
+except Exception:                     # 缺模块只是少这条快捷路径，不影响启动
+    music_lookup = None
 # 语音能力声明：谁声明了 search/keywords，语音就按声明路由（不认识具体应用名）。
 # 没部署这个模块时，退回老的三品类写死路由，桌面照样能用。
 try:
@@ -2059,6 +2065,151 @@ def disable_x_auto_blank():
 disable_x_dpms_timer = disable_x_auto_blank
 
 
+SCREEN_MIN_WIDTH = 320
+SCREEN_MIN_HEIGHT = 200
+
+
+def valid_screen_geometry(geo):
+    """Qt 看到的屏幕尺寸是否可用于铺桌面。
+
+    Xorg 在 HDMI 未接入/未点亮时启动，会建一个无 CRTC 的 1024x768 假屏幕；
+    等显示器后来接入，Qt 6 的 XCB 插件在 RandR monitor 列表为空时会给出
+    geometry=0x0 的假 QScreen。把这个 0x0 直接交给 setGeometry()/resize()，
+    X 窗口会缩成 2x2（只剩边框），整屏就成灰底/控制台画面了。
+    """
+    try:
+        return bool(geo is not None
+                    and geo.width() >= SCREEN_MIN_WIDTH
+                    and geo.height() >= SCREEN_MIN_HEIGHT)
+    except (AttributeError, TypeError, RuntimeError):
+        return False
+
+
+def display_output_ready():
+    """是否至少有一路 connected 的 DRM 输出处于 enabled。"""
+    try:
+        for status_path in sorted(glob.glob("/sys/class/drm/card*-*/status")):
+            try:
+                with open(status_path, encoding="ascii") as fh:
+                    if fh.read().strip() != "connected":
+                        continue
+                enabled_path = os.path.join(
+                    os.path.dirname(status_path), "enabled")
+                with open(enabled_path, encoding="ascii") as fh:
+                    if fh.read().strip() == "enabled":
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
+def display_status_needs_enable():
+    """内核里已有 connected 输出、但没有任何一路 enabled（X 没把 CRTC 点起来）。"""
+    connected_any = False
+    try:
+        for status_path in sorted(glob.glob("/sys/class/drm/card*-*/status")):
+            try:
+                with open(status_path, encoding="ascii") as fh:
+                    if fh.read().strip() != "connected":
+                        continue
+                connected_any = True
+                enabled_path = os.path.join(
+                    os.path.dirname(status_path), "enabled")
+                with open(enabled_path, encoding="ascii") as fh:
+                    if fh.read().strip() == "enabled":
+                        return False
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return connected_any
+
+
+def parse_xrandr_outputs(text):
+    """解析 xrandr --query 输出，返回每个输出的连接/激活状态。"""
+    outputs = []
+    cur = None
+    for line in (text or "").splitlines():
+        if line and not line[0].isspace():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] in ("connected", "disconnected"):
+                cur = {
+                    "name": parts[0],
+                    "connected": parts[1] == "connected",
+                    "active": bool(re.search(
+                        r"\b\d+x\d+\+\d+\+\d+\b", line)),
+                    "current_mode": False,
+                    "preferred": None,
+                }
+                outputs.append(cur)
+            else:
+                cur = None
+            continue
+        if cur is None:
+            continue
+        s = line.strip()
+        if not s or " " not in s:
+            continue
+        tok = s.split()[0]
+        if not re.match(r"^\d+x\d+$", tok):
+            continue
+        if "*" in s:
+            cur["current_mode"] = True
+        if "+" in s and cur["preferred"] is None:
+            cur["preferred"] = tok
+    for out in outputs:
+        out["active"] = bool(out["active"] and out["current_mode"])
+    return outputs
+
+
+def ensure_display_outputs(log=print):
+    """把 connected 但没激活的输出用 xrandr --auto 点亮。
+
+    Xorg 在显示器没接上时启动：开机后 X 只建了 1024x768 的假 frame buffer，
+    之后显示器接入（内核 detected connected）Xorg 不会自动给 CRTC 配模式，
+    输出一直停在 enabled=disabled，显示器只能显示控制台。这里按 xrandr 的
+    实际状态把这种输出自动点起来（优先 --auto，不行就试 preferred mode）。
+    """
+    try:
+        q = subprocess.run(["xrandr", "--query"], capture_output=True,
+                           text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if q.returncode != 0:
+        return False
+    outputs = parse_xrandr_outputs(q.stdout)
+    if any(o["connected"] and o["active"] for o in outputs):
+        return False
+    targets = [o for o in outputs
+               if o["connected"] and not o["active"]]
+    if not targets:
+        return False
+    recovered = False
+    for out in targets:
+        name = out["name"]
+        cmds = [["xrandr", "--output", name, "--auto"]]
+        if out["preferred"]:
+            cmds.append(["xrandr", "--output", name,
+                         "--mode", out["preferred"]])
+        for cmd in cmds:
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True,
+                                   timeout=8)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if r.returncode == 0:
+                recovered = True
+                if callable(log):
+                    try:
+                        log("输出 %s 已自动启用（%s）" % (name, " ".join(cmd[1:])))
+                    except Exception:
+                        pass
+                break
+    return recovered
+
+
 # 页面里有没有「正在播」的媒体。currentTime>0 是防加载瞬间误判为播放。
 MEDIA_PLAYING_JS = (
     "(function(){"
@@ -3017,6 +3168,29 @@ def _load_app_module(name):
             print("[tv] 加载 %s 失败：%r" % (name, exc), flush=True)
             sys.modules.pop(key, None)
     return None
+
+
+def _speech_audio_hold_begin():
+    """豆芽回复/试听前压住其他音频流，返回本次持有 token（失败返回 None）。"""
+    try:
+        wake = _load_app_module("wake_word")
+        if wake is None or not hasattr(wake, "hold_other_audio"):
+            return None
+        return wake.hold_other_audio()
+    except Exception as exc:                  # noqa: BLE001
+        print("[voice] 回复静音失败（继续播报）：%r" % (exc,), flush=True)
+        return None
+
+
+def _speech_audio_hold_end(token):
+    if not token:
+        return
+    try:
+        wake = _load_app_module("wake_word")
+        if wake is not None and hasattr(wake, "release_other_audio"):
+            wake.release_other_audio(token)
+    except Exception as exc:                  # noqa: BLE001
+        print("[voice] 恢复其他声音失败：%r" % (exc,), flush=True)
 
 
 class AnswerCard(QWidget):
@@ -5663,12 +5837,14 @@ class NativeAppMixin:
             if scr is None:
                 return
             geo = scr.geometry()
+            if not valid_screen_geometry(geo):
+                return
             self.setMinimumSize(1, 1)
             if self.width() != geo.width() or self.height() != geo.height():
                 self.resize(geo.size())
             self.move(geo.topLeft())
             self.enter_kiosk()
-        except RuntimeError:
+        except (AttributeError, RuntimeError):
             pass
 
     def _shutdown_native(self):
@@ -6482,6 +6658,12 @@ class ScreenVolumeMixin:
                     reset_x_saver()
                     print("[tv] 显示器被外部输入点亮，补绘首帧", flush=True)
                     self._force_full_repaint("外部唤醒")
+                    fit = getattr(self, "_fit_desktop_size", None)
+                    if callable(fit):
+                        try:
+                            fit()
+                        except Exception:
+                            pass
                     for ms in (400, 1500, 3000):
                         QTimer.singleShot(
                             ms, lambda: self._force_full_repaint("外部唤醒补绘"))
@@ -6494,12 +6676,57 @@ class ScreenVolumeMixin:
         except Exception:
             pass
 
+    def _display_guard_tick(self):
+        """每秒兜底：显示器接入后点亮 X 输出，并把 0x0 缩小的窗口铺回全屏。
+
+        真机 2026-12-18：应用中心安装时电视/显示器关着，lightdm 重启后
+        Xorg 因 HDMI disconnected 只建了 1024x768 假 frame buffer；电视后来
+        打开，内核 detected connected 但 Xorg 没有给 CRTC 配模式，输出停在
+        enabled=disabled。Qt 随后收到 0x0 的假屏幕尺寸，_fit_window 把主窗口
+        resize(0,0)，X 落到 2x2 最小窗口；显示端又没信号，电视上只剩控制台。
+        这里同时做两件事：自动 xrandr --auto 点亮输出；屏幕有效后强制重铺。
+        """
+        try:
+            now = time.monotonic()
+            if (display_status_needs_enable()
+                    and now >= getattr(self, "_display_heal_next_at", 0.0)):
+                ok = ensure_display_outputs(
+                    log=lambda m: print("[tv] %s" % m, flush=True))
+                self._display_heal_next_at = now + (3.0 if ok else 10.0)
+                if ok:
+                    self._display_heal_failures = 0
+                    reset_x_saver()
+                    self._screen_blanked = False
+                    self._screen_blank_at = None
+                    self._screen_last_dpms = (dpms_state() or "").strip().lower()
+                    print("[tv] 显示器已接入，启用输出并恢复桌面", flush=True)
+                    self._force_full_repaint("显示器接入")
+                    for ms in (0, 300, 1200, 2500):
+                        QTimer.singleShot(ms, self._fit_desktop_size)
+                    return
+                n = int(getattr(self, "_display_heal_failures", 0) or 0) + 1
+                self._display_heal_failures = n
+                if n <= 3:
+                    print("[tv] 显示器已接入但自动启用失败（第 %d 次），稍后重试" % n,
+                          flush=True)
+            scr = self.screen()
+            geo = scr.geometry() if scr is not None else None
+            if valid_screen_geometry(geo):
+                if self.width() != geo.width() or self.height() != geo.height():
+                    self._fit_desktop_size()
+        except (AttributeError, RuntimeError):
+            pass
+
     def _screen_idle_tick(self):
         """每 10 秒：没视频 + 空闲够久 → 真关输出；有任何输入 → 立刻恢复。"""
         try:
             sec = desktop_conf_screen_idle()
             if sec <= 0:
                 return                      # 面板选了「不自动息屏」
+            if not display_output_ready():
+                # 输出没点亮（显示器没接/未启用）时 xset force off 不会改 DRM
+                # dpms 状态，幂等判断失效会每 10 秒狂打「关闭显示器」；这里直接跳过。
+                return
             self._screen_poll_media()
             playing = self._screen_media_playing()
             idle = x_idle_ms()
@@ -6810,8 +7037,8 @@ class WebRuntimeMixin:
             if self.isFullScreen():
                 self.setWindowState(self.windowState()
                                     & ~Qt.WindowState.WindowFullScreen)
-            self.setMinimumSize(1, 1)
-            if geo is not None:
+            if valid_screen_geometry(geo):
+                self.setMinimumSize(1, 1)
                 self.setGeometry(geo)
             self.show()
             self.raise_()
@@ -7969,14 +8196,18 @@ class VoiceControlMixin:
                 return {"ok": False, "error": "text 为空"}
 
             def _preview():
+                hold_token = None
                 try:
                     engine = _load_app_module("tts_engine")
                     if engine is None:
                         print("[tts] 试听失败：tts_engine 没找到", flush=True)
                         return
+                    hold_token = _speech_audio_hold_begin()
                     engine.speak(text, app_name="fnos-tv-tts-preview")
                 except Exception as exc:  # noqa: BLE001
                     print("[tts] 试听异常：%r" % (exc,), flush=True)
+                finally:
+                    _speech_audio_hold_end(hold_token)
 
             print("[tts] 面板试听：%s" % text[:40], flush=True)
             threading.Thread(target=_preview, daemon=True).start()
@@ -8468,6 +8699,28 @@ class VoiceControlMixin:
             if app_name:
                 intent = {"action": "open_app", "query": app_name}
                 action = "open_app"
+        # 音乐正在开着 / 正在放歌时，用户可能只念一个歌名（「爱江山更爱美人」
+        # 「算你狠」），不说「播放/搜」。用本地曲库索引确认它真是一首歌再走
+        # 点歌，避免把「今天天气怎么样」「讲个笑话」这种闲聊误当歌名；
+        # 索引没命中的仍交给 AI 二次识别。
+        if (str(intent.get("action") or "none") == "none"
+                and music_lookup is not None
+                and self._voice_context() == "music"
+                and not self._voice_ai_prompt(text)):
+            try:
+                hit = music_lookup.match(text)
+            except Exception as exc:                 # noqa: BLE001
+                hit = None
+                print("[voice] 本地曲库匹配异常：%r" % (exc,), flush=True)
+            if hit:
+                print("[voice] 曲库命中%s：%r -> %r"
+                      % ("歌名" if hit.get("kind") == "title" else "歌手",
+                         text[:40], hit.get("query")), flush=True)
+                intent = {"action": "music",
+                          "query": str(hit.get("query") or ""),
+                          "raw": text,
+                          "library": str(hit.get("kind") or "")}
+                action = "music"
         if str(intent.get("action") or "none") == "none":
             return None
         route = _voice_route_mod()
@@ -8629,6 +8882,9 @@ class VoiceControlMixin:
         cmd = [VOICE_AI_SCRIPT]
         if route:
             cmd.append("--route")
+            ctx = self._voice_context()
+            if ctx:
+                cmd += ["--context", ctx]
         cmd.append(prompt)
         proc.start(sys.executable or "/usr/bin/python3", cmd)
         self._voice_ai_timer.start(75000)
@@ -8826,6 +9082,9 @@ class VoiceControlMixin:
         self._speak_stop = False
         self._speak_done = False
         self._speak_subtitle = bool(subtitle)
+        # 豆芽一开口就把其他声音压住，整段回答播完/取消后再恢复，
+        # 不能等每一句各自开关（分段间隙会让音乐抢进来）。
+        hold_token = _speech_audio_hold_begin()
         self._voice_mode = "answer"
         self._voice_hide.stop()
         if self._answer_card is not None:
@@ -8840,9 +9099,15 @@ class VoiceControlMixin:
             self._voice_overlay.hide_overlay()
         self._speak_tick.start()
         threading.Thread(target=self._speak_worker,
-                         args=(self._speak_pieces,), daemon=True).start()
+                         args=(self._speak_pieces, hold_token), daemon=True).start()
 
-    def _speak_worker(self, pieces):
+    def _speak_worker(self, pieces, hold_token=None):
+        try:
+            self._speak_worker_body(pieces)
+        finally:
+            _speech_audio_hold_end(hold_token)
+
+    def _speak_worker_body(self, pieces):
         tts = _load_app_module("tts_engine")
         wake = _load_app_module("wake_word") if tts is None else None
         if tts is None and wake is None:
@@ -9913,6 +10178,11 @@ class VoiceControlMixin:
         self._voice_hide.start(3000)
 
     def _voice_finished(self, exit_code, _status):
+        # finished 可能先于最后一次 readyReadStandardOutput 派发：voice_input
+        # 识别完打印一行 text JSON 就退出时，先清 proc 会把最后这句丢掉，表现为
+        # 唤醒后明明转写出了文字、桌面却静默回到待机。收尾前先把管道读空。
+        if self._voice_proc is not None:
+            self._voice_read_stdout()
         proc, self._voice_proc = self._voice_proc, None
         if proc is not None:
             proc.deleteLater()
@@ -12289,6 +12559,12 @@ def main():
 
     # 启动画面：plymouth 已经退场、首页还没画出来的那 1~2 秒，屏幕不能是空的。
     # 画的和 plymouth 主题一致，所以从开机动画切过来看不出换过一屏。
+    try:
+        if display_status_needs_enable():
+            ensure_display_outputs(
+                log=lambda m: print("[tv] 启动检测：%s" % m, flush=True))
+    except Exception:
+        pass
     splash = BootSplash(os.path.join(TV_ASSETS, "boot-logo.png"))
     splash.start()
 
@@ -12322,12 +12598,14 @@ def main():
             if scr is None:
                 return
             geo = scr.geometry()
+            if not valid_screen_geometry(geo):
+                return
             if win.width() != geo.width() or win.height() != geo.height():
                 win.setMinimumSize(1, 1)
                 win.resize(geo.size())
                 win.move(geo.topLeft())
             win.enter_kiosk()
-        except RuntimeError:
+        except (AttributeError, RuntimeError):
             pass
 
     def _on_screen_changed(*_args):
@@ -12406,6 +12684,16 @@ def main():
         _screen_watch.setInterval(300)
         _screen_watch.timeout.connect(win._screen_state_watch)
         _screen_watch.start()
+    except (AttributeError, RuntimeError):
+        pass
+    # 1 秒巡检显示器接入/屏幕尺寸：HDMI 在 X 建屏后才连上时，自动点亮输出并
+    # 把窗口从 0x0/2x2 铺回全屏。平时只读 sysfs，不拉起 xrandr 子进程。
+    try:
+        _display_watch = QTimer(win)
+        _display_watch.setInterval(1000)
+        _display_watch.timeout.connect(win._display_guard_tick)
+        _display_watch.start()
+        QTimer.singleShot(200, win._display_guard_tick)
     except (AttributeError, RuntimeError):
         pass
     if os.environ.get("FNOS_TV_DUMP_METRICS"):

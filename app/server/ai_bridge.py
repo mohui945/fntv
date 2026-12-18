@@ -55,6 +55,12 @@ ROUTE_PROMPT = (
     "不要 markdown），输出一行 JSON：{\"answer\":\"回答\"}。"
     "只输出这一行 JSON，不要前后缀，不要代码块标记。"
 )
+ROUTE_CONTEXT_MUSIC = (
+    "补充上下文：电视现在正开着音乐 TV（正在播放歌曲或停在音乐页面）。"
+    "用户只念一个歌名、歌手名或专辑名时，即使没有说「播放/搜」这类动词，"
+    "也是在点歌：输出 {\"cmd\":\"播放<用户原话>\"}。"
+    "只有明显的问句、闲聊或知识提问才直接回答。"
+)
 
 # ---- 多轮记忆（"这次聊天"的边界）----------------------------------------
 # 只落在本机 @appconf 下、0600，存 role/content 与时间戳，不存别的东西。
@@ -933,12 +939,17 @@ def _parse_route(text):
     return None
 
 
-def route(prompt, timeout=None):
+def route(prompt, timeout=None, context=""):
     """桌面没解析出动作的句子交给模型：要么给一条能执行的指令，要么直接回答。
 
     返回 (ok, payload, meta)。payload["kind"] 是 command / answer / error。
+    context 是当前前台应用的语音品类（music/video/live），只补充给模型的
+    场景提示，不影响 JSON 结构。
     """
-    ok, text, meta = ask(prompt, timeout=timeout, sys_prompt=ROUTE_PROMPT,
+    sys_prompt = ROUTE_PROMPT
+    if str(context or "").strip().lower() == "music":
+        sys_prompt = sys_prompt + "\n" + ROUTE_CONTEXT_MUSIC
+    ok, text, meta = ask(prompt, timeout=timeout, sys_prompt=sys_prompt,
                           search=False, use_history=False)
     if not ok:
         return False, {"kind": "error", "text": text}, meta

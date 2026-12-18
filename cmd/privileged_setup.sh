@@ -13,7 +13,17 @@
 set -u
 
 APPDEST="${TRIM_APPDEST:-}"
-[ -n "${APPDEST}" ] || APPDEST="/var/apps/fnos-desktop/target"
+if [ -z "${APPDEST}" ]; then
+    # 兜底按应用中心两种实际安装形态找，不写死某个卷或开发目录
+    for _cand in /usr/local/apps/@appcenter/fnos-desktop \
+                 /var/apps/fnos-desktop/target /var/apps/fnos-desktop; do
+        if [ -f "${_cand}/server/panel.py" ]; then
+            APPDEST="${_cand}"
+            break
+        fi
+    done
+    [ -n "${APPDEST}" ] || APPDEST="/var/apps/fnos-desktop/target"
+fi
 [ -d "${APPDEST}/server" ] || APPDEST="${APPDEST}/target"
 PANEL="${APPDEST}/server/panel.py"
 SRC_UNITS="${APPDEST}/packaging"

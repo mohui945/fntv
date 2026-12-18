@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """音乐 TV 的语音入口：在本机音乐库里找到最匹配的一首，直接打开音乐 TV 播放。
 
-为什么不改音乐 TV 包：它是独立安装的应用，升级会被覆盖。这里只 import 它
-已经部署好的 core/ui 模块，复用它的账号配置、播放器和界面，不改上游文件。
-找不到音乐 TV 时返回 2，由启动器回退「只打开音乐 TV」。
+音乐 TV 2.7.106 起已并入桌面包，运行时在 /usr/local/bin/fnos-tv-music。
+这里只 import 已经部署好的 core/ui 模块，复用它的账号配置、播放器和界面，
+不改应用文件；旧独立包路径作为向后兼容的兜底。找不到音乐 TV 时返回 2，
+由启动器回退「只打开音乐 TV」。
 """
 from __future__ import annotations
 
@@ -17,7 +18,9 @@ import sys
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
-APP_DIRS = ("/usr/local/bin/fn-music-tv", "/usr/local/apps/@appcenter/fn-music-tv")
+APP_DIRS = ("/usr/local/bin/fnos-tv-music",
+            "/usr/local/bin/fn-music-tv",
+            "/usr/local/apps/@appcenter/fn-music-tv")
 
 # 已经在放音乐的那个进程，用这条 unix socket 接「再放一首」。
 # 为什么需要它：音乐 TV 自己没有单实例/控制通道（main.py 只认启动参数），

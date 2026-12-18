@@ -60,10 +60,14 @@ def emit(ok, text, meta=None):
 def main():
     args = sys.argv[1:]
     route = False
+    context = ""
     if args[:1] == ["--route"]:
         # 二次识别：桌面没解析出动作的句子，交给模型判断「给指令」还是「回答」
         route = True
         args = args[1:]
+        if args[:1] == ["--context"] and len(args) >= 2:
+            context = args[1].strip()[:24]
+            args = args[2:]
     prompt = " ".join(args).strip()
     if not prompt:
         emit(False, "问题是空的")
@@ -72,6 +76,8 @@ def main():
     payload = {"q": prompt}
     if route:
         payload["route"] = 1
+        if context:
+            payload["context"] = context
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json; charset=utf-8"}
     # 本机回环不再是「只认 IP」：面板还要 X-FNTV-Local 口令，见 local_auth.py。

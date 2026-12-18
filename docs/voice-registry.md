@@ -14,7 +14,7 @@
 {
   "name": "红果短剧 TV",
   "type": "native",
-  "cmd": "/vol1/@appcenter/hongguotv/bin/fn-hongguo-tv-run",
+  "cmd": "/usr/local/bin/fn-hongguo-tv-run",
   "voice": {
     "v": 1,
     "kinds": [],

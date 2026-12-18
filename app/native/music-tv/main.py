@@ -95,26 +95,19 @@ class AppContext:
         return token
 
     def login_if_needed(self) -> bool:
-        """token 失效时用配置里的账号重新登录；成功返回 True。"""
+        """token 失效时用配置里的账号重新登录；成功返回 True。
+
+        只走 MusicApi 的自动重登入口：token 失效时 me() 会在锁内调用
+        relogin()，不会和漫游/首页请求并发再登一次。
+        """
         try:
             if self.api.token:
                 self.api.me()
                 return True
+            return bool(self.relogin())
         except MusicApiError as e:
-            if not e.auth_failed:
-                return True
-        user = self.config.get("username") or ""
-        pwd = self.config.get("password") or ""
-        if user and pwd:
-            try:
-                token, _u = self.provider.login(user, pwd, self.config.device_id)
-                if token:
-                    self.api.token = token
-                    self.config.set("token", token)
-                    return True
-            except MusicApiError as e:
-                print("[auth] 登录失败:", e, flush=True)
-        return False
+            print("[auth] 登录失败:", e, flush=True)
+            return False
 
 
 class VolumeOsd(QWidget):
