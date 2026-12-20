@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 桌面启停（%i）
+Description=老米TV桌面 桌面启停（%i）
 After=systemd-user-sessions.service
 
 [Service]

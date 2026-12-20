@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 面板（非特权 HTTP 服务）
+Description=老米TV桌面 面板（非特权 HTTP 服务）
 After=network-online.target trim_app_center.service
 Wants=network-online.target
 

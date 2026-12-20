@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 语音服务（%i：wake / asr）
+Description=老米TV桌面 语音服务（%i：wake / asr）
 PartOf=fntv-session.target
 # 连续快速崩溃的熔断：120 秒内失败 5 次就停在 failed，不再无限重来。
 # 这就是原来 FNTV-10 里那套「指数退避 + 连续 5 次熔断」的等价物——只是由

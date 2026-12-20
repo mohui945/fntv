@@ -1,6 +1,6 @@
 # 随包第三方组件声明（Third-Party Notices）
 
-本文件随飞牛TV桌面安装包分发，说明 `app/server/voice-assets/` 下随包携带的
+本文件随老米TV桌面安装包分发，说明 `app/server/voice-assets/` 下随包携带的
 第三方组件、版本、许可证与来源。机器可读清单位于 `fntv_contracts/deps.py`
 的 `THIRD_PARTY`，两边新增/升级时必须同步。
 

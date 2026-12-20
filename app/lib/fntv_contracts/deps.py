@@ -304,7 +304,7 @@ SOFT = tuple(d for d in DEPS if not d.get("hard"))
 # ======================================================================
 TV_DE_PKGS = (
     "openbox", "python3-pyqt6", "python3-pyqt6.qtwebengine",
-    "unclutter", "x11-xserver-utils", "xdotool",
+    "unclutter", "x11-xserver-utils", "xdotool", "mpv",
 )
 
 # X 服务与登录管理器的底座（dbus-x11 提供 dbus-launch；bwrap 是插件沙箱硬依赖）

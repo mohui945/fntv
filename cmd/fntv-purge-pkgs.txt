@@ -5,6 +5,7 @@ python3-pyqt6.qtwebengine
 unclutter
 x11-xserver-utils
 xdotool
+mpv
 pulseaudio
 pavucontrol
 alsa-utils

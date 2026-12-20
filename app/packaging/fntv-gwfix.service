@@ -12,7 +12,7 @@
 # 不设 PartOf / 不进本应用 cgroup：这个动作本身要把面板停掉，单元必须
 # 活在应用外面，否则停面板的第一步就把自己收走了。
 [Unit]
-Description=飞牛TV桌面 网关路由重注册（停再起本应用）
+Description=老米TV桌面 网关路由重注册（停再起本应用）
 
 [Service]
 Type=oneshot

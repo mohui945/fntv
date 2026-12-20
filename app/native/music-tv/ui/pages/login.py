@@ -1,6 +1,6 @@
 """连接/登录页：服务器地址 + 账号 + 密码，自绘虚拟键盘（遥控器可用）。
 
-正常情况下不用在这里输入：先在飞牛TV桌面面板「影视 / 音乐TV」页签配好，
+正常情况下不用在这里输入：先在老米TV桌面面板「影视 / 音乐TV」页签配好，
 应用启动时直接是已登录状态。这一页只作兜底（面板还没配或临时换服务器）。
 登录成功：保存 token/账号到配置，navigate("home")。
 """
@@ -257,7 +257,7 @@ class LoginPage(Page):
             p.setPen(QColor("#f26a3d"))
             p.drawText(QRect(x, h - T.S(44), card_w, T.S(26)),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                       "不想用遥控器输入？请在飞牛TV桌面面板「影视 / 音乐TV」配置")
+                       "不想用遥控器输入？请在老米TV桌面面板「影视 / 音乐TV」配置")
         p.end()
 
     def _paint_keyboard(self, p: QPainter, w: int, h: int):

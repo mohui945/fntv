@@ -132,6 +132,24 @@ def test_packaging_metadata_matches_contracts():
     assert str(C_PORTS.REMOTE) in remote_unit
 
 
+def test_store_display_name_has_no_official_brand():
+    """上架第三方应用命名规范：显示名/桌面入口标题/商店简介开头不得含官方品牌词。"""
+    manifest = open(os.path.join(ROOT, "manifest"), encoding="utf-8").read()
+    m = re.search(r"^display_name\s*=\s*(.+)$", manifest, re.M)
+    assert m, "manifest 缺少 display_name"
+    name = m.group(1).strip()
+    assert "飞牛" not in name, "display_name 仍含官方品牌词: " + name
+
+    ui = json.loads(open(os.path.join(ROOT, "app", "ui", "config"),
+                         encoding="utf-8").read())
+    title = ui[".url"]["fnos-desktop.Application"]["title"]
+    assert title == name, "桌面入口标题必须与 manifest display_name 一致"
+    assert "飞牛" not in title
+
+    first = re.search(r"^desc=<p>([^<]+)", manifest, re.M)
+    assert first and "飞牛" not in first.group(1), "商店简介开头仍含官方品牌词"
+
+
 def test_every_consumer_imports_contracts():
     consumers = ["app/server/panel.py", "app/server/fnos-tv-launcher.py",
                  "app/server/tv_remote_agent.py", "app/server/live_native.py",

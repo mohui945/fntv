@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 硬件驱动（%i）
+Description=老米TV桌面 硬件驱动（%i）
 
 [Service]
 Type=oneshot

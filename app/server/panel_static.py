@@ -11,7 +11,7 @@ __all__ = ['PAGE', 'LOGIN_PAGE', 'FORCE_PWD_PAGE', '_render_page', '_login_html'
 PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>飞牛TV桌面</title>
+<title>老米TV桌面</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
@@ -86,7 +86,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 .ly-in b{font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ly-in span{color:#8aa0b6;font-size:11px}
 </style></head><body>
-<h1>飞牛TV桌面</h1>
+<h1>老米TV桌面</h1>
 <div class="sub">安装 / 卸载图形桌面，配置中文输入法与桌面声音，控制桌面启停与开机自启</div>
 
 <div class="tabs" id="tabs">
@@ -2321,7 +2321,7 @@ setTimeout(function(){
 
 LOGIN_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>飞牛TV桌面 - 访问验证</title><style>
+<title>老米TV桌面 - 访问验证</title><style>
 *{box-sizing:border-box}
 html,body{height:100%}
 body{margin:0;min-height:100vh;padding:16px;display:flex;align-items:center;justify-content:center;
@@ -2336,7 +2336,7 @@ button{display:block;width:100%;padding:12px;border:0;border-radius:6px;backgrou
  color:#fff;cursor:pointer;font-size:16px;min-height:44px}
 p{color:#888;font-size:13px;margin:12px 0 0}
 </style></head><body><form class="box" method="post" action="/login">
-<h1>登录「飞牛TV桌面」面板</h1>
+<h1>登录「老米TV桌面」面板</h1>
 <label>账号</label><input type="text" name="u" value="__USER__" autocomplete="username" autofocus>
 <label>密码</label><input type="password" name="p" placeholder="面板密码" autocomplete="current-password">
 <button type="submit">进入</button>
@@ -2347,7 +2347,7 @@ p{color:#888;font-size:13px;margin:12px 0 0}
 
 FORCE_PWD_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>飞牛TV桌面 - 必须先修改默认密码</title><style>
+<title>老米TV桌面 - 必须先修改默认密码</title><style>
 *{box-sizing:border-box}
 html,body{height:100%}
 body{margin:0;min-height:100vh;padding:16px;display:flex;align-items:center;justify-content:center;

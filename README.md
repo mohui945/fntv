@@ -7,7 +7,7 @@
 
 本项目以 fnOS 应用包（`.fpk`）形式发布，安装后出现在飞牛桌面的应用列表里。
 
-> **版本**：最新 **v0.0.15**（2026-12-19），对应桌面本体内部版本 **2.7.136**。
+> **版本**：最新 **v0.0.16**（2026-12-20），对应桌面本体内部版本 **2.7.137**（应用显示名「老米TV桌面」，技术包名 `fnos-desktop` 不变）。
 > 仓库里的源码沿用内部版本号，两者是「发布线」与「开发线」的关系：对外发布按 0.0.x 起算，内部迭代照旧 2.x。
 
 ## 功能
@@ -22,6 +22,13 @@
 - **只装一个桌面**：安装器只提供 TV 电视桌面（X + lightdm + openbox + Qt6 WebEngine），不再提供 XFCE / GNOME 等通用桌面，也不装输入法、系统浏览器、VNC。运行期依赖清单、真机基线版本与自检方式见 `docs/dependencies.md`（`panel.py deps` 可一键检查）。
 
 ## 更新日志
+
+### v0.0.16（2026-12-20）对比 v0.0.15
+
+本体从 2.7.136 升到 2.7.137：应用更名为「老米TV桌面」，以符合应用商店第三方命名规范。
+
+- **更名（2.7.137）**：manifest `display_name`、桌面入口标题（`app/ui/config`）、面板/登录页标题与卸载向导等可见名称统一为「老米TV桌面」，去掉官方品牌词；技术包名 `fnos-desktop` 与既有应用入口保持不变，升级安装不影响既有数据与入口。
+- 全量单测通过（765 passed）。
 
 ### v0.0.15（2026-12-19）对比 v0.0.14
 
@@ -591,19 +598,19 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 ## 下载安装包
 
 所有公开安装包都挂在 [Releases](https://github.com/mohui945/fntv/releases) 的附件里：
-最新公开版 [v0.0.15](https://github.com/mohui945/fntv/releases/tag/v0.0.15)（桌面 2.7.136 + 夸克网盘 1.13.32 + 红果短剧TV 1.4.0；音乐TV 已并入本体随桌面分发，不再单独发包）。
+最新公开版 [v0.0.16](https://github.com/mohui945/fntv/releases/tag/v0.0.16)（老米TV桌面 2.7.137 + 夸克网盘 1.13.32 + 红果短剧TV 1.4.0；音乐TV 已并入本体随桌面分发，不再单独发包）。
 仓库本身只放源码，不提交二进制（避免仓库随每次发版无限膨胀）。
 
 > 请只下最新公开 Release。旧版（v0.0.2 2.5.49 / v0.0.3 2.7.17 / v0.0.4 2.7.45 / v0.0.5 2.7.49 / v0.0.6 2.7.75 / v0.0.8 2.7.92 / v0.0.10 2.7.94）
-> 还挂在旧 Release 里，装旧包会遇到已经修掉的入口、连接、语音点歌等问题；桌面本体直接用 v0.0.15。
-> 2.7.106+ 起音乐TV 已并入桌面本体、18631 设置服务退役，不再提供独立音乐TV 包。
+> 还挂在旧 Release 里，装旧包会遇到已经修掉的入口、连接、语音点歌等问题；桌面本体直接用 v0.0.16。
+> 2.7.106+ 起音乐TV 已并入桌面本体、18631 设置服务退役，不再提供独立音乐TV 包；2.7.137 起应用显示名改为「老米TV桌面」，包名 `fnos-desktop` 不变。
 
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [fnos-tv-desktop_2.7.136_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.15/fnos-tv-desktop_2.7.136_x86.fpk) | 飞牛TV桌面（本体） | 2.7.136 | 电视桌面 + 面板 + 内置入口；含 2.7.106–2.7.136 音乐TV 并入、面板密码安全闭环、手机端入口修复、路径审计与语音点歌/显示输出修复 |
+| [fnos-tv-desktop_2.7.137_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.16/fnos-tv-desktop_2.7.137_x86.fpk) | 老米TV桌面（本体） | 2.7.137 | 电视桌面 + 面板 + 内置入口；原「飞牛TV桌面」，显示名更名为符合应用商店第三方命名规范，包名与入口不变 |
 | [fn-music-tv_1.1.21_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fn-music-tv_1.1.21_x86.fpk) | 音乐TV（公开版独立包） | 1.1.21 | 音乐播放，对接 fnOS 音乐库；2.7.106+ 已并入桌面本体，仅留作旧版参考 |
-| [fn-hongguo-tv_1.4.0_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.15/fn-hongguo-tv_1.4.0_x86.fpk) | 红果短剧 TV | 1.4.0 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
-| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.15/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
+| [fn-hongguo-tv_1.4.0_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.16/fn-hongguo-tv_1.4.0_x86.fpk) | 红果短剧 TV | 1.4.0 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
+| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.16/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
 | [guangyapan-tv_2.9.2_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/guangyapan-tv_2.9.2_x86.fpk) | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | [fnos-tv-remote_0.3-m12_debug.apk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fnos-tv-remote_0.3-m12_debug.apk) | 安卓遥控器 | 0.3-m12 | 手机当遥控器（debug 签名，安装时需允许未知来源） |
 

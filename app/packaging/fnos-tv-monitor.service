@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 本地探活与告警（单次）
+Description=老米TV桌面 本地探活与告警（单次）
 After=network-online.target
 Wants=network-online.target
 

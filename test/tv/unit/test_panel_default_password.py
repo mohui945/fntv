@@ -97,7 +97,7 @@ def test_first_boot_needs_login(http):
     code, _, body = http("GET", "/")
     text = body.decode("utf-8")
     assert code == 200
-    assert "登录「飞牛TV桌面」面板" in text
+    assert "登录「老米TV桌面」面板" in text
     assert 'name="u"' in text, "登录页必须有账号输入框"
     assert 'value="admin"' in text, "账号默认填 admin"
     assert DEFAULT_PWD in text, "页面上要写清默认口令"

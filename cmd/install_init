@@ -7,7 +7,7 @@ fail() {
     exit 1
 }
 
-[ "$(id -u)" = "0" ] || fail "飞牛TV桌面需要 root 权限安装系统软件包，当前权限不足。"
+[ "$(id -u)" = "0" ] || fail "老米TV桌面需要 root 权限安装系统软件包，当前权限不足。"
 
 command -v apt-get >/dev/null 2>&1 || fail "未找到 apt-get，无法安装桌面环境。"
 command -v python3 >/dev/null 2>&1 || fail "未找到 python3，无法运行配置面板。"

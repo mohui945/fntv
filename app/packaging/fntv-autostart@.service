@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 开机自启（%i）
+Description=老米TV桌面 开机自启（%i）
 
 [Service]
 Type=oneshot

@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 遥控代理（tdlib 手机遥控，127.0.0.1:18690）
+Description=老米TV桌面 遥控代理（tdlib 手机遥控，127.0.0.1:18690）
 PartOf=fntv-session.target
 # 以前是会话脚本里的 `while :; do tv_remote_agent.py; sleep 3; done`——
 # 一个 shell 循环干 systemd 该干的事（重启、限速、收尸），还跟着会话脚本

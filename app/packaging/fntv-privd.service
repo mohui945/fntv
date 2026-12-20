@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 特权服务（root 常驻，面板唯一的提权入口）
+Description=老米TV桌面 特权服务（root 常驻，面板唯一的提权入口）
 After=network-online.target
 Wants=network-online.target
 # 面板（fnos-desktop 用户）通过 /run/fntv-privd/privd.sock 发动词；动词表、

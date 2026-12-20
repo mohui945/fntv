@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 本地探活与告警定时器
+Description=老米TV桌面 本地探活与告警定时器
 
 [Timer]
 OnBootSec=90s

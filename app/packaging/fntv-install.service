@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 安装队列
+Description=老米TV桌面 安装队列
 
 [Service]
 Type=oneshot

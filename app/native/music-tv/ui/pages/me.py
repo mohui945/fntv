@@ -536,7 +536,7 @@ class MePage(Page):
         draw_text(p, QRect(name_x, T.S(self.USER_Y + 2), name_w, T.S(52)), self.user_name,
                   T.F(40, QFont.Weight.DemiBold), T.TEXT)
         # 服务器徽标：服务器名 + 音乐
-        badge_text = ("%s 音乐" % self.server_name) if self.server_name else "飞牛音乐"
+        badge_text = ("%s 音乐" % self.server_name) if self.server_name else "老米音乐"
         fm = QFontMetrics(T.F_normal(21))
         bw = fm.horizontalAdvance(badge_text) + T.S(86)
         badge = QRect(name_x, T.S(self.USER_Y + 62), bw, T.S(40))

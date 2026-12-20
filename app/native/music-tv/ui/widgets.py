@@ -668,7 +668,7 @@ class TopBar(QWidget):
         p.setBrush(QColor("#ffffff"))
         p.drawPath(tri)
         draw_text(p, QRect(logo_rect.right() + T.S(18), int(self.height() / 2 - T.S(26)),
-                           T.S(320), T.S(52)), "飞牛TV", T.F(38, QFont.Weight.DemiBold), T.TEXT)
+                           T.S(320), T.S(52)), "老米TV", T.F(38, QFont.Weight.DemiBold), T.TEXT)
         # 时钟
         if self.clock_visible:
             from datetime import datetime

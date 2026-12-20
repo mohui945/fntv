@@ -115,10 +115,10 @@ class SettingsPage(Page):
             ]
         # 关于
         return [
-            ("应用", "飞牛音乐 TV 原生客户端", "info"),
+            ("应用", "老米音乐 TV 原生客户端", "info"),
             ("版本", "1.0.0", "info"),
             ("运行环境", "fnOS TV 电视桌面 · PyQt6 · mpv", "info"),
-            ("接口", "飞牛音乐 JSON API（/music/api/v1）", "info"),
+            ("接口", "音乐 JSON API（/music/api/v1）", "info"),
         ]
 
     def _cache_size(self) -> str:

@@ -1296,7 +1296,7 @@ def _plymouth_busy():
 
 
 def ensure_plymouth_theme():
-    """部署并启用「飞牛TV桌面」启动画面。
+    """部署并启用「老米TV桌面」启动画面。
 
     换主题要重建 initramfs（splash 在 initrd 里就已经开工了），这一步真机
     实测能到 3 分 18 秒。安装路径一律不在这里等：只改主题配置，重建丢后台

@@ -1774,7 +1774,7 @@ def _apply_album_creds_root(conf):
     """把面板里填的 NAS 账号密码写成相册后端的凭据文件。
 
     相册（8766）和 TV 启动器的「免登录预热」都读这个文件，所以用户只要在
-    飞牛TV桌面面板里填一次，电视上就再也不用输密码。
+    老米TV桌面面板里填一次，电视上就再也不用输密码。
 
     审计 2026-12-09（F-03）：旧实现用固定的 credentials.json.part 写，
     再 chown 凭据目录 —— 两处都跟随符号链接。桌面用户预先把 .part 做成
@@ -2298,7 +2298,7 @@ LEGACY_VNC_DROPINS = ("awake.conf", "fnos-tv.conf")
 # 它的入口表不在磁盘上：应用中心停应用时它会当场摘掉这条上游（日志里
 # "upstream remove [/app/fnos-desktop]"），而装回来时它不一定会立刻收到
 # sac 的推送 —— 实测装完这一路能空十几分钟，这期间从手机 App / Web UI 点
-# 「飞牛TV桌面」拿到的是网关那句 9 字节的 "Not Found"，局域网 18620 却
+# 「老米TV桌面」拿到的是网关那句 9 字节的 "Not Found"，局域网 18620 却
 # 完全正常，很难想到是网关还没注册。所以装完自己核一遍，缺了就重启它
 # （重启只是让它按数据库重新读一遍，1~2 秒，已注册的机器不会走到这一步）。
 GATEWAY_UNIT = "trim_http_cgi"
@@ -2499,7 +2499,7 @@ def ensure_pam_systemd():
 # /usr/local/bin/fnos-tv-launcher（本应用自 ship）画出。
 TV_XSESSIONS_BODY = """[Desktop Entry]
 Name=fnos TV
-Comment=飞牛电视桌面：遥控器操作的影视/相册/音乐大屏界面
+Comment=老米电视桌面：遥控器操作的影视/相册/音乐大屏界面
 Exec=fnos-tv-session
 TryExec=fnos-tv-session
 Type=Application
@@ -3549,8 +3549,8 @@ def tv_app_available(url):
 
 
 # 本应用自己的包名/显示名：自动扫描时必须跳过，否则会多出一个
-# 「飞牛TV桌面」入口，和内置的「桌面面板」重复。
-OWN_APP_NAMES = {"fnos-desktop", "飞牛TV桌面"}
+# 「老米TV桌面」入口，和内置的「桌面面板」重复。
+OWN_APP_NAMES = {"fnos-desktop", "老米TV桌面", "飞牛TV桌面"}
 
 
 def _app_icon_candidates(ui_dir, tpl):
@@ -4198,7 +4198,7 @@ PLYMOUTH_REBUILD_UNIT = "fnos-tv-plymouth-rebuild"
 # 升级时主题会被卸载侧的还原器删掉：安装不能等，改成排这个后台任务补回来。
 PLYMOUTH_APPLY_UNIT = "fnos-tv-plymouth-apply"
 
-PLYMOUTH_CONFIG_BODY = """# 由飞牛TV桌面写入：把默认启动主题指向本应用的主题。
+PLYMOUTH_CONFIG_BODY = """# 由老米TV桌面写入：把默认启动主题指向本应用的主题。
 # 卸载时会还原成安装前记录的主题（%s）。
 [Daemon]
 Theme=%s

@@ -1,5 +1,5 @@
 [Unit]
-Description=飞牛TV桌面 本地后端（%i：live / album / guangya / files）
+Description=老米TV桌面 本地后端（%i：live / album / guangya / files）
 PartOf=fntv-session.target
 # 按需启动：点开对应磁贴时由启动器 `systemctl --user start fntv-side@%i`，
 # 空闲 5 分钟后由启动器 stop。所以这里没有 [Install]，不随会话自动拉起；
