@@ -598,7 +598,7 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 ## 下载安装包
 
 所有公开安装包都挂在 [Releases](https://github.com/mohui945/fntv/releases) 的附件里：
-最新公开版 [v0.0.16](https://github.com/mohui945/fntv/releases/tag/v0.0.16)（老米TV桌面 2.7.137 + 夸克网盘 1.13.32 + 红果短剧TV 1.4.0；音乐TV 已并入本体随桌面分发，不再单独发包）。
+最新公开版 [v0.0.16](https://github.com/mohui945/fntv/releases/tag/v0.0.16)（老米TV桌面 2.7.137；夸克网盘 1.13.32 与红果短剧TV 1.4.0 本版无变化，仍用 [v0.0.15](https://github.com/mohui945/fntv/releases/tag/v0.0.15) 的附件；音乐TV 已并入本体随桌面分发，不再单独发包）。
 仓库本身只放源码，不提交二进制（避免仓库随每次发版无限膨胀）。
 
 > 请只下最新公开 Release。旧版（v0.0.2 2.5.49 / v0.0.3 2.7.17 / v0.0.4 2.7.45 / v0.0.5 2.7.49 / v0.0.6 2.7.75 / v0.0.8 2.7.92 / v0.0.10 2.7.94）
@@ -609,8 +609,8 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 | --- | --- | --- | --- |
 | [fnos-tv-desktop_2.7.137_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.16/fnos-tv-desktop_2.7.137_x86.fpk) | 老米TV桌面（本体） | 2.7.137 | 电视桌面 + 面板 + 内置入口；原「飞牛TV桌面」，显示名更名为符合应用商店第三方命名规范，包名与入口不变 |
 | [fn-music-tv_1.1.21_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fn-music-tv_1.1.21_x86.fpk) | 音乐TV（公开版独立包） | 1.1.21 | 音乐播放，对接 fnOS 音乐库；2.7.106+ 已并入桌面本体，仅留作旧版参考 |
-| [fn-hongguo-tv_1.4.0_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.16/fn-hongguo-tv_1.4.0_x86.fpk) | 红果短剧 TV | 1.4.0 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
-| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.16/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
+| [fn-hongguo-tv_1.4.0_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.15/fn-hongguo-tv_1.4.0_x86.fpk) | 红果短剧 TV | 1.4.0 | 短剧浏览与播放，已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
+| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.15/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
 | [guangyapan-tv_2.9.2_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.2/guangyapan-tv_2.9.2_x86.fpk) | 光鸭云盘 TV | 2.9.2 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | [fnos-tv-remote_0.3-m12_debug.apk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fnos-tv-remote_0.3-m12_debug.apk) | 安卓遥控器 | 0.3-m12 | 手机当遥控器（debug 签名，安装时需允许未知来源） |
 
