@@ -648,7 +648,7 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [fnos-tv-desktop_2.7.218_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/fnos-tv-desktop_2.7.218_x86.fpk) | 老米TV桌面（本体） | 2.7.218 | 电视桌面 + 面板 + 内置入口；应用包用户运行、依赖随包（约 257 MB）；可复现构建、发布级 SBOM、Ed25519 Release 签名；启动器/面板模块化拆分 |
+| [fnos-tv-desktop_2.7.218_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/fnos-tv-desktop_2.7.218_x86.fpk) | 老米TV桌面（本体） | 2.7.218 | 电视桌面 + 面板 + 内置入口；应用包用户运行、依赖随包（约 231 MB）；可复现构建、发布级 SBOM、Ed25519 Release 签名；启动器/面板模块化拆分 |
 | [fn-music-tv_1.1.21_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fn-music-tv_1.1.21_x86.fpk) | 音乐TV（公开版独立包） | 1.1.21 | 音乐播放，对接 fnOS 音乐库；2.7.106+ 已并入桌面本体，仅留作旧版参考 |
 | [fn-hongguo-tv_1.4.14_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/fn-hongguo-tv_1.4.14_x86.fpk) | 红果短剧 TV | 1.4.14 | 短剧浏览与播放，随包 mpv/FFmpeg 支持 VVC（bytevc2）硬解播放；已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
 | [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
