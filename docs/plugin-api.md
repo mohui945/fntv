@@ -28,8 +28,10 @@ p.run()
 面板 →「桌面插件」→ 上传这个 `.py` 就装好了，3 秒内出现在首页空格里。
 
 内置插件（天气、仪表盘、桌面豆芽）随包部署在 `app/server/builtin-plugins/`，安装时写进注册表但
-默认 `enabled=false`，面板里点「启用」才上桌面；内置插件只能停用，不能卸载。用户上传的 `.py`
-安装到 `/var/lib/fnos-tv/plugins/<id>/<version>/main.py`。
+默认 `enabled=false`，面板里点「启用」才上桌面；内置插件只能停用，不能卸载。升级时会用包内
+新版源码刷新已登记的内置插件，但保留用户的启用状态和首页位置。用户上传的 `.py` 安装到运行时
+命名空间里的 `/var/lib/fnos-tv/plugins/<id>/<version>/main.py`；2.7.144 起的包用户模式下，对应
+宿主机路径是 `/vol1/@appdata/fnos-desktop/runtime/var/lib/fnos-tv/plugins/<id>/<version>/main.py`。
 
 三条规矩：
 
@@ -41,8 +43,8 @@ p.run()
 
 升级：面板里再传一次同名新版本即可，注册表里的位置（首页格子）会保留。
 
-老的 zip 包（`plugin.json` + `main.py`）仍然能装，`fnos-tv-plugin install x.fntvp`
-继续可用——已经发出去的包不作废。
+老的 zip 包（`plugin.json` + `main.py`）仍然能装，面板上传入口识别 zip 后会交给运行时
+`fnos-tv-plugin install x.fntvp`，已经发出去的包不作废。
 
 ## 1.1 首页怎么摆（面板里拖）
 
@@ -104,9 +106,10 @@ PLUGIN = {
 
 ## 3.1 升级与热更新
 
-面板里上传新版本（`version` 变了、`id` 没变）后，桌面 3 秒内会发现注册表
-`/var/lib/fnos-tv/plugins.json` 变了，按新版本目录重起插件进程，磁贴跟着重画，
-不用重启桌面、不用重装 FPK。所以升级时**只改 `version`**，别顺手改 `id`。
+面板里上传新版本（`version` 变了、`id` 没变）后，桌面 3 秒内会发现运行时注册表
+`/var/lib/fnos-tv/plugins.json` 变了（包用户下宿主机路径
+`/vol1/@appdata/fnos-desktop/runtime/var/lib/fnos-tv/plugins.json`），按新版本目录重起插件进程，
+磁贴跟着重画，不用重启桌面、不用重装 FPK。所以升级时**只改 `version`**，别顺手改 `id`。
 
 同理，`@p.every(秒, 函数)` 是普通调用、不是装饰器——写成 `@p.every(30)` 会让插件
 在 import 阶段就 `TypeError`，磁贴右上角直接变黄点。真机踩过一次。
@@ -172,9 +175,11 @@ emoji 要系统装彩色字体；为什么不收 SVG：一个插件只有一个 
   连续 3 次失败才摘掉（磁贴右上角黄点表示「未响应」）。
 - 桌面不在前台时，可挂起插件（60 秒无交互）省 CPU；回来会 `resume`。
 - 插件私有可写目录通过 `ctx.data_dir` / `ctx.path()` 拿，HOME 也指在那儿。
-- 插件进程在机器有 `bwrap` 时套进沙箱：家目录、`/root`、`/tmp`、`/var`、`/run` 与 `/vol1`、`/vol2`
-  换成空 tmpfs，`/proc` 单独挂载，只留系统目录/插件代码（只读）与数据目录（可写），DNS 单独挂回；
-  没装 bwrap 时退回直跑，日志写 `sandbox=off`。沙箱不换 uid，边界是“挡文件与内网口子”，只装可信来源。
+- 插件进程必须套进 `bwrap` 沙箱，拿不到 bwrap 时**拒绝运行**（fail-closed，面板也会拒绝
+  安装/启用，不再退回直跑）：家目录、`/root`、`/tmp`、`/var`、`/run` 与 `/vol1`、`/vol2`
+  等数据卷换成空 tmpfs，`/proc` 单独挂载，只留系统目录/插件代码（只读）与数据目录（可写），
+  DNS 单独挂回。包用户模式下优先使用随包的 `$FNOS_TV_VENDOR/bin/bwrap`，没有才退回
+  `/usr/bin/bwrap`。沙箱不换 uid，边界是“挡文件与内网口子”，只装可信来源。
 - 不要在主线程里做网络请求：用 `threading.Thread` 或 `@p.every(秒, fn)`，
   拿到数据后 `p.push(payload)`。
 
@@ -201,27 +206,44 @@ p.every(2, _sample)      # 每 2 秒采一次，p.push 给桌面；refresh 管�
 
 - **实时数靠 `p.push`，不靠 `refresh`。** `refresh` 最小 30 秒（防止插件把桌面画到卡），
   但 `p.push` 每推一次磁贴就重画一次，想 2 秒一变更新的就自己推。
-- **画布比例要贴合卡片。** 1×2 的卡片在 4K 上约 720×1020，画布 5×15：横向 5 格＝一行，纵向 15 行正好把三行指标摆匀；
+- **画布比例要贴合卡片。** 1×2 的卡片在 4K 屏逻辑尺寸（2560×1440）下约 458×655，画布 5×15：横向 5 格＝一行，纵向 15 行正好把三行指标摆匀；
   画布写成 10×10 的话内容会被横向拉扁。
 
 拿不到数据就写 `—`：把「读失败」画成「占用 0%」比不画更糟——用户会以为机器真空着。
 
 ## 7. 调试
 
-```
-# 装（面板上传等价）
-sudo fnos-tv-plugin install /tmp/weather.fntvp
-sudo fnos-tv-plugin list          # 装了哪些、启停状态
-sudo fnos-tv-plugin logs weather  # 插件自己 log() 的内容
-sudo fnos-tv-plugin disable weather
-sudo fnos-tv-plugin uninstall weather
+**安装/升级/启停/卸载只走面板「桌面插件」页**（`POST /api/tv-plugins/upload` /
+`POST /api/tv-plugins`）。包用户模式下桌面和面板跑在 bwrap 运行时命名空间里，`/var/lib/fnos-tv`
+只在该命名空间内存在；**不要在宿主机直接执行 `sudo fnos-tv-plugin install`**，否则会写到宿主机
+根文件系统而不是运行时目录。只读校验源码可以在仓库里跑：
+
+```bash
+cd /vol2/1000/fnos-tv-desktop
+python3 app/server/tv_plugin_register.py validate /tmp/weather.py
 ```
 
-桌面侧的旁路自检（本机控制口，不接受远程）：
+宿主机只读查看运行时数据：
 
+```bash
+R=/vol1/@appdata/fnos-desktop/runtime
+python3 -m json.tool "$R/var/lib/fnos-tv/plugins.json" | head -80
+tail -n 60 /vol1/@apphome/fnos-desktop/.cache/fnos-tv/plugins/logs/weather.log
 ```
-echo '{"t":"plugin_state"}' | nc -U /tmp/fnos-tv-ctl-1000
-# {"workers":["weather"],"tiles":[{"pid":"weather","version":3,"status":"ready","blocks":4}]}
+
+桌面侧的旁路自检（本机控制口，不接受远程；包用户默认 uid=999）：
+
+```bash
+python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(4)
+s.connect("/vol1/@appdata/fnos-desktop/runtime/tmp/fnos-tv-ctl-999")
+s.sendall(b'{"t":"plugin_state"}\n')
+print(s.recv(65536).decode())
+PY
+# {"ok": true, "t": "plugin_state", "workers": ["weather"],
+#  "tiles": [{"pid": "weather", "version": 3, "status": "ready", "blocks": 4}]}
 ```
 
 `status` 是 `ready/starting/error/idle`，`blocks` 是这块磁贴当前拿到的块数——
@@ -259,7 +281,8 @@ p.run()
 的画法，帧间不会漂。
 
 **骨骼版宠物（`pet.engine = "rig"`）**：不内联帧，`pet.assets` 指向随包部署的贴图目录
-（如 `pet_douya` → `/usr/local/share/fnos-tv/pet/pet_douya/`），由 `pet_rig.py` 按 60fps 实时绘制。
+（如 `pet_douya` → 运行时命名空间内 `/usr/local/share/fnos-tv/pet/pet_douya/`，包用户宿主机路径
+`/vol1/@appdata/fnos-desktop/runtime/share/fnos-tv/pet/pet_douya/`），由 `pet_rig.py` 按 60fps 实时绘制。
 示例见 `plugins/examples/pet_douya.py`；`pet.size` 可到 720。
 
 **限制**（都是硬性的，越界只丢那一帧/那一条，不会带崩桌面）：

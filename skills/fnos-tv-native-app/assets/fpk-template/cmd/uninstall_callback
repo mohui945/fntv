@@ -1,18 +1,28 @@
 #!/bin/bash
-# uninstall_callback —— 卸载后摘磁贴；用户配置（~/.config/<appname>）保留
+# uninstall_callback —— 卸载后：尝试摘磁贴（有登录态才做），失败不阻断卸载。
 set -u
 APPNAME="@@APPNAME@@"
 TILE="@@TILE_NAME@@"
-LOG="${TRIM_PKGVAR}/install.log"
-PANEL="http://127.0.0.1:18620"
-MIRROR="/usr/local/share/fnos-tv/tv_apps.json"
+VAR="${TRIM_PKGVAR:-/var/apps/${APPNAME}/var}"
+LOG="${VAR}/install.log"
 log() { echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null || true; }
+mkdir -p "$VAR" 2>/dev/null || true
 
-TILER="${TRIM_PKGVAR}/tv_tile.py"
-if [ -n "${TILE:-}" ] && [ -f "$TILER" ]; then
-  MERGEFLAG=""
-  [ -r "$MIRROR" ] && MERGEFLAG="--merge-json $MIRROR"
-  python3 "$TILER" --panel "$PANEL" --remove --name "$TILE" $MERGEFLAG >> "$LOG" 2>&1 || true
-  log "tile removed (merge=${MERGEFLAG:-none})"
+if [ -z "${TILE:-}" ]; then exit 0; fi
+if [ -n "${FNTV_PANEL_COOKIE:-}" ] || [ -n "${FNTV_PANEL_PASSWORD:-}" ]; then
+  TILER="${VAR}/tv_tile.py"
+  if [ -f "$TILER" ]; then
+    AUTHC=()
+    [ -n "${FNTV_PANEL_COOKIE:-}" ] && AUTHC+=(--cookie "$FNTV_PANEL_COOKIE")
+    [ -n "${FNTV_PANEL_PASSWORD:-}" ] && AUTHC+=(--password "$FNTV_PANEL_PASSWORD")
+    python3 "$TILER" --panel http://127.0.0.1:18620 --remove --name "$TILE" \
+      --merge-json /usr/local/share/fnos-tv/tv_apps.json "${AUTHC[@]}" >> "$LOG" 2>&1 \
+      && log "tile removed" || log "WARN tile remove failed（可在面板手动移除）"
+  fi
+else
+  log "跳过磁贴摘除：无面板登录态（可在桌面面板手动移除「${TILE}」）"
+fi
+if command -v fnos-tv-voice-register >/dev/null 2>&1; then
+  fnos-tv-voice-register remove --name "${TILE}" >> "$LOG" 2>&1 || true
 fi
 exit 0

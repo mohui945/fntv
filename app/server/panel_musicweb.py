@@ -198,7 +198,7 @@ def music_web_invoke(op, payload=None):
     """op ∈ state/test/save/settings/cache-clear/restart → (HTTP码, dict)。"""
     payload = payload if isinstance(payload, dict) else {}
     try:
-        if _P.am_root():
+        if _P.am_root() or _P.PACKAGE_MODE:
             code, result = _invoke_root(op, payload)
         else:
             code, result = _invoke_via_helper(op, payload)

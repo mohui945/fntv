@@ -312,3 +312,54 @@ def test_normalize_dedupes_same_entry():
     ]
     clean = panel.normalize_tv_app_entries(items, [])
     assert [a["name"] for a in clean] == ["文件管理", "直播"]
+
+
+# ---------------------------------------------------------------- 首页钉位保存
+
+def test_panel_save_keeps_default_home_positions(env):
+    """加新应用保存整份清单时，默认四项的第三排钉位不能丢。
+
+    真机 2026-12-21：面板保存把 pos 过滤掉了，加一个红果TV 后默认四项
+    全从第三排跑回第一排。提交值优先，提交没带就按 key 从盘上旧记录找回。
+    """
+    panel.ensure_tv_apps_conf()
+    data = _read(env)
+    apps = [dict(a) for a in data["apps"]]
+    for a in apps:                       # 模拟老前端只回传基础字段，不带 pos
+        a.pop("pos", None)
+        a.pop("added_by", None)
+    apps.append({"name": "红果TV", "type": "native",
+                 "cmd": "/usr/local/bin/fnos-tv-media-run", "icon": "hg.png"})
+
+    _save(["影视TV", "直播", "相册", "音乐TV", "红果TV"], apps)
+
+    after = _read(env)
+    pos = {a["name"]: a.get("pos") for a in after["apps"]}
+    for name in ("影视TV", "直播", "相册", "音乐TV"):
+        assert pos[name] == panel.DEFAULT_TV_APP_POS[name], name
+    assert pos["红果TV"] is None
+
+    placed, _ = panel.home_grid.plan_home_grid(after["home"], after["apps"])
+    at = {p["app"]["name"]: (p["x"], p["y"]) for p in placed}
+    for name in ("影视TV", "直播", "相册", "音乐TV"):
+        assert at[name] == tuple(panel.DEFAULT_TV_APP_POS[name]), name
+    assert at["红果TV"] == (0, 0)
+
+
+def test_panel_save_prefers_submitted_pos_and_drops_invalid(env):
+    panel.ensure_tv_apps_conf()
+    apps = [dict(a) for a in _read(env)["apps"]]
+    for a in apps:
+        if a["name"] == "影视TV":
+            a["pos"] = [4, 3]            # 用户拖过的新位置，提交值要生效
+        if a["name"] == "相册":
+            a["pos"] = [99, -1]          # 越界坐标丢弃
+    apps.append({"name": "网页", "url": "http://127.0.0.1:9999/"})
+
+    _save(["影视TV", "直播", "相册", "音乐TV", "网页"], apps)
+
+    pos = {a["name"]: a.get("pos") for a in _read(env)["apps"]}
+    assert pos["影视TV"] == [4, 3]
+    assert pos["直播"] == panel.DEFAULT_TV_APP_POS["直播"]
+    assert pos["相册"] == panel.DEFAULT_TV_APP_POS["相册"]  # 非法提交回落旧值
+    assert pos["网页"] is None

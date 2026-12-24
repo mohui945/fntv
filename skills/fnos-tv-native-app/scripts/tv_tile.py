@@ -3,8 +3,9 @@
 """tv_tile.py — 增删/查看 fnos TV 桌面磁贴（面板 API，官方写入路径）。
 
 面板是「电视桌面应用」的唯一正确写入方：它同时更新
-  /var/apps/fnos-desktop/etc/tv_apps.json（真实，root-only ACL）
-  /usr/local/share/fnos-tv/tv_apps.json（0644 镜像，桌面用户可读）
+  TRIM_PKGETC/tv_apps.json（包用户配置目录，典型宿主 /vol1/@appconf/fnos-desktop/tv_apps.json；
+  运行时兼容路径 /var/apps/fnos-desktop/etc/tv_apps.json）
+  /usr/local/share/fnos-tv/tv_apps.json（0644 镜像，桌面运行时内；宿主在 $TRIM_PKGVAR/runtime/share/fnos-tv/）
 所以不要手改文件，用这个脚本走 API。
 
 用法：
@@ -16,6 +17,7 @@
 ⚠ 2.7.83 起 /api/tv-apps 的权限类是 session（面板接口权限表），
   没登录态一律 401。脚本有两条登录路径：--password 走 /login 表单换 cookie；
   --cookie 直接复用浏览器里已登录的会话（fdpwd=...）。
+  包用户安装回调里通常没有会话，不能把注册失败当成装包失败；安装后由用户/部署脚本带认证补登记。
 
 选项：
   --home/--no-home  是否放进首页 5 格（默认放；新磁贴排第一个，已存在的保持原格位）
@@ -28,8 +30,7 @@
   面板 GET /api/tv-apps 和启动器一样按 url 去重，native 条目没有 url（key 恒为空串），
   所以「同时存在 2 个 native 磁贴」时，GET 只返回第一个，第二个（如「影视原生」）
   被隐藏。若直接拿 GET 结果回写，被隐藏的条目就被真删了。
-  加 --merge-json 后，写回 = 远端视图 ∪ 镜像清单 → 隐藏条目原样保留，
-  deploy.sh 每次都会自动带上它。
+  加 --merge-json 后，写回 = 远端视图 ∪ 镜像清单 → 隐藏条目原样保留。
 """
 import argparse
 import http.cookiejar

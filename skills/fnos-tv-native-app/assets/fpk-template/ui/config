@@ -4,9 +4,10 @@
             "title": "@@DISPLAY_NAME@@",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
-            "protocol": "http",
-            "port": "@@WEB_PORT@@",
-            "url": "/",
+            "protocol": "",
+            "url": "/app/@@APPNAME@@/",
+            "gatewaySocket": "app.sock",
+            "gatewayPrefix": "/app/@@APPNAME@@",
             "allUsers": false,
             "control": { "accessPerm": "editable" }
         }

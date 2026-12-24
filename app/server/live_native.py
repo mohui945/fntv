@@ -15,6 +15,7 @@ import re
 import socket
 import stat
 import subprocess
+import shutil
 import sys
 import tempfile
 import threading
@@ -25,7 +26,12 @@ import urllib.request
 # 音量的唯一实现在 tv_volume.py（启动器 / 直播 / 原生播放器共用一份）。
 # 单独部署时这个文件与本文件同目录；再兜一个应用中心目录，防止只拷了直播。
 for _extra in ("/usr/local/bin",
+               (os.path.join(os.environ.get("TRIM_APPDEST", ""), "server")
+                if os.environ.get("TRIM_APPDEST") else ""),
+               "/var/apps/fnos-desktop/target/server",
                "/usr/local/apps/@appcenter/fnos-desktop/server"):
+    if not _extra:
+        continue
     if _extra not in sys.path:
         sys.path.append(_extra)
 try:
@@ -51,6 +57,11 @@ except Exception as _tv_exc:          # 部署缺文件：直播照常能看，�
     tv_volume = None
     print("[live] tv_volume 不可用（音量键改由启动器处理）：%r" % (_tv_exc,),
           flush=True)
+try:
+    from tv_volume_osd import VolumeCard
+except Exception as _osd_exc:  # 旧包/单文件部署兜底
+    VolumeCard = None
+    print("[live] tv_volume_osd 不可用：%r" % (_osd_exc,), flush=True)
 
 from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QKeyEvent,
@@ -406,7 +417,7 @@ class Mpv:
         return os.path.join(_RUN_DIR, name) if _RUN_DIR else "/tmp/fnos-tv-native-" + name
 
     def start(self):
-        args = ["/usr/bin/mpv", "--no-config", "--no-border", "--no-osc",
+        args = [shutil.which("mpv") or "/usr/bin/mpv", "--no-config", "--no-border", "--no-osc",
                 "--no-osd-bar", "--osd-level=0", "--no-input-default-bindings",
                 # mpv 默认从 VO 窗口抢键盘；--wid 嵌入后它建的子窗口会把焦点抢走，
                 # Qt 就再也收不到遥控器按键（真机：画面正常、按键全哑）。
@@ -425,7 +436,12 @@ class Mpv:
                 # 真机 2026-11-24：Intel 显示器走 XPresent 时每帧交换被拖到 ~1s，
             # 画面像 PPT（estimated-display-fps≈1），但解码器本身是 vaapi 硬解。
             # 关掉 XPresent + 不等待垂直同步，让 X11 直接呈现，1080p60 下恢复满帧。
-            "--vo=gpu", "--ao=pulse",
+            # 必须显式指定 x11egl：TV 桌面跑在 cage/Wayland 会话里，环境带着
+            # WAYLAND_DISPLAY，mpv 的 gpu VO 会优先探测并选中 Wayland 后端，
+            # --wid（X11 窗口 id）形同虚设，结果另建一个独立 Wayland 窗口抢走
+            # 键盘焦点，直播主窗口 X 焦点变 None，遥控器按键全部失效。
+            # 影视TV/红果TV 都已显式用 x11egl；直播这里漏了。
+            "--vo=gpu", "--gpu-context=x11egl", "--ao=pulse",
             *present_args(),
                 # 「提前缓冲」直接决定 mpv 的预读秒数：网页版是
                 # Hls({maxBufferLength})，原生版必须是 mpv 自己的参数，
@@ -497,8 +513,14 @@ class Mpv:
                 s.sendall((json.dumps({"command": ["get_property", name],
                                        "request_id": i}) + "\n").encode())
             out = {}
+            seen = set()
             buf = b""
-            while len(out) < len(names):
+            # HLS 换分片的瞬间，video-format/time-pos/cache-* 等属性会返回
+            # "property unavailable"；以前只统计 success，遇到一个 unavailable
+            # 就等不到全部回包、阻塞到超时返回 {}，12 秒后被误判为「播放器没有
+            # 响应」把 mpv 杀掉。收到任意结果（success 或明确失败）都算已应达，
+            # 只把拿到的属性交给上层，由上层按可用字段做缓冲/卡顿判断。
+            while len(seen) < len(names):
                 chunk = s.recv(4096)
                 if not chunk:
                     break
@@ -510,7 +532,10 @@ class Mpv:
                     except ValueError:
                         continue
                     rid = msg.get("request_id")
-                    if rid and msg.get("error") in (None, "success"):
+                    if not rid or not (1 <= rid <= len(names)):
+                        continue
+                    seen.add(rid)
+                    if msg.get("error") in (None, "success"):
                         out[names[rid - 1]] = msg.get("data")
             s.close()
             return out
@@ -582,29 +607,37 @@ class Mpv:
 
 
 class Overlay(QWidget):
-    """独立的无边框浮层窗口：永远压在 mpv 的 X 子窗口之上。"""
+    """浮层：传入 parent 时作为主窗口的原生子窗口，直接压在 mpv 子窗口之上。
+
+    顶层浮层在 cage/Xwayland 下会受主窗口 StaysOnTop/WM 分层影响，xdotool
+    windowraise 不一定能把它抬到主窗口上面（真机表现为失败后一片黑）；
+    作为主窗口的 WA_NativeWindow 子控件后，raise_() 就是在同一个 X 父窗口里
+    调整兄弟叠层，稳定盖住 mpv。
+    """
 
     def __init__(self, parent=None):
-        super().__init__(None)
-        # X11BypassWindowManagerHint：主窗口是 WM 的 fullscreen（始终在最上层），
-        # 普通顶层窗口压不上去；绕过 WM 由我们自己叠层，才能稳定盖在视频上。
-        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                            | Qt.WindowType.WindowStaysOnTopHint
-                            | Qt.WindowType.X11BypassWindowManagerHint
-                            | Qt.WindowType.WindowDoesNotAcceptFocus)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        super().__init__(parent)
+        self._as_child = parent is not None
+        if self._as_child:
+            self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        else:
+            # X11BypassWindowManagerHint：主窗口是 WM 的 fullscreen（始终在最上层），
+            # 普通顶层窗口压不上去；绕过 WM 由我们自己叠层，才能稳定盖在视频上。
+            self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                                | Qt.WindowType.WindowStaysOnTopHint
+                                | Qt.WindowType.X11BypassWindowManagerHint
+                                | Qt.WindowType.WindowDoesNotAcceptFocus)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setStyleSheet("background:#12131a;color:#eee;"
                            "font-family:'Noto Sans CJK SC';"
                            "font-size:%dpx;" % _px(30))
 
     def show_above(self):
-        """显示并压到最上层。
-
-        主窗口是 StaysOnTop（ABOVE 层），浮层只 raise_() 在同层里未必压得住它，
-        必须让窗口管理器把浮层也抬到最上层（真机：面板「已显示」但屏幕上看不见）。
-        """
+        """显示并压到最上层。"""
         self.show()
         self.raise_()
+        if self._as_child:
+            return
         try:
             subprocess.run(["xdotool", "windowraise", str(int(self.winId()))],
                            capture_output=True, timeout=2)
@@ -619,8 +652,8 @@ class LoadingPanel(Overlay):
     根本没配源。这个浮层始终盖在视频上，失败时同一块面板转成可重试提示。
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setStyleSheet("background:transparent;")
         self._title = "正在加载…"
@@ -840,8 +873,8 @@ class TopBar(Overlay):
 
     H = 80
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._name = ""
         self._cat = "直播"
@@ -891,8 +924,8 @@ class BottomBar(Overlay):
 
     H = 100
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._paused = False
         self._volume = 60
@@ -954,13 +987,39 @@ class BottomBar(Overlay):
         p.end()
 
 
+def _x11_input_focus():
+    """当前 X 输入焦点窗口 id；拿不到就返回 None（测试/无 X 环境）。"""
+    try:
+        import ctypes
+        x = ctypes.CDLL("libX11.so.6")
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XGetInputFocus.argtypes = [ctypes.c_void_p,
+                                     ctypes.POINTER(ctypes.c_ulong),
+                                     ctypes.POINTER(ctypes.c_int)]
+        x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        dpy = x.XOpenDisplay(None)
+        if not dpy:
+            return None
+        try:
+            w = ctypes.c_ulong(0)
+            revert = ctypes.c_int(0)
+            x.XGetInputFocus(dpy, ctypes.byref(w), ctypes.byref(rev))
+            return int(w.value)
+        finally:
+            x.XCloseDisplay(dpy)
+    except Exception:
+        return None
+
+
 class ClockBadge(Overlay):
     """右下角当前时间（网页 .player-clock，控制条隐藏也保留）。"""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setFixedSize(_px(110), _px(44))
+        self._minute = ""
 
     def paintEvent(self, _ev):
         p = QPainter(self)
@@ -972,11 +1031,17 @@ class ClockBadge(Overlay):
         p.setFont(_ui_font(20, True, mono=True))
         p.setPen(QColor("#ffffff"))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                   time.strftime("%H:%M"))
+                   self._minute or time.strftime("%H:%M"))
         p.end()
 
     def refresh(self):
-        self.update()
+        # 只有分钟数真的变了才重绘。原生子窗口每次 update() 都会重新提交
+        # 一整块 X 区域，以前每 20 秒无条件刷新一次，在 cage/Xwayland 下
+        # 偶尔能看到时钟黑一下再恢复。缓存文本后 60 秒才真正重绘一次。
+        minute = time.strftime("%H:%M")
+        if minute != self._minute:
+            self._minute = minute
+            self.update()
 
 
 class ChannelSidebar(Overlay):
@@ -993,8 +1058,8 @@ class ChannelSidebar(Overlay):
     GAP = 12
     THUMB_W, THUMB_H = 60, 38
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.channels = []
         self.current = 0
         self.cursor = 0
@@ -1180,8 +1245,8 @@ class SettingsSidebar(Overlay):
         ("close", "关闭设置", "返回播放画面"),
     )
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.settings = {}
         self.cursor = 0
 
@@ -1365,6 +1430,7 @@ class LiveWindow(QWidget):
         # 就直接退到桌面等于正在看的频道没了。所以和影视TV 一致：第一次 back
         # 只提示，2 秒内再按一次才真退出。浮层打开时的 back 仍然只是关浮层。
         self._exit_armed = False
+        self._exit_armed_at = 0.0
         self._exit_timer = QTimer(self)
         self._exit_timer.setSingleShot(True)
         self._exit_timer.setInterval(2000)
@@ -1387,8 +1453,14 @@ class LiveWindow(QWidget):
         self._chrome_timer.setInterval(3000)
         self._chrome_timer.timeout.connect(self.hide_chrome)
         self._clock_timer = QTimer(self)
-        self._clock_timer.setInterval(20000)
+        # 每秒检查一次分钟是否变化（refresh 内有缓存，只有跨分钟才重绘），
+        # 不再每 20 秒无条件刷新时钟窗口。
+        self._clock_timer.setInterval(1000)
         self._clock_timer.timeout.connect(self._tick_clock)
+        # 稳态播放时短暂缓冲不能立刻压全屏黑屏加载层，否则网络抖一下、
+        # HLS 换片或缓存短暂低于阈值就会整屏闪一下；连续缓冲超过这个时长
+        # 才显示「正在缓冲…」。
+        self._buf_since = 0.0
         # 卡住多久换源/换台：网页用看门狗 + switchTimeout/sourceTimeout，
         # 原生版以前根本没有这两个逻辑，设置项等于摆设。
         self._stall_since = 0.0
@@ -1402,29 +1474,63 @@ class LiveWindow(QWidget):
         self._last_pos = None
         self._last_pos_at = 0.0
         self._user_paused = False
-        self.osd = QLabel(None)
-        # 必须和 Overlay 用同一套窗口属性：主窗口是全屏 StaysOnTop，mpv 的视频
-        # 是嵌在里面的 X 子窗口，普通 Tool 窗口会被它盖住 —— 现象是 flash() 的
-        # 提示「代码跑了、屏幕上什么都没有」（真机 2026-11-19 用「再按一次退出
-        # 直播」的提示才发现：以前所有 flash 提示其实都没显示过）。
-        self.osd.setWindowFlags(Qt.WindowType.Tool
-                                | Qt.WindowType.FramelessWindowHint
-                                | Qt.WindowType.WindowStaysOnTopHint
-                                | Qt.WindowType.X11BypassWindowManagerHint
-                                | Qt.WindowType.WindowDoesNotAcceptFocus)
-        self.osd.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.osd.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.osd.setStyleSheet("background:rgba(0,0,0,200);color:#fff;"
-                               "padding:%dpx %dpx;border-radius:%dpx;"
-                               "font-size:%dpx;"
-                               % (_px(14), _px(26), _px(10), _px(24)))
-        self.osd.hide()
+        # 独立的视频承载子窗口：mpv 只嵌入它，永远在所有原生浮层的下面。
+        # 之前 mpv 直接 --wid 主窗口，mpv 进程稍后创建的子 X 窗口会压到
+        # 时钟/菜单上面；靠每 2 秒 raise 浮层又会让 cage/Xwayland 下一直闪。
+        # 把 mpv 关进一个始终 lower() 的容器后，浮层只需显示时 raise 一次。
+        self.video_host = QWidget(self)
+        self.video_host.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.video_host.setStyleSheet("background:#000;")
+        self.video_host.setGeometry(0, 0, self.width(), self.height())
+        self.video_host.hide()
+        # OSD 改成主窗口的原生 X 子控件（和 Overlay(parent=self) 同一思路）：
+        # cage/Xwayland 下独立顶层浮层会被全屏主窗口/mpv 盖住或时隐时现，
+        # 「再按一次退出直播」和音量提示都曾因此看不见。作为子控件后 raise_()
+        # 只是在同一个 X 父窗口里调整兄弟叠层，稳定盖在 mpv 之上。
+        # 2.7.202：音量/提示 OSD 改用全应用统一的 VolumeCard（居中圆角卡片+橙色
+        # 进度条，与音乐TV/影视TV/启动器一致）；native=True 盖在 mpv 之上。
+        if VolumeCard is not None:
+            self.osd = VolumeCard(self, native=True)
+        else:
+            self.osd = QLabel(self)
+            self.osd.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+            self.osd.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self.osd.setStyleSheet("background:rgba(0,0,0,200);color:#fff;"
+                                   "padding:%dpx %dpx;border-radius:%dpx;"
+                                   "font-size:%dpx;"
+                                   % (_px(14), _px(26), _px(10), _px(24)))
+            self.osd.hide()
+        self._osd_timer = QTimer(self)
+        self._osd_timer.setSingleShot(True)
+        self._osd_timer.timeout.connect(self.osd.hide)
+        # 启动器在 X root 上独占音量键，直播进程收不到 Key_VolumeUp/Down，
+        # 所以由启动器写 OSD 请求文件，这里 120ms 轮询并画到视频上面。
+        self._osd_ipc_path = os.path.join(_RUN_DIR or "/tmp", "osd.json")
+        # 记住启动前已有的 seq，避免把上一次直播留下的旧提示当新消息闪出来；
+        # 若文件还不存在则用 0（启动器写入的第一个 seq 是纳秒时间戳，必然不同）。
+        self._osd_ipc_seq = 0
+        try:
+            with open(self._osd_ipc_path, encoding="utf-8") as _fh:
+                self._osd_ipc_seq = int(json.load(_fh).get("seq") or 0)
+        except (OSError, ValueError, TypeError):
+            pass
+        self._osd_ipc_timer = QTimer(self)
+        self._osd_ipc_timer.setInterval(120)
+        self._osd_ipc_timer.timeout.connect(self._poll_launcher_osd)
+        self._osd_ipc_timer.start()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.resize(QApplication.primaryScreen().size())
         self.showFullScreen()
+        self.video_host.setGeometry(0, 0, self.width(), self.height())
         self.raise_()
         self.activateWindow()
         self.setFocus()
+        # 物理按键按下集合：X 自动重复/遥控器连发都只对应一次物理按下。
+        # KeyRelease 后延迟 90ms 才移出：X 自动重复会在按下期间连续发
+        # Release+Press 对，按下的重复 Press 落在延迟窗口里被直接忽略；
+        # 真松手后 90ms 没有新 Press，才允许下一次真实按键。
+        self._down_keys = set()
+        self._key_up_timers = {}
         # 顶层 QWidget 默认 NoFocus，按键会直接丢；应用级过滤器兜底（真机踩过）
         QApplication.instance().installEventFilter(self)
         self._focus_tick = QTimer(self)
@@ -1432,6 +1538,10 @@ class LiveWindow(QWidget):
         self._focus_tick.timeout.connect(self._keep_focus)
         self._focus_tick.start()
         self._clock_timer.start()
+        # 右下角时钟（默认显示）单独初始化：不能再依赖 _hide_gate → show_chrome，
+        # 否则启动/切台后要按键才出现。
+        if self.settings.get("showClock", True):
+            self._update_clock_visible()
         self._load_poll = QTimer(self)
         self._load_poll.setInterval(250)
         self._load_poll.timeout.connect(self._poll_load)
@@ -1448,16 +1558,63 @@ class LiveWindow(QWidget):
             if tb is not None and tb.isVisible():
                 log("chrome timeout hide")
                 self.hide_chrome()
+        # 只校正 X 输入焦点，不主动 raise 主窗口，也不每 2 秒反复 activateWindow。
+        # 以前 QApplication.activeWindow() 在 cage 下经常是 None，于是每 2 秒
+        # 对顶层窗口 raise_()/activateWindow() 一次，会让整帧重新合成，
+        # 播放中偶尔闪一下。焦点已经在主窗口时 _grab_focus 什么也不做。
         self._grab_focus()
-        if QApplication.activeWindow() is not self:
-            self.raise_()
-            self.activateWindow()
-            self.setFocus()
+        # 不能周期性对已显示的浮层调 raise_()：顶栏/底栏/时钟/OSD 现在是
+        # 主窗口的原生 X 子窗口，cage/Xwayland 下每 2 秒重新调整兄弟叠层
+        # 会让可见的菜单、时钟和音量提示不断闪烁。浮层只在 show_above() /
+        # flash() 显示时 raise 一次。
+
+    @staticmethod
+    def _raise_window(widget):
+        if widget is None:
+            return
+        try:
+            widget.raise_()
+            if widget.parentWidget() is None:
+                subprocess.run(["xdotool", "windowraise", str(int(widget.winId()))],
+                               capture_output=True, timeout=2)
+        except Exception:
+            pass
+
+    def _raise_visible_overlays(self):
+        for w in (self.loading_panel, self.empty_panel, self.list_panel,
+                  self.settings_panel, self.osd,
+                  self.__dict__.get("top_bar"), self.__dict__.get("bottom_bar"),
+                  self.__dict__.get("clock")):
+            if w is not None and w.isVisible():
+                self._raise_window(w)
+
+    def _defer_key_release(self, key):
+        """KeyRelease 后 90ms 再把键移出按下集合，滤掉 X/遥控器的连发 Press。"""
+        t = self._key_up_timers.get(key)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(90)
+            t.timeout.connect(lambda k=key: self._down_keys.discard(k))
+            self._key_up_timers[key] = t
+        t.start()
 
     def eventFilter(self, obj, ev):
         if ev.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
-            if ev.type() == QEvent.Type.KeyPress:
-                self.on_key(ev.key())
+            key = ev.key()
+            if ev.type() == QEvent.Type.KeyRelease:
+                self._defer_key_release(key)
+                return True
+            # 长按返回/OK 时 X 自动重复会补发多次 KeyPress（isAutoRepeat），
+            # 且自动重复的 Release 有时不带 autoRepeat 标记；不只信标记，
+            # 统一靠「按下集合 + Release 延迟移出」去重，一次物理按下只算一次。
+            if key in self._down_keys:
+                return True
+            self._down_keys.add(key)
+            t = self._key_up_timers.get(key)
+            if t is not None:
+                t.stop()
+            self.on_key(key)
             return True
         return False
 
@@ -1571,11 +1728,15 @@ class LiveWindow(QWidget):
         """显示全屏加载/错误浮层。调用方负责设置 self.mode。"""
         self.hide_chrome()
         if self.loading_panel is None:
-            self.loading_panel = LoadingPanel()
-        rect = self.geometry()
+            self.loading_panel = LoadingPanel(self)
+        rect = QRect(0, 0, self.width(), self.height())
         self.loading_panel.setFixedSize(rect.size())
         self.loading_panel.setGeometry(rect)
         self.loading_panel.show_state(title, detail, spinning)
+        # show_state 在面板已可见时只是重绘文案，不会重新抬窗；主窗口有
+        # StaysOnTop，_keep_focus 又会周期性 raise 主窗口，必须每次显式把
+        # 加载/错误面板压在它上面，否则失败后只会看到主窗口一片黑。
+        self._raise_window(self.loading_panel)
 
     def show_loading(self, title, detail=""):
         if self.empty_panel is not None:
@@ -1588,26 +1749,41 @@ class LiveWindow(QWidget):
             self.loading_panel.hide()
         if self.mode in ("loading", "buffering", "loadfail", "playfail"):
             self.mode = "play"
-            # 回到画面后把顶栏/底栏亮一下再隐藏，和网页一致
-            self.show_chrome()
+            # 不能在这里自动 show_chrome：直播偶尔缓冲一下就会走
+            # _tick_play_state → _hide_gate，每次恢复都把底栏音量条和右下角
+            # 时间闪出来 3 秒。只有用户按键时才唤出控制条。
 
     def _grab_focus(self):
         """把键盘焦点抢回自己的顶层窗口。
 
         mpv 用 --wid 嵌进来后会在我们窗口里建一个子窗口，焦点可能落到子窗口，
         Qt 就再也收不到按键（真机现象：画面正常、按什么都没反应）。
+        先直接读 X 焦点：已经在主窗口就不调用 xdotool（以前每 2 秒起一个
+        xdotool 进程并写一行日志，既刷屏又可能触发无谓的焦点事件）。
         """
         try:
             wid = int(self.winId())
-            log("focus -> %d (was %s)" % (wid, os.environ.get("_fnos_ignored")))
+            if _x11_input_focus() == wid:
+                return
+            log("focus -> %d" % wid)
             subprocess.run(["xdotool", "windowfocus", str(wid)],
                            capture_output=True, timeout=2)
         except Exception:
             pass
 
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        host = self.__dict__.get("video_host")
+        if host is not None:
+            host.setGeometry(0, 0, self.width(), self.height())
+
     def ensure_mpv(self):
         if self.mpv is None:
-            self.mpv = Mpv(self.winId(), self.settings)
+            host = self.video_host
+            host.setGeometry(0, 0, self.width(), self.height())
+            host.show()
+            host.lower()
+            self.mpv = Mpv(int(host.winId()), self.settings)
             self.mpv.start()
         return self.mpv
 
@@ -1622,6 +1798,24 @@ class LiveWindow(QWidget):
             log("频道地址无效：#%d %s %r" % (self.index, ch.get("name"), url))
             self.show_empty("这个频道的地址是空的，请在面板里重新填写直播源。")
             return
+        # 本地播放接口依赖 8765 后端；启动器回收/后端异常退出后，切台或按 OK
+        # 重试不能直接拿死端口去撞 connection refused，先按需把 fntv-side@live
+        # 拉起来（正常已监听时只是一次毫秒级端口探测）。
+        if url.startswith("http://127.0.0.1:%d/" % C_PORTS.LIVE) and not ensure_backend():
+            log("播放失败：本地直播服务没有启动")
+            self._play_watch.stop()
+            try:
+                if self.mpv is not None:
+                    self.mpv.stop()
+            except Exception:
+                pass
+            self.mpv = None
+            self._show_gate("频道暂时打不开",
+                            "本地直播服务没有启动，请返回桌面后重试。\n"
+                            "上下键换台 · OK 重试这个频道 · 左键打开频道列表。",
+                            spinning=False)
+            self.mode = "playfail"
+            return
         log("播放 #%d %s" % (self.index, ch["name"]))
         save_last_channel(ch)          # 换台即记：退出后再进接着这个台
         try:
@@ -1630,17 +1824,22 @@ class LiveWindow(QWidget):
             self._mpv_log_pos = 0
         self._play_seq += 1
         self._play_started = time.monotonic()
+        self._last_poll_ok = self._play_started
         self._last_pos = None
         self._last_pos_at = 0.0
         self._user_paused = False
         self.paused = False
         self._stall_since = 0.0
+        self._buf_since = 0.0
         self._show_gate("正在打开频道…",
                         "%d  %s\n正在连接直播流，网络慢时会多等一会儿…"
                         % (self.index + 1, ch["name"]))
         self.mode = "buffering"
         self._play_watch.start()
         self.ensure_mpv().play(url)
+        # mpv 嵌在较低的 video_host 里，不会盖住加载浮层/时钟；加载浮层
+        # 自己已在 show_above() 抬过一次，这里只在首次嵌入窗口时补一次。
+        self._raise_window(self.loading_panel)
         QTimer.singleShot(600, self._grab_focus)
         QTimer.singleShot(2500, lambda: self._check_play_failed(self.index))
         # AMD 解不了的编码（HEVC）会静默落 soft；日志明确出现后再切 Intel。
@@ -1684,10 +1883,24 @@ class LiveWindow(QWidget):
                 tail = f.read()[-4000:].decode("utf-8", "ignore")
         except OSError:
             return
-        if "loading failed" not in tail and "Failed to open" not in tail:
+        if ("loading failed" not in tail and "Failed to open" not in tail
+                and "Opening failed or was aborted" not in tail):
             return
-        self._fail_channel("直播流连接失败（loading failed）\n"
-                           "网络断开或频道地址已失效。")
+        # 本地 /api/hls 代理已经区分了上游状态：429=IPTV 源反探测限流
+        # （例如短时间连续请求 6 个不同频道后暂停解析约 5 秒），
+        # 503=上游频道源自身报错（CDN 403 / 频道下线）。以前一律说
+        # 「连接失败」，用户会以为 7 号以后的频道全挂了。
+        if "HTTP error 429" in tail:
+            detail = ("换台太快，直播源临时限流了\n"
+                      "上游暂停解析约 5 秒，停几秒再按 OK 重试这个频道。")
+        elif "HTTP error 503" in tail:
+            detail = ("这个频道的上游源暂时不可用\n"
+                      "直播源服务返回错误（CDN 403 或频道地址失效），"
+                      "可以上下键换台或稍后再试。")
+        else:
+            detail = ("直播流连接失败（loading failed）\n"
+                      "网络断开、直播源服务限流或频道地址已失效。")
+        self._fail_channel(detail)
 
     @staticmethod
     def _fmt_speed(bps):
@@ -1706,7 +1919,8 @@ class LiveWindow(QWidget):
         """轮询 mpv 缓冲状态：卡了就转圈，并显示实时网速/缓冲进度。"""
         if self.mpv is None:
             return
-        elapsed = time.monotonic() - self._play_started
+        now = time.monotonic()
+        elapsed = now - self._play_started
         proc = getattr(self.mpv, "proc", None)
         if proc is not None and proc.poll() is not None:
             self._fail_channel("直播流已结束或断开\n频道可能临时下线，或网络连接被中断。")
@@ -1716,10 +1930,14 @@ class LiveWindow(QWidget):
             "paused-for-cache", "core-idle", "cache-buffering-state",
             "cache-speed", "demuxer-cache-time", "time-pos"))
         if not st:
-            # mpv 刚起/IPC socket 还没就绪属于正常；十几秒仍读不到才是异常
-            if elapsed > 12:
+            # 单次 IPC 空回包可能只是 HLS 换片瞬间属性暂时不可用；只有从最后一次
+            # 成功读到状态起连续十几秒都读不到（而不是从起播时间算总时长），才认为
+            # 播放器真的没响应。否则会把正常播放中的 mpv 误杀成「播放器没有响应」。
+            last_ok = self.__dict__.get("_last_poll_ok", self._play_started)
+            if now - last_ok > 12:
                 self._fail_channel("播放器没有响应\n视频进程可能启动失败。")
             return
+        self._last_poll_ok = now
         if bool(st.get("pause")):
             if self.mode == "buffering":
                 self._hide_gate()
@@ -1729,7 +1947,6 @@ class LiveWindow(QWidget):
 
         pos = st.get("time-pos")
         stalled = False
-        now = time.monotonic()
         if isinstance(pos, (int, float)):
             if self._last_pos is None or abs(pos - self._last_pos) > 0.05:
                 self._last_pos = pos
@@ -1755,6 +1972,17 @@ class LiveWindow(QWidget):
         else:
             self._reset_stall(now)
         if paused_cache or stalled or not loaded or not has_video:
+            # 稳态播放（mode=play）里只出现一个轮询周期（900ms）的
+            # paused-for-cache / core-idle / 属性暂缺，不算真的卡住：
+            # 以前立刻 _show_gate 全屏黑底遮住视频，下一拍恢复又 hide，
+            # 用户看到的就是播放中偶尔整屏闪一下。连续超过 1.5 秒才显示
+            # 缓冲浮层；中途恢复直接清零，全程不闪。
+            if self.mode == "play":
+                if not self.__dict__.get("_buf_since", 0.0):
+                    self._buf_since = now
+                    return
+                if now - self._buf_since < 1.5:
+                    return
             if self.mode not in ("play", "buffering"):
                 return
             title = "正在缓冲…" if (loaded and has_video) else "正在打开频道…"
@@ -1775,6 +2003,8 @@ class LiveWindow(QWidget):
             self._show_gate(title, "%s\n%s" % (bits[0], speed))
             self.mode = "buffering"
             return
+        # 这一次轮询已经恢复正常：清零连续缓冲计时，界面保持播放不做任何切换。
+        self._buf_since = 0.0
         if self.mode == "buffering":
             self._hide_gate()
 
@@ -1837,20 +2067,52 @@ class LiveWindow(QWidget):
             return
         self.play((self.index + delta) % len(self.channels))
 
-    def flash(self, text, ms=1600):
+    def flash(self, text, ms=1600, center=False, pct=None, muted=False):
+        if VolumeCard is not None and isinstance(self.osd, VolumeCard):
+            # 统一卡片：音量提示居中；换台/暂停等普通提示仍放顶部 8%。
+            # 连续按键时 VolumeCard 内部重启同一个定时器，不会提前隐藏。
+            self.osd.flash(text, pct=pct, muted=muted, ms=ms, center=bool(center),
+                           top_ratio=0.08)
+            return
         self.osd.setText(text)
         self.osd.adjustSize()
-        scr = self.screen().geometry()
-        self.osd.move(scr.center().x() - self.osd.width() // 2,
-                      scr.top() + int(scr.height() * 0.08))
+        x = (self.width() - self.osd.width()) // 2
+        if center:
+            # 音量提示沿用启动器旧 OSD 的位置：屏幕正中间。
+            y = (self.height() - self.osd.height()) // 2
+        else:
+            y = int(self.height() * 0.08)
+        self.osd.move(x, y)
         self.osd.show()
         self.osd.raise_()
+        self._osd_timer.start(max(1, int(ms)))
+
+    def _poll_launcher_osd(self):
+        """接收启动器转来的音量/静音 OSD 提示（音量键被启动器全局抓走）。"""
         try:
-            subprocess.run(["xdotool", "windowraise", str(int(self.osd.winId()))],
-                           capture_output=True, timeout=2)
-        except Exception:
-            pass
-        QTimer.singleShot(ms, self.osd.hide)
+            with open(self._osd_ipc_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            seq = int(data.get("seq") or 0)
+        except (OSError, ValueError, TypeError):
+            return
+        if seq == self._osd_ipc_seq:
+            return
+        self._osd_ipc_seq = seq
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return
+        try:
+            ms = int(data.get("ms") or 2000)
+        except (ValueError, TypeError):
+            ms = 2000
+        print("[live] osd %s" % text, flush=True)
+        pct = data.get("pct")
+        if pct is not None:
+            try:
+                pct = int(pct)
+            except (ValueError, TypeError):
+                pct = None
+        self.flash(text, ms, center=True, pct=pct, muted=bool(data.get("muted")))
 
     # ---------------- 浮层 ----------------
     def show_empty(self, detail=None):
@@ -1859,7 +2121,7 @@ class LiveWindow(QWidget):
         if self.loading_panel is not None:
             self.loading_panel.hide()
         if self.empty_panel is None:
-            self.empty_panel = Overlay()
+            self.empty_panel = Overlay(self)
             lay = QVBoxLayout(self.empty_panel)
             lay.setContentsMargins(_px(60), _px(40), _px(60), _px(40))
             lay.addStretch(1)
@@ -1884,11 +2146,11 @@ class LiveWindow(QWidget):
         """网页播放页那三条常驻 UI：顶栏、底栏、右下角时钟。"""
         scr = self.geometry()
         if self.top_bar is None:
-            self.top_bar = TopBar()
+            self.top_bar = TopBar(self)
         if self.bottom_bar is None:
-            self.bottom_bar = BottomBar()
+            self.bottom_bar = BottomBar(self)
         if self.clock is None:
-            self.clock = ClockBadge()
+            self.clock = ClockBadge(self)
         top_h = _px(TopBar.H)
         bot_h = _px(BottomBar.H)
         self.top_bar.setFixedSize(scr.width(), top_h)
@@ -1932,10 +2194,13 @@ class LiveWindow(QWidget):
             self._chrome_timer.start(ms)
 
     def hide_chrome(self):
-        log("hide_chrome")
+        hidden = False
         for w in (self.__dict__.get("top_bar"), self.__dict__.get("bottom_bar")):
-            if w is not None:
+            if w is not None and w.isVisible():
                 w.hide()
+                hidden = True
+        if hidden:
+            log("hide_chrome")
 
     def _tick_clock(self):
         if self.clock is not None and self.settings.get("showClock", True):
@@ -1948,7 +2213,7 @@ class LiveWindow(QWidget):
             self._hide_gate()
         self.hide_chrome()
         if self.list_panel is None:
-            self.list_panel = ChannelSidebar()
+            self.list_panel = ChannelSidebar(self)
         self.list_panel.set_state(self.channels, self.index)
         scr = self.geometry()
         rect = QRect(scr.left(), scr.top(), _px(ChannelSidebar.WIDTH),
@@ -1969,7 +2234,7 @@ class LiveWindow(QWidget):
             self._hide_gate()
         self.hide_chrome()
         if self.settings_panel is None:
-            self.settings_panel = SettingsSidebar()
+            self.settings_panel = SettingsSidebar(self)
         scr = self.geometry()
         rect = QRect(scr.right() - _px(SettingsSidebar.WIDTH) + 1, scr.top(),
                      _px(SettingsSidebar.WIDTH), scr.height())
@@ -2037,7 +2302,7 @@ class LiveWindow(QWidget):
         """
         level = None if tv_volume is None else tv_volume.step(delta)
         if level is None:
-            self.flash("音量不可用（音频服务无响应）")
+            self.flash("音量不可用（音频服务无响应）", center=True)
             return
         log("volume -> %d%%" % level)
         self.volume_level = int(level)
@@ -2046,11 +2311,18 @@ class LiveWindow(QWidget):
             if self.mode == "play":
                 self.bottom_bar.show_above()
                 self._chrome_timer.start(2000)
-        self.flash("音量 %d%%" % level, 1000)
+        muted = bool(tv_volume.muted()) if tv_volume is not None else False
+        self.flash("音量: %d%%" % level, 1000, center=True, pct=int(level), muted=muted)
 
     # ---------------- 按键 ----------------
     def keyPressEvent(self, ev: QKeyEvent):
+        if ev.key() in self._down_keys:
+            return
+        self._down_keys.add(ev.key())
         self.on_key(ev.key())
+
+    def keyReleaseEvent(self, ev: QKeyEvent):
+        self._defer_key_release(ev.key())
 
     def on_key(self, key):
         log("key=%s mode=%s" % (int(key), self.mode))
@@ -2141,7 +2413,12 @@ class LiveWindow(QWidget):
             elif key in BACK_KEYS:
                 self.close_panels()
             return
-        # 播放页：任意键先把顶栏/底栏唤出来（网页也是按键显示、3 秒后隐藏）
+        # 返回键只负责「再按一次退出」提示，不唤出顶/底栏：否则按一次返回
+        # 会让底栏音量条和右下角时间闪出来 3 秒（用户反馈的闪进度条/时间）。
+        if key in BACK_KEYS:
+            self.ask_exit()
+            return
+        # 播放页：其它导航键把顶栏/底栏唤出来（网页也是按键显示、3 秒后隐藏）
         getattr(self, "show_chrome", lambda *a, **k: None)()
         if key in (Qt.Key.Key_Up,):
             self.zap(-1)
@@ -2155,8 +2432,6 @@ class LiveWindow(QWidget):
             self.toggle_pause()
         elif key in (Qt.Key.Key_Menu, Qt.Key.Key_MenuKB, Qt.Key.Key_Tools):
             self.open_settings()
-        elif key in BACK_KEYS:
-            self.ask_exit()
 
     def toggle_pause(self):
         if self.mpv is None:
@@ -2171,17 +2446,26 @@ class LiveWindow(QWidget):
 
         和影视TV 播放页的 `_handle_hidden_key` 同一套语义：定时器只负责把
         armed 清掉（超时不退出），真正退出必须再收到一次 back。
+        250ms 内的重复 back 视为同一物理按键的抖动（remote 偶发双发），
+        不当作第二次确认。
         """
+        now = time.monotonic()
         if self._exit_armed:
+            if now - self._exit_armed_at < 0.25:
+                return
             self._exit_armed = False
+            self._exit_timer.stop()
             self.quit()
             return
         self._exit_armed = True
+        self._exit_armed_at = now
         self._exit_timer.start()
         self.flash("再按一次退出直播")
 
     def _disarm_exit(self):
         self._exit_armed = False
+        self._exit_armed_at = 0.0
+        self._exit_timer.stop()
 
     def quit(self):
         log("退出直播")

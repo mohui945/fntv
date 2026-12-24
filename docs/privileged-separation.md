@@ -1,8 +1,10 @@
 # TV 面板特权分离：实施记录（2.7.76 历史 + 2.7.83 后现状）
 
-> **状态说明**：第 1–9 节是 2.7.76–2.7.79 逐步演进的实施记录，其中 sudoers、`sudo -n` 调 helper、
-> `--nosign` 出包、面板加固项等描述已在 2.7.83 之后过时；**当前现状以第 10 节和源码为准**。
-> 2.7.79 已在 kankan 真机安装验证，2.7.95/2.7.96 的装机验证见 `docs/security-review-2794.md` 第 7 节。
+> **历史实施记录（2.7.76–2.7.140）**：第 1–9 节记录 2.7.76–2.7.79 的逐步演进，第 10 节记录 2.7.83 之后
+> `fntv-privd` 阶段的运行形状。**2.7.144 起项目已改为包用户模式（`run-as=package`，cage + XWayland + bwrap），
+> 移除了 root helper、`fntv-privd`、systemd 单元、lightdm 与 `/usr/lib/fntv` 等宿主特权依赖；本文所有
+> root / systemd / lightdm 剖面均不再代表当前实现。** 当前架构与契约见 `skills/fnos-tv-native-app/`、
+> `docs/maintenance-log.md` 和源码 `app/server/fnos_tv_bundle.py`、`server/config/privilege`。
 
 日期：2026-12-13（初始）　分支：slim　当前源码版本：2.7.109
 
@@ -15,7 +17,7 @@
 | --- | --- | --- | --- |
 | 面板 HTTP 服务 | `fnos-desktop` | `fnos-desktop-panel.service` | 手工以 root 启动会被拒绝（退出码 2） |
 | 启动器 / 播放器 / 语音 / 插件 | 桌面用户 `mohui945` | 桌面会话 | 未改动 |
-| 特权服务 `fntv-privd` + helper | root 常驻 | `fntv-privd.service` 拉起，面板经 unix socket 调用 | 2.7.83 起不再每次 sudo；只做固定动作，不做业务 |
+| 特权服务 `fntv-privd` + helper | systemd socket（无常驻进程） | `fntv-privd.socket` 监听，`fntv-privd@.service` 按连接拉起短命 root 实例，面板经 unix socket 调用 | 2.7.140 起取消 root 常驻守护；只做固定动作，不做业务 |
 | 桌面启停 / 安装 / 驱动 / 自启 / 登录器刷新 | root | 独立 systemd 一次性单元 | 面板进程不再 fork root 子进程 |
 
 > 2.7.83 起 `sudo -n` 与 sudoers 已废止（详见第 10 节），上表已是现状剖面。
@@ -52,7 +54,7 @@
     `apply_autostart` / `ensure_lightdm` / `display_state` / `display_apply` /
     `apply_album_creds` / `write_media_tv_config` / `app_start_pkg` / `_schedule_app_rekick`
   - 状态页四项 root 专有信息改由 helper 返回（`root_status()`，30 秒缓存，避免 2 秒轮询每次都 sudo）
-  - 数据库读写改走 `fntv_gw`（`_psql`；无口令文件且自己是 root 时才退回 `su - postgres`）
+  - （2.7.140 已移除）数据库读写原走 `fntv_gw`；现应用不访问应用中心内部数据库
   - 新增特权侧 CLI：`desktop-apply`、`display-state`、`display-apply`、`user-files`、
     `mediatv-state`、`mediatv-apply`、`mediatv-login`、`local-token-sync`、`status-root`、`mic-boost`
   - 新增 `fix_runtime_ownership()`：安装收尾把运行期目录交回包用户
@@ -202,31 +204,28 @@ sudoers 无通配符且通过 visudo、单元渲染无占位符、面板拒绝 r
 冲突时以本节为准。第 1–9 节保留是因为它们记录了 2.7.76–2.7.79 的真机排障过程，
 其中 sudoers 相关内容均已过时。
 
-### 10.1 运行形状：一个 root 常驻进程 + 一张接口权限表
+### 10.1 运行形状：systemd socket 按需激活 + 一张接口权限表
 
 ```
 面板（fnos-desktop 用户，fnos-desktop-panel.service）
    │  unix socket /run/fntv-privd/privd.sock（0600，属主=面板 uid）
    ▼
-fntv-privd.service（root 常驻，app/privileged/fntv privd）
-   │  同一份 validate_verb / dispatch / ACTIONS 动词表
+fntv-privd.socket（systemd 持有监听，无常驻进程）
+   │  每个连接拉起 fntv-privd@.service（Type=simple，fntv serve）
    ▼
 固定 systemd 单元 或 固定参数面板子命令
 ```
 
-- **为什么从「sudo per-call」换成常驻**：旧形状把提权点摊在用户会话里
-  （sudoers 名单上的命令面板用户自己就能调）、每次动作 fork 一个 root python
-  （pid/退出码语义被人拿去当「任务是否在跑」的判据，真机踩过）、面板一停
-  sudo 路径还留着（fail-open）。
-- **两层校验**：socket 文件 0600 + 目录 `RuntimeDirectory=fntv-privd`
-  root:root 0755，连不上就失败；连上的再用 `SO_PEERCRED` 复核 uid 必须等于
-  `fntv.conf` 里的 `PANEL_USER`。任何一层写错，口子都还是关的。
-- **fail-closed**：`panel.helper()` 拿不到 socket 直接返回 127，**不退回 sudo**
-  ——留着退回路径就等于第二条提权通道。`PANEL_USER` 认不出（缺配置、用户
-  不存在、居然是 root）时 privd 拒绝启动（rc=2），不退化成「谁都能连」。
-- **与第 1 节的差别**：面板单元的加固项不变，但 `NoNewPrivileges` 仍**故意
-  不设**这条已经过时的理由（「设了 sudo 就失效」）不再成立——sudo 已删，
-  该项是否可以补上，留作后续真机验证项。
+- **为什么用 socket 按需激活**：2.7.140 起不再部署 root 常驻守护，
+  systemd 只在有连接时启动一个短命 root 实例；处理一个固定动词、写回一行
+  JSON 后立即退出，日常没有 root 常驻进程。
+- **两层校验**：socket 文件 0600 + `RuntimeDirectory=fntv-privd`
+  root:root 0755，并由 systemd `SocketUser/SocketGroup` 限定属主；连上后
+  `SO_PEERCRED` 复核 uid 必须等于 `fntv.conf` 里的 `PANEL_USER`。
+- **fail-closed**：`panel.helper()` 拿不到 socket 直接返回 127，**不退回 sudo**。
+  `PANEL_USER` 认不出（缺配置、用户不存在、居然是 root）时实例拒绝执行（rc=2）。
+- **合规边界**：应用不再访问应用中心/`trim_sac` 内部数据库，不再改写入口表或
+  重启平台网关；统一网关由应用中心按 `app/ui/config` 自动注册。
 
 ### 10.2 健壮性观察点（root 常驻是新的单点）
 

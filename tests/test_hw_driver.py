@@ -478,3 +478,21 @@ def test_pkg_tampered_ignores_dpkg_warnings(monkeypatch):
     monkeypatch.setattr(hw, "_run", lambda cmd, timeout=60, env=None: (0, out))
     got = hw._pkg_tampered("i965-va-driver")
     assert got == ["??5??????   /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so"], got
+
+
+def test_package_mode_detects_bundled_audio_tools(tmp_path, monkeypatch):
+    """包用户模式看随包 aplay/amixer，不能因为宿主没装 alsa-utils 就判音频坏。"""
+    vendor = tmp_path / "vendor"
+    (vendor / "bin").mkdir(parents=True)
+    for tool in ("aplay", "amixer"):
+        p = vendor / "bin" / tool
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+    monkeypatch.setenv("FNOS_TV_PACKAGE_MODE", "1")
+    monkeypatch.setenv("FNOS_TV_VENDOR", str(vendor))
+    assert hw._package_mode() is True
+    assert hw._vendor_tool("aplay") == str(vendor / "bin" / "aplay")
+    assert hw._vendor_tool("amixer") == str(vendor / "bin" / "amixer")
+    assert hw._vendor_tool("missing") == ""
+    monkeypatch.setenv("FNOS_TV_PACKAGE_MODE", "0")
+    assert hw._package_mode() is False

@@ -21,14 +21,14 @@ def _read(rel):
 
 
 def _legacy_pkgs():
-    """P1 起包名单唯一来源在 fntv_contracts/deps.py，panel.py 只做别名。"""
-    tree = ast.parse(_read("app/lib/fntv_contracts/deps.py"))
+    """旧 root/apt 包名单已迁到 fntv_contracts/legacy_apt.py，panel.py 只做别名。"""
+    tree = ast.parse(_read("app/lib/fntv_contracts/legacy_apt.py"))
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if getattr(tgt, "id", "") == "LEGACY_OPTIONAL_PKGS":
                     return tuple(ast.literal_eval(node.value))
-    raise AssertionError("deps.py 里找不到 LEGACY_OPTIONAL_PKGS")
+    raise AssertionError("legacy_apt.py 里找不到 LEGACY_OPTIONAL_PKGS")
 
 
 def test_cleanup_step_is_in_install_flow():

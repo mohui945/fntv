@@ -1,7 +1,8 @@
 #!/bin/bash
-# upgrade_init —— 升级开始前只记日志；真正的停服务/换文件由应用中心处理
+# upgrade_init —— 升级开始前只记日志；旧 webconfig 停机与文件替换由应用中心/后续回调处理。
 set -u
-LOG="${TRIM_PKGVAR}/install.log"
-mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
-echo "$(date '+%F %T') upgrade_init: ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?}" >> "$LOG" 2>/dev/null || true
+APPNAME="@@APPNAME@@"
+LOG="${TRIM_PKGVAR:-/var/apps/${APPNAME}/var}/install.log"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+echo "$(date '+%F %T') upgrade_init: ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?} uid=$(id -u)" >> "$LOG" 2>/dev/null || true
 exit 0

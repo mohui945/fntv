@@ -41,11 +41,12 @@ def test_callbacks_never_forward_wizard_password():
     assert "conf_get panel_pwd" not in ins
     assert "--keep-pwd" in upg and '--panel-pwd ""' not in upg
     assert "${wizard_panel_pwd" not in init
-    scrub = (ROOT / "cmd" / "scrub_appcenter_pwd.sh").read_text(encoding="utf-8")
-    assert "app_env" in scrub and "wizard_panel_pwd" in scrub
-    # 应用中心可能在回调返回后才回写旧 app_env，升级/安装回调末尾要排延迟清理
-    assert "scrub_appcenter_pwd.sh\" --delayed" in ins
-    assert "scrub_appcenter_pwd.sh\" --delayed" in upg
+    # 合规：不再直接读写应用中心内部数据库/表，回调里也不能残留 psql 清理步骤
+    for rel in ("cmd/install_callback", "cmd/upgrade_callback",
+                "cmd/config_callback", "cmd/main"):
+        body = (ROOT / rel).read_text(encoding="utf-8")
+        assert "psql" not in body and "app_env" not in body
+    assert not (ROOT / "cmd" / "scrub_appcenter_pwd.sh").exists()
 
 
 def test_config_callback_ignores_wizard_password_and_keeps_existing(tmp_path):

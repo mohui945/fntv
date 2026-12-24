@@ -64,6 +64,15 @@ def _dumps(obj):
 # 进程，也就读不到它的 environ），只留插件代码（只读）和自己那份数据目录
 # （可写）。2.7.83 起拿不到 bwrap 就拒绝运行插件，见下面的 SANDBOX_UNAVAILABLE_MSG。
 SANDBOX_BIN = "/usr/bin/bwrap"
+
+
+def _sandbox_bin():
+    vendor = os.environ.get("FNOS_TV_VENDOR")
+    if vendor:
+        cand = os.path.join(vendor, "bin", "bwrap")
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return SANDBOX_BIN
 SANDBOX_EMPTY = ("/home", "/root", "/tmp", "/run", "/var",
                  "/vol1", "/vol2", "/vol3", "/vol4", "/media", "/mnt",
                  "/opt", "/srv", "/boot")
@@ -82,8 +91,9 @@ def sandbox_supported():
     if _SANDBOX_OK is not None:
         return _SANDBOX_OK
     ok = False
-    if os.path.isfile(SANDBOX_BIN) and os.access(SANDBOX_BIN, os.X_OK):
-        argv = [SANDBOX_BIN, "--ro-bind", "/usr", "/usr",
+    bin_path = _sandbox_bin()
+    if os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
+        argv = [bin_path, "--ro-bind", "/usr", "/usr",
                 "--ro-bind-try", "/lib", "/lib",
                 "--ro-bind-try", "/lib64", "/lib64",
                 "--ro-bind-try", "/bin", "/bin"]
@@ -106,7 +116,7 @@ def sandbox_argv(argv, plugin_root, data_dir, sdk_dir=""):
         os.makedirs(data_dir, exist_ok=True)
     except OSError:
         return None
-    args = [SANDBOX_BIN, "--die-with-parent", "--new-session",
+    args = [_sandbox_bin(), "--die-with-parent", "--new-session",
             "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--unshare-cgroup", "--proc", "/proc", "--dev", "/dev",
             "--ro-bind", "/usr", "/usr",

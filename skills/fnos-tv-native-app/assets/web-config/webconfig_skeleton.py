@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """webconfig.py 骨架 —— 电视应用的设置面板服务（TCP + 统一网关 Unix socket 双栈）。
 
-复制到 app/webconfig.py 后按业务加字段/接口。约定：
+包用户架构约定：
+* 以 `run-as: package` 运行，不申请 root、不写 /etc、不依赖 systemd；
 * TCP 监听 service_port（局域网/应用中心 iframe）；
-* 同时监听 <APPDEST>/app.sock（FN Connect 外网走统一网关，端口式会被 403）；
+* 同时监听 <APPDEST>/app.sock（FN Connect 外网走统一网关，socket 建议 0600）；
 * 自动剥掉 /app/<appname> 前缀（trim_http_cgi 只剥 Host 不剥 Path）；
-* GET /api/state 必须 200（入口壳与 cmd/main 都拿它当健康检查）；
+* GET /api/state 必须 200（cmd/main 用它当健康检查）；
 * 不发 X-Frame-Options（应用中心 iframe 要能内嵌）；
-* 保存配置写电视端同一份 ~/.config/<appname>/config.json。
+* 配置默认写 $TRIM_PKGETC/config.json（0644，方便同机桌面包用户读取；敏感信息请改走受控 API/加密）；
+  不要写死 /home/<user>，包用户 HOME 可能是 /vol1/@apphome/<appname>；
+* 网关声明在 ui/config 的 gatewaySocket/gatewayPrefix，应用不要直写 appcenter/trim_sac 数据库。
 """
 from __future__ import annotations
 
@@ -22,11 +25,24 @@ APPNAME = "@@APPNAME@@"
 PORT = int(os.environ.get("APP_WEB_PORT") or "@@WEB_PORT@@")
 APPDEST = os.path.dirname(os.path.abspath(__file__))
 SOCK = os.environ.get("APP_UNIX_SOCKET") or os.path.join(APPDEST, "app.sock")
-PREFIX = os.environ.get("APP_PATH_PREFIX") or ""
-CONFIG_DIR = os.path.expanduser("~/.config/" + APPNAME)
-CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+PREFIX = os.environ.get("APP_PATH_PREFIX") or ("/app/" + APPNAME)
 CSRF_COOKIE = APPNAME.replace("-", "_") + "_csrf"
 PAGE = os.path.join(APPDEST, "webui", "index.html")
+
+
+def config_path() -> str:
+    """配置路径：优先显式覆盖/TRIM_PKGETC；回退旧式 ~/.config（仅单用户场景）。"""
+    override = (os.environ.get("APP_CONFIG_PATH") or "").strip()
+    if override:
+        return override
+    etc = (os.environ.get("TRIM_PKGETC") or "").strip()
+    if etc:
+        return os.path.join(etc, "config.json")
+    return os.path.join(os.path.expanduser("~/.config/" + APPNAME), "config.json")
+
+
+CONFIG_PATH = config_path()
+CONFIG_DIR = os.path.dirname(CONFIG_PATH)
 
 
 def read_config() -> dict:
@@ -40,10 +56,15 @@ def read_config() -> dict:
 
 def write_config(data: dict) -> None:
     os.makedirs(CONFIG_DIR, exist_ok=True)
+    # 同机桌面包用户需要读取设置；若写敏感数据请改走受控接口或加密
+    try:
+        os.chmod(CONFIG_DIR, 0o755)
+    except OSError:
+        pass
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
-    os.chmod(tmp, 0o600)
+    os.chmod(tmp, 0o644)
     os.replace(tmp, CONFIG_PATH)
 
 
@@ -156,7 +177,7 @@ def main():
     ap.add_argument("--port", type=int, default=PORT)
     args = ap.parse_args()
 
-    # 外网：统一网关 socket
+    # 外网：统一网关 socket（0600；统一网关以受控身份连接即可）
     if SOCK:
         import threading
         def serve_unix():
@@ -165,7 +186,7 @@ def main():
                     if os.path.exists(SOCK):
                         os.unlink(SOCK)
                     us = UnixHTTPServer(SOCK, Handler, prefix=PREFIX)
-                    os.chmod(SOCK, 0o666)
+                    os.chmod(SOCK, 0o600)
                     print("[web] gateway socket %s prefix=%r" % (SOCK, PREFIX), flush=True)
                     us.serve_forever()
                 except Exception as exc:                       # noqa: BLE001

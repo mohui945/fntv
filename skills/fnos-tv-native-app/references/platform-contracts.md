@@ -1,39 +1,55 @@
 # fnOS 电视桌面（fnos-tv-desktop）平台契约
 
-本文件是「飞牛电视桌面」这台机器的真实运行方式，来自机型实测（fnOS + fnos-tv-desktop
-应用，桌面用户 mohui945，X11 :0）。写原生电视应用前必须先读完这一份。
+本文件是「飞牛电视桌面」这台机器的真实运行方式，来自真机实测（fnOS + fnos-tv-desktop 2.7.215，
+包用户模式 `run-as: package` + 随包 vendor）。写原生电视应用前必须先读完这一份。
 
 ## 1. 会话链路与进程树
 
+当前桌面包以**包用户**运行，不依赖 root、真实 systemd、LightDM、Xorg 或 openbox：
+
 ```
-/usr/local/bin/fnos-tv-session           # 会话入口（panel.py 生成）：启服务组 → 跑 openbox → 看门狗拉起启动器
-├─ systemd --user 会话服务组（fntv-session.target，统一入口 fnos_tv_svc.py）
-│   ├─ fntv-remote.service                # tv_remote_agent.py --port 18690（token: ~/.local/state/fnos-tv/remote-token）
-│   ├─ fntv-side@live|album|files|guangya.service   # 按需本地后端 8765/8766/8768/8767
-│   └─ fntv-voice@wake|asr.service        # 唤醒词 / ASR（unix socket /tmp/fnos-tv-asr-<uid>.sock）
-├─ picom（或 xcompmgr）                   # 合成器：语音浮层真透明
-└─ fnos-tv-launcher（Python3 + Qt6）      # 全屏 kiosk：首页/磁贴/内嵌浏览器/拉起原生应用
-   └─ QProcess: /bin/sh -c "<tv_apps.json 里该应用的 cmd>"   # ← 你的应用在这里
+应用中心（系统服务）
+└─ cmd/main start → TRIM_APPDEST/server/fnos_tv_bundle.py（包用户守护进程）
+   ├─ panel.py serve --port 18620（bwrap 内运行，管理面板 + 设置接口）
+   └─ bwrap 私有命名空间
+      └─ cage -d -- /usr/local/bin/fnos-tv-session
+         └─ Xwayland（DISPLAY=:0）→ fnos-tv-launcher（Python3 + Qt6）
+            ├─ fntv-remote.service（18690 遥控代理）
+            ├─ fntv-side@live|album|files|guangya.service（8765/8766/8768/8767）
+            ├─ fntv-voice@wake|asr.service（wake / ASR，unix socket /tmp/fnos-tv-asr-<uid>.sock）
+            └─ QProcess 前台拉起 tv_apps.json 里的 native `cmd` ← 你的应用在这里
 ```
 
-2.7.83 起会话里的常驻服务（遥控代理、本地后端、语音）由 systemd 用户单元托管
-（`fntv-remote` / `fntv-side@<name>` / `fntv-voice@<wake|asr>`，参数集中在
-`app/server/fnos_tv_svc.py`），会话脚本只负责 start/stop 这个 target 和跑 openbox。
-旧版由会话脚本 Popen / while 循环拉起的结构已废弃，别按旧进程树排查。
-
-另外常驻：电视桌面管理面板（`fnos-desktop-panel.service`，`panel.py serve --port 18620`）。
-2.7.83 起面板以应用账号 `fnos-desktop` 非 root 运行，特权动作（改系统音量/切显示/装插件）
-走独立 root 常驻服务 `fntv-privd`（`/run/fntv-privd/privd.sock`，0600、属主面板 uid，
-`SO_PEERCRED` 复核 uid），面板进程本身不再带 root。
+- `cage` + `Xwayland` 由随包 `vendor/bin/cage`、`vendor/bin/Xwayland` 提供，包用户直接接管 DRM/KMS；
+  不再经过 Xorg/LightDM/openbox。X11 应用仍通过 `DISPLAY=:0` 工作，但必须在 `join-groups` 里按需声明
+  `video`、`render`、`audio`、`input`（桌面包 `fnos-desktop` 当前已加入四组；`input` 只用于启动器读
+  `/dev/input` 的遥控语音键，普通原生应用不需要读 `/dev/input`）。
+- 语音/音量浮层现在是桌面级公共样式：语音提示由随包 Wayland ARGB 小程序
+  `app/bin/fnos-voice-overlay`（运行时部署到 `/usr/local/bin/fnos-voice-overlay`，cage 按 app_id
+  `fnos-voice-overlay` 识别并底部居中、不抢焦点）绘制；音量/静音提示统一走 `tv_volume_osd.py`
+  （运行时 `/usr/local/bin/tv_volume_osd.py`，`VolumeCard` / `paint_volume_card`，居中圆角卡片 +
+  橙色进度条）。第三方应用不要另起窗口抢这两个浮层。
+- `fnos_tv_bundle.py` 会用 `bwrap` 把 `$TRIM_PKGVAR/runtime/` 挂到代码历史兼容的路径
+  （`/usr/local/bin`、`/usr/local/share/fnos-tv*`、`/var/lib/fnos-tv`、`/run/fntv`、`/run/user`、`/tmp`），
+  因此运行时看到的路径不一定是宿主真实路径；排查时用宿主 `$TRIM_PKGVAR/<...>` 对应。
+- 会话里的 `systemctl --user` 是 bwrap 内提供的**最小兼容 shim**（pid 文件托管内部服务），不是宿主机真实 systemd；
+  不要尝试创建 `/etc/systemd/system/*.service` 或 `systemctl enable/start` 系统单元。
+- 2.7.83 起的 `fntv-privd` 特权服务、`/run/fntv-privd/privd.sock` 属于旧 root 架构，2.7.140/2.7.144 已移除；
+  面板与桌面都在包用户下运行，不再有 root 常驻 helper。
+- 包用户 HOME 可能是 `/vol1/@apphome/fnos-desktop`（宿主 `/home/fnos-desktop` 不存在）；
+  `fnos_tv_bundle.package_env()` 注入 `HOME`、`TRIM_APPDEST`、`TRIM_PKGVAR`、`TRIM_PKGETC`、`FNOS_TV_VENDOR`、
+  `PATH`（前置 `vendor/bin`）、`LD_LIBRARY_PATH`、`PYTHONPATH`、`QT_PLUGIN_PATH`、`QTWEBENGINE*` 等。
 
 要点：
 
 - 你的应用由**启动器子进程**方式拉起，工作目录/环境继承启动器（`DISPLAY=:0`、
-  `XAUTHORITY=~/.Xauthority`、`XDG_RUNTIME_DIR=/run/user/<uid>`）。
+  `XDG_RUNTIME_DIR=/run/user/<uid>`、`PATH` 已包含随包 `vendor/bin`）。
 - 启动器拉你之前会：停掉自己的语音扫描、按「显示模式」定档（2.5.1 起只在当前刷新 <50Hz
   时才降到 1080p60，≥50Hz 保持原档，见第 9 节）、盖一层黑幕等你窗口映射后收起；你退出后它
   `show()` 回首页、按同一条规则恢复桌面档位、收尸。
 - 所以：**进程活着 = 应用在前台**。没有「退到后台」这回事，也不要 fork 常驻。
+- 独立第三方 FPK 的网页设置服务由它自己的包用户运行，与 `fnos-desktop` 拉起的原生端不是同一个包用户；
+  配置共享不要假设 `~/.config` 相同，见 `references/fpk-contracts.md` §5/§9。
 
 ## 2. 三种应用形态
 
@@ -46,7 +62,8 @@
 `native` 条目**必须有 `cmd`**；`url` 条目**必须有 `url`**。name 就是桌面上显示的文字。
 内置应用清单的唯一来源是 `app/lib/fntv_contracts/apps.py`（影视TV `/usr/local/bin/fnos-tv-media-run`、
 直播 `/usr/local/bin/fnos-tv-live-native`、相册/文件/光鸭/面板走本地端口）。音乐TV 自 2.7.106 起
-并入桌面包随包分发（`/usr/local/bin/fn-music-tv-run`，不再单独发 fpk）。
+并入桌面包随包分发（`/usr/local/bin/fn-music-tv-run`，不再单独发 fpk）。这些 `/usr/local/bin/...`
+是**桌面 bwrap 运行时内的路径**（宿主在 `$TRIM_PKGVAR/runtime/bin` 映射），不是宿主机要求 root 建的软链。
 
 渲染分工（2.7.84 起）：桌面**自有站点**（影视 `/v/`、相册 8766、文件 8768）里的直链
 视频，页面一 `play` 就由桌面 mpv 叠层接管，页面只留列表/UI；`blob:` 仍走原嗅探器。
@@ -58,8 +75,9 @@
 
 ## 3. 磁贴数据模型（`tv_apps.json`）
 
-真实文件：`/var/apps/fnos-desktop/etc/tv_apps.json`（root-only ACL）
-可读镜像：`/usr/local/share/fnos-tv/tv_apps.json`（0644）
+真实文件：包用户配置目录 `TRIM_PKGETC/tv_apps.json`（宿主典型 `/vol1/@appconf/fnos-desktop/tv_apps.json`，
+  桌面运行时内兼容路径 `/var/apps/fnos-desktop/etc/tv_apps.json`）；不是 root-only 文件，受应用私有目录权限保护
+可读镜像：桌面运行时内 `/usr/local/share/fnos-tv/tv_apps.json`（0644；宿主 `$TRIM_PKGVAR/runtime/share/fnos-tv/tv_apps.json`）
 
 ```json
 {
@@ -93,14 +111,15 @@
 ```bash
 python3 scripts/tv_tile.py --panel http://127.0.0.1:18620 \
   --name "音乐tv" --cmd /usr/local/bin/fn-music-tv-run --icon music.png \
-  --merge-json /usr/local/share/fnos-tv/tv_apps.json
-python3 scripts/tv_tile.py --list          # 查看
-python3 scripts/tv_tile.py --remove --name 音乐tv --merge-json ...
+  --password <面板密码> --merge-json /usr/local/share/fnos-tv/tv_apps.json
+python3 scripts/tv_tile.py --list --password <面板密码>          # 查看
+python3 scripts/tv_tile.py --remove --name 音乐tv --password <面板密码> --merge-json ...
 ```
 
 选项：`--home/--no-home`（进不进首页 5 格，默认进且排第一）、`--home-slot N`、
-`--last`（追加末尾）。面板不可达时脚本非 0，fpk 的 `install_callback` 会把错误写进
-`$TRIM_TEMP_LOGFILE`，应用中心会显示安装失败。
+`--last`（追加末尾）。`/api/tv-apps` 要求 session，必须带 `--password` 或 `--cookie`。
+包用户安装回调里通常没有面板登录态：磁贴注册失败只记日志、稍后由用户登录面板补登记，
+**不要让注册失败导致装包失败**（旧模板把失败写 `$TRIM_TEMP_LOGFILE` 并 `exit 1` 的做法已废弃）。
 
 ## 4. 遥控链路（手机 → TV）
 
@@ -115,20 +134,34 @@ python3 scripts/tv_tile.py --remove --name 音乐tv --merge-json ...
 - **原生应用在前台时启动器是隐藏的**，所以这些键不会经过启动器：由 `xdotool` 直接打到
   焦点窗口，你的应用用普通 Qt `keyPressEvent` 就能收到 —— 前提是你**不要去
   `XGrabKeyboard`/全局抓键**，否则 xdotool 的事件会被你自己吞掉或转发错层。
+- 按键去重是公共约定（2.7.181 起、真机踩过）：X 自动重复和遥控器连发都会让一次物理按下产生多个
+  KeyPress。用「`_down_keys` 按下集合 + KeyRelease 后约 90ms 再移除」或等价逻辑，保证一次按下只触发
+  一次动作；长按返回/OK 也不应反复触发。
 - 音量键在原生应用前台时启动器**收不到**（它隐藏了）。应用必须自己处理
   `Key_VolumeUp/Key_VolumeDown/Key_VolumeMute` 以及 `XF86AudioRaiseVolume` 等 keysym，
   调 `pactl`，并把结果写 `$XDG_RUNTIME_DIR/fnos-tv-volume`，退出后启动器会恢复这个音量。
+  音量提示视觉与桌面内置应用保持一致时，可复用 `tv_volume_osd.py`（由桌面启动器拉起、且
+  `PYTHONPATH` 含运行时 `/usr/local/bin` 的原生进程可直接 `from tv_volume_osd import VolumeCard`；
+  独立 FPK 的 webconfig/独立进程不要假设存在该模块，需自带同款实现）。
+- 嵌 mpv 的窗口分层：把 mpv 放进独立的 `QWidget`（`WA_NativeWindow`，`video_host`）并放在子控件
+  最底层，顶栏/底栏/时钟/音量 OSD/加载浮层放在它上面；不要周期性 `raise()` 主窗口或浮层，
+  只在焦点丢失时校正一次。否则真机表现为播放中浮层闪烁、焦点被抢、遥控按键失灵。
 - 遥控器「返回」键在不同遥控器上是 `Escape` 或 `XF86Back`（Qt 里是 `Key_Back`），
   必须两种都收；启动器的 `ESC_KEYS = (Escape, Back)` 与之一致。
 - 根页面必须是**两次返回才退出**：第一次弹出「再按一次返回首页」并起 5 秒计时，
   5 秒内再按立即退出，5 秒到没再按也一样退出（进程结束 → 启动器 `show()` 回首页）。
   单按就退会被误触成「应用莫名消失」，只提示不超时退又会留下没出口的中间态。
 - 语音键（F8 / Consumer usage 0x00CF）在 X 层根本不存在（keycode 超限被丢弃），由启动器
-  在读 `/dev/input` 的线程里截获。**应用不要试图抢语音键**，也不要把 F8 当业务键。
+  在后台线程读 `/dev/input/event*`（`tv_remote_keys.py` 的 `VoiceKeyWatcher`）截获。**应用不要试图抢
+  语音键**，也不要把 F8 当业务键。包用户模式下 `/dev/input` 的读权限来自 `config/privilege` 的
+  `join-groups: ["input", ...]`（momo 实测 `fnos-desktop` 属于 `input` 组）；旧
+  `60-fnos-tv-remote.rules`（Users 组 0640）是 root 架构遗留文件，包安装不会装到 `/etc/udev/rules.d`。
 
 ## 5. 启动器控制 socket（应用 ↔ 桌面）
 
 路径：`/tmp/fnos-tv-ctl-<uid>`（Unix socket，QLocalServer），协议：一行 JSON 进、一行 JSON 出。
+包用户模式下宿主真实路径为 `$TRIM_PKGVAR/runtime/tmp/fnos-tv-ctl-<uid>`（momo 默认 uid 999，即
+`/vol1/@appdata/fnos-desktop/runtime/tmp/fnos-tv-ctl-999`）；应用在桌面会话内仍按逻辑路径连接。
 
 请求类型（实测支持）：
 
@@ -186,8 +219,9 @@ python3 scripts/tv_tile.py --remove --name 音乐tv --merge-json ...
 
 - `--name` 或 `--cmd`（命令片段，磁贴改名也能找到）；幂等，重复登记覆盖。
 - 内部先走面板 `POST /api/tv-voice`（权限类 `session_or_local`：回环且带 `X-FNTV-Local` 本机口令，
-  口令读 `/var/lib/fnos-tv/shared/local.token`，**不是免密**；body `{"action":"register|unregister|list"}`），
-  面板没起时直接改清单文件 + 0644 镜像。
+  口令在桌面运行时内 `/var/lib/fnos-tv/shared/local.token`，**不是免密**；body `{"action":"register|unregister|list"}`），
+  面板没起时尝试直接改清单文件 + 0644 镜像。包用户模式下第三方独立 FPK 无权直接写桌面包的配置目录，
+  通常应等桌面面板可用时走接口；注册失败带 `|| true`。
 - **只认清单里已有的磁贴**：应用还没被加进桌面就登记会报错——先确保磁贴存在。
 - 桌面没装/被卸时命令返回非 0，安装脚本必须 `|| true`，别让装包失败。
 
@@ -206,8 +240,9 @@ python3 scripts/tv_tile.py --remove --name 音乐tv --merge-json ...
 - 音乐业务 socket：`/tmp/fnos-tv-music-<uid>.sock`（收 `{"query"}` / `{"page"}` / `{"roam":true}`，回一行
   `{"ok":true,"title":"..."}` 或 `{"ok":false,"reason":"..."}`）
 - 自检（不开麦克风，把文本灌进同一条链路）：控制口 `/tmp/fnos-tv-ctl-<uid>` 发
-  `{"t":"voice_text","text":"红果搜赵传"}`；结果看 `~/.xsession-errors` 的
-  `[voice] 命中声明：{...}` 与 `[tv] 启动原生应用: <cmd> ...`
+  `{"t":"voice_text","text":"红果搜赵传"}`；结果看桌面日志 `$TRIM_PKGVAR/runtime/logs/desktop.log`
+  （宿主 `$TRIM_PKGVAR` 常见 `/vol1/@appdata/fnos-desktop`）中的 `[voice] 命中声明：{...}` 与
+  `[tv] 启动原生应用: <cmd> ...`，或看 `$TRIM_PKGVAR/panel.log`。
 
 ## 7. 内嵌网页应用（`url` 形态）的钩子
 
@@ -264,8 +299,6 @@ https://<fnid>.fnos.net/app/<appname>/api/remote/...
   `admin`（登录且非转发）/ `local`（只收可信本机）。代码里 `panel_routes.Handler._route_gate`
   只做「有没有登记」（没登记 404），真正的认证在 `do_GET` / `do_POST`：`_auth_ok`（会话 cookie）
   或 `_local_api_ok`（只对 `session_or_local` / `local` 类开放，最终收在 `local_auth.trusted_local()`）。
-  `Handler` 只保留鉴权/CSRF/解析与路由分发，具体接口处理按域在 `panel_routes_{system,media,ai,tv}.py`
-  的 mixin 里（经 `GET_ROUTES` / `POST_ROUTES` / `POST_RAW_ROUTES` 映射）。
 - **磁贴接口 `/api/tv-apps` 是 `session`**：`GET`/`POST` 都必须带 `fdpwd` cookie。
   `scripts/tv_tile.py` 因此要 `--password <面板密码>`（走 /login 换 cookie）或
   `--cookie "fdpwd=..."`；不带登录态就是 401。
@@ -283,24 +316,26 @@ https://<fnid>.fnos.net/app/<appname>/api/remote/...
 X-FNTV-Local: <token>
 ```
 
-- 唯一权威位置：`/var/lib/fnos-tv/shared/local.token`（0640，属主面板账号 `fnos-desktop`；
+- 唯一权威位置（桌面运行时/包用户 namespace 内）：`/var/lib/fnos-tv/shared/local.token`（0640，属主 `fnos-desktop`；
+  宿主实际在 `$TRIM_PKGVAR/runtime/var/lib/fnos-tv/shared/local.token`，常见 `/vol1/@appdata/fnos-desktop/runtime/var/lib/fnos-tv/shared/local.token`；
   属组由 `local_auth._shared_gid()` 决定：桌面用户在 `AppUsers` 组里就用 `AppUsers`，
   否则退回**桌面用户的主组**——fnOS 真机上是 `Users`）。
 - 判定收在 `local_auth.trusted_local()` 一处：对端回环 + Host 回环 + 没有任何 `X-Forwarded-*`
   + 口令正确，四条全成立才放行。
-- **读不到就是 401**，不是 403。排查顺序：`ls -l /var/lib/fnos-tv/shared/local.token` 看属主/属组；
-  `id <桌面用户>` 对比主组；`sudo -u <桌面用户> cat /var/lib/fnos-tv/shared/local.token` 实测能否读到。
-  属组对不上时只有面板自己能读，桌面侧的本机调用会全部 401（这是真机踩过的坑）。
+- **读不到就是 401**，不是 403。排查顺序：用包用户身份检查运行时内 `/var/lib/fnos-tv/shared/local.token`
+  的属主/属组（宿主看 runtime 目录），不要写死 root 的 `/home/<user>`；属组对不上时只有面板自己能读，
+  桌面侧的本机调用会全部 401（这是真机踩过的坑）。
 
 统一网关会把 `/app/<appname>` 前缀**原样**送到应用（trim_http_cgi 只剥 Host 不剥 Path），所以：
-启动时读前缀（桌面面板用 `FNOS_TV_PATH_PREFIX`，路由前剥掉）、HTML 里把前缀注入给前端
-（否则页面内相对请求全 404）。
+启动时读前缀（桌面面板用 `FNOS_TV_PATH_PREFIX`，第三方 webconfig 用 `APP_PATH_PREFIX`/配置前缀，
+路由前剥掉）、HTML 里把前缀注入给前端（否则页面内相对请求全 404）。
 
-入口注册有两种形态，别混：
-- **桌面面板自己**（18620）自 2.7.76 起是「裸端口 + 明文 http」：`cmd/gateway_fix.sh` 把
-  `gateway_socket` / `gateway_prefix` 清空，只写 `url = http://${host}:18620/`；
-- **第三方应用要外网**仍按 `references/fpk-contracts.md` §8 登记成 socket 网关式：
-  Unix socket `<APPDEST>/app.sock`（0666）与 TCP `service_port` 同时提供同一套路由。
+入口注册在当前包用户架构下统一走 `ui/config` 声明，应用中心读取后自动写入内部表：
+- **桌面面板自己**（18620）：`app/ui/config` 声明 `gatewaySocket`/`gatewayPrefix`，本地 TCP 端口仍监听；
+  不再运行 `cmd/gateway_fix.sh`，也不再直写数据库；
+- **第三方应用要外网**按 `references/fpk-contracts.md` §6：`ui/config` 声明 socket 网关式，
+  Unix socket `<APPDEST>/app.sock`（建议 0600）与 TCP `service_port` 同时提供同一套路由。
+  不要 `psql` 改 `appcenter`/`trim_sac`，不要 root 重启平台网关。
 
 ### 8.3 错误语义（手机端据此提示，不要吞成 500）
 
@@ -344,7 +379,8 @@ X-FNTV-Local: <token>
 管理面板「基础与桌面 → 显示模式」：当前档位、自动会选哪档、本机所有可选档位，
 可锁定某一档或选「不调整（保持当前）」，保存即立即生效。
 
-- 配置落盘：`/usr/local/share/fnos-tv/display.json`（0644，`{"mode": "auto"}`）；
+- 配置落盘（桌面运行时内）：`/usr/local/share/fnos-tv/display.json`（0644，`{"mode": "auto"}`；
+  宿主实际在 `$TRIM_PKGVAR/runtime/share/fnos-tv/display.json`）；
   启动器启动时、3 秒后复查、退出应用回桌面时各读一次。
 - 环境变量 `FNOS_TV_DISPLAY_MODE`：`auto` / `max`（=16:9 里最大）/ `off` / `3840x2160@60` / `1920x1080`。
   **优先级低于面板存的配置**；老开关 `FNOS_TV_DESKTOP_4K=1` 等价 `max`。
@@ -378,20 +414,27 @@ fnOS 默认 `Xft.dpi=144` → `QScreen.devicePixelRatio()=1.5`。同一块 4K �
 ### 9.5 性能参考（真机 27" 4K60，EDID T270LG）
 
 全屏 QWidget 连续重绘：1080p ≈164fps，4K ≈52fps（逻辑 2560×1440，物理 3840×2160）。
-真实首页还叠着图片、阴影与 picom 合成，帧率会更低。结论：4K60 能用但有压力，
+真实首页还叠着图片与阴影，帧率会更低。结论：4K60 能用但有压力，
 不要在全屏 widget 上做每帧全量重绘（`repaint()` 整窗），用局部 `update(rect)`。
 
 ## 10. 关键源码位置（排查时直接看）
 
-| 主题 | 文件（`/usr/local/apps/@appcenter/fnos-desktop/server/`，源码在仓库 `app/server/`） |
+下表的桌面运行时路径是**包用户运行环境内**的视图；源码在仓库 `app/` 或 `app/server/`。
+宿主真实安装目录以 `TRIM_APPDEST` 为准（常见 `/vol1/@appcenter/fnos-desktop` 或稳定入口 `/var/apps/fnos-desktop/target`）。
+
+| 主题 | 文件（源码在仓库 `app/`，运行时通过 `$TRIM_APPDEST` 或 bwrap 映射访问） |
 |------|------|
-| 启动器/键处理/拉起原生/收尸 | `fnos-tv-launcher.py`（单文件内 `MainWindow` 由 8 个 Mixin 组成，方法仍经 MRO 挂在 `MainWindow` 上：`HomeMixin`/`InputMixin`/`NativeAppMixin`/`ScreenVolumeMixin`/`WebRuntimeMixin`/`VoiceControlMixin`/`SessionLoginMixin`/`RepaintConfMixin`，见 `docs/launcher-modules.md`；`open_app`、`_launch_native`、`_native_finished`、`_ctl_apply` 仍按原名可查） |
+| 包用户守护/生命周期 | `app/server/fnos_tv_bundle.py`（`start/stop/status`、`cage`/`Xwayland`、`bwrap`、最小 `systemctl` shim） |
+| 启动器/键处理/拉起原生/收尸 | `fnos-tv-launcher.py`（`open_app`、`_launch_native`、`_native_finished`、`_ctl_apply`） |
 | 遥控代理与 xdotool 链路 | `tv_remote_agent.py` |
-| 语音键 / 音量全局抓取 | `tv_remote_keys.py`、`tv_volume.py` |
-| 面板 HTTP / 接口路由 / 页面 | `panel.py`、`panel_routes.py`、`panel_routes_{system,media,ai,tv}.py`（`/api/tv-apps` 等）、`panel_static.py` |
-| 会话服务统一入口 | `fnos_tv_svc.py`；单元模板 `app/packaging/fntv-*.service` |
-| 接口权限表 / 端口 / 应用清单 / 路径 | `app/lib/fntv_contracts/api.py`、`ports.py`、`apps.py`、`paths.py`（装机在 `/usr/local/bin/fntv_contracts/`） |
+| 语音键 / 音量全局抓取 | `tv_remote_keys.py`、`tv_volume.py`（唯一音量实现） |
+| 公共音量 OSD / 语音浮层 | `tv_volume_osd.py`（四端统一音量卡片）、`app/bin/fnos-voice-overlay`（Wayland ARGB 语音胶囊）、`live_native.py` 的 `video_host` 分层与 `_down_keys` 按键去重 |
+| 面板 HTTP / 接口路由 / 页面 | `panel.py`、`panel_routes.py`（`/api/tv-apps` 等）、`panel_static.py` |
+| 会话服务定义 | `fnos_tv_svc.py`；bwrap 运行时生成最小 `systemctl` shim 管理内部单元 |
+| 接口权限表 / 端口 / 应用清单 / 路径 / 依赖 | `app/lib/fntv_contracts/api.py`、`ports.py`、`apps.py`、`paths.py`、`deps.py`、`legacy_apt.py` |
+| 依赖自检 | `app/server/panel_deps.py`（支持 `vendor`/`bundle`/`sys-py`，修复提示是重装应用包） |
 | 网页注入 | `tv_inject.js`、`tv_native.js`、`tv_player_remote.js` |
 | 显示选档 / display.json | `tv_display.py`（`pick_display_mode`、`decide`、`playback_fallback`） |
-| 会话脚本 | `/usr/local/bin/fnos-tv-session`（panel.py 生成） |
-| 桌面入口配置 | `/usr/local/apps/@appcenter/fnos-desktop/ui/config` |
+| 会话脚本 | `$TRIM_PKGVAR/runtime/bin/fnos-tv-session`（bwrap 内映射 `/usr/local/bin/fnos-tv-session`，由 bundle 生成） |
+| 桌面入口配置 | `$TRIM_APPDEST/ui/config` |
+| 日志（宿主） | `$TRIM_PKGVAR/panel.log`、`$TRIM_PKGVAR/install.log`、`$TRIM_PKGVAR/runtime/logs/desktop.log`、`$TRIM_PKGVAR/runtime/logs/` |

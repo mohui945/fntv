@@ -24,10 +24,9 @@ print("   JSON 合法")
 PY
 for f in cmd/main cmd/install_init cmd/install_callback cmd/upgrade_init \
          cmd/upgrade_callback cmd/uninstall_init cmd/uninstall_callback \
-         cmd/config_init cmd/config_callback cmd/scrub_appcenter_pwd.sh cmd/gateway_fix.sh; do
+         cmd/config_init cmd/config_callback; do
     bash -n "$ROOT/$f" || { echo "语法错误: $f"; exit 1; }
 done
-"${PY:-python3}" "$ROOT/tools/bundle_debs_manifest.py" --check || { echo "离线 deb 清单校验失败"; exit 1; }
 python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server"/panel_*.py \
     "$ROOT/app/server/hw_driver.py" \
@@ -61,6 +60,7 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/vaapi_gpu.py" \
     "$ROOT/app/server/native_player.py" \
     "$ROOT/app/server/tv_volume.py" \
+    "$ROOT/app/server/tv_volume_osd.py" \
     "$ROOT/app/server/ai_bridge.py" \
     "$ROOT/app/server/local_auth.py" \
     "$ROOT/app/server/voice_ai.py" \
@@ -96,11 +96,11 @@ with open(path, "w", encoding="utf-8") as fh:
     fh.write("# 由 tools/build_fpk.sh 从 app/lib/fntv_contracts/ports.py 生成，勿手改\n")
     fh.write("FNTV_PANEL_PORT=%d\n" % ports.PANEL)
 assert os.path.isfile(path)
-from fntv_contracts import deps as C_DEPS
+from fntv_contracts import legacy_apt as C_LEGACY
 purge_path = os.path.join(root, "cmd", "fntv-purge-pkgs.txt")
 with open(purge_path, "w", encoding="utf-8") as fh:
-    fh.write("# 由 tools/build_fpk.sh 从 app/lib/fntv_contracts/deps.py 的 PURGE_FALLBACK_PKGS 生成，勿手改\n")
-    for pkg in C_DEPS.PURGE_FALLBACK_PKGS:
+    fh.write("# 由 tools/build_fpk.sh 从 app/lib/fntv_contracts/legacy_apt.py 的 PURGE_FALLBACK_PKGS 生成，勿手改\n")
+    for pkg in C_LEGACY.PURGE_FALLBACK_PKGS:
         fh.write(pkg + "\n")
 assert os.path.isfile(purge_path)
 PYGEN
@@ -112,6 +112,8 @@ rm -rf "$BUILD/$APPNAME/.git" "$BUILD/$APPNAME/test" "$BUILD/$APPNAME/tests" \
        "$BUILD/$APPNAME"/app/server/__pycache__ "$BUILD/$APPNAME"/app/www/album/__pycache__
 # Vosk 66MB 模型与 26MB libvosk.so 不再随包：安装完成后由面板后台下载到
 # fnos-tv-voice（升级不重铺）。这里显式删，防止本地残留文件把包又撑大。
+rm -rf "$BUILD/$APPNAME/app/vendor"
+python3 "$ROOT/tools/prepare_vendor.py" "$BUILD/$APPNAME/app/vendor" || { echo "vendor 运行时依赖打包失败"; exit 1; }
 rm -rf "$BUILD/$APPNAME/app/server/voice-assets/vosk-model-small-cn-0.22" \
        "$BUILD/$APPNAME/app/server/voice-assets/voice-py/vosk"
 find "$BUILD/$APPNAME" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
@@ -169,6 +171,11 @@ PY
 
 find "$BUILD/$APPNAME" -type d -exec chmod 755 {} +
 find "$BUILD/$APPNAME" -type f -exec chmod 644 {} +
+chmod 755 "$BUILD/$APPNAME"/app/bin/* 2>/dev/null || true
+chmod 755 "$BUILD/$APPNAME"/app/vendor/bin/* 2>/dev/null || true
+chmod 755 "$BUILD/$APPNAME"/app/vendor/qt6/libexec/QtWebEngineProcess 2>/dev/null || true
+chmod 755 "$BUILD/$APPNAME"/app/vendor/libexec/pulseaudio 2>/dev/null || true
+chmod 755 "$BUILD/$APPNAME"/app/vendor/pulse/modules/*.so 2>/dev/null || true
 for _f in "$BUILD/$APPNAME"/cmd/*; do
     [ -f "$_f" ] || continue
     case "$_f" in
@@ -238,6 +245,7 @@ with tarfile.open(fpk, "r:gz") as tf:
                  # 音量唯一实现：漏了不会报错，只会表现为「音量键又失灵」，
                  # 而那正是这次要根治的东西 —— 所以必须进必检清单。
                  "server/tv_volume.py",
+                 "server/tv_volume_osd.py",
                  "server/guangya_proxy.py", "server/fnos_login.py",
                  # 会话模块只有 server 下一份（www/album 的副本已删）
                  "server/album_client.py", "server/cdp_cookies.py",
@@ -264,29 +272,17 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "native/music-tv/ui/lrc.py",
                  "native/music-tv/ui/lyricview.py",
                  "native/music-tv/ui/pages/player.py",
-                 # 特权分离：helper 与单元模板必须随包进去，漏了装完面板
-                 # 只会退化成「以旧方式运行」，不会报错，所以放进必检清单。
-                 "privileged/fntv",
+                 # 包用户模式必需文件
                  "server/panel_ops.py",
-                 "packaging/fnos-desktop-panel.service",
-                 "packaging/fnos-tv-monitor.service",
-                 "packaging/fnos-tv-monitor.timer",
-                 "packaging/fntv-install.service",
-                 "packaging/fntv-hw@.service",
-                 "packaging/fntv-desktop@.service",
-                 "packaging/fntv-autostart@.service",
-                 "packaging/fntv-desktop-apply.service",
-                # 网关路由重注册的固定单元：helper rekick 动词直接 start 它，
-                # 漏了这个动词会静默失败（2.7.94 起不再 systemd-run 拼 shell 串）。
-                "packaging/fntv-gwfix.service",
-                 # 特权 helper 已是独立 root 守护（fntv-privd），不再走 sudoers；
-                 # 少了单元文件装出来就只剩一个 CLI，运维才发现，故必检。
-                 "packaging/fntv-privd.service",
-                 "packaging/fntv-session.target",
-                 "packaging/fntv-side@.service",
-                 "packaging/fntv-voice@.service",
-                 "packaging/fntv-remote.service",
+                 "server/fnos_tv_bundle.py",
+                 "bin/fnos-tv-plugin",
+                 "bin/fnos-tv-voice-register",
                  "server/fnos_tv_svc.py",
+                 "vendor/bin/cage",
+                 "vendor/bin/Xwayland",
+                 "vendor/bin/bwrap",
+                 "vendor/lib/libQt6WebEngineCore.so.6",
+                 "vendor/python/PyQt6/QtWidgets.abi3.so",
                  "lib/fntv_contracts/ports.py",
                  "lib/fntv_contracts/api.py",
                  "lib/fntv_contracts/apps.py",

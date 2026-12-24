@@ -1,1 +1,8 @@
-{}
+{
+  "usr-local-linker": {
+    "bin": [
+      "bin/fnos-tv-plugin",
+      "bin/fnos-tv-voice-register"
+    ]
+  }
+}

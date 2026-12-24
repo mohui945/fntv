@@ -393,3 +393,30 @@ def test_bug8_cache_eviction(album_env, monkeypatch):
         assert total <= 20, "缓存未限额：%s" % files
     finally:
         srv.shutdown()
+
+# ---------------------------------------------------------------- 包用户模式回调
+
+def test_package_mode_validate_allows_bundle_user(panel_env, monkeypatch):
+    """包用户 uid 在系统号段（<1000），但它是应用自己的沙箱账号。
+
+    2026-12-21 真机升级 2.7.144 失败：install_callback 在 PACKAGE_MODE 下把
+    user 归一成 fnos-desktop 后，又被「uid<1000 视为系统账号」拒绝，
+    validate 返回错误，应用中心报 APP_UPDATE_FAILED_INSTALL_CALLBACK_SCRIPT_EXCEPTION。
+    """
+    class _Pw:
+        pw_name = "fnos-desktop"
+        pw_uid = 947
+        pw_gid = 901
+        pw_dir = "/nonexistent"
+
+    monkeypatch.setattr(panel, "PACKAGE_MODE", True)
+    monkeypatch.setattr(panel, "BUNDLE_USER", "fnos-desktop")
+    monkeypatch.setattr(panel.pwd, "getpwnam", lambda name: _Pw())
+    conf, err = panel.validate({"user": "mohui945"})
+    assert err is None, err
+    assert conf["user"] == "fnos-desktop"
+
+    # 非包用户时仍然拒绝系统账号
+    monkeypatch.setattr(panel, "PACKAGE_MODE", False)
+    conf, err = panel.validate({"user": "fnos-desktop"})
+    assert conf is None and "系统账号" in err

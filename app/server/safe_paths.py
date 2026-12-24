@@ -61,13 +61,24 @@ def _components(path):
     return out
 
 
-def _open_component(parent_fd, name, path):
+def _open_component(parent_fd, name, path, allow_path=False):
+    flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
     try:
-        return os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
-                       dir_fd=parent_fd)
+        return os.open(name, flags, dir_fd=parent_fd)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise UnsafePath(path, "是符号链接或不是目录") from None
+        # fnOS 卷根 /vol1 是 000（只允许按路径穿越，不允许列目录）；
+        # 包用户模式下面板只读写卷内自己的目录。祖先目录读不开时改用
+        # O_PATH 拿目录 fd（openat 仍可继续向下查找），避免误判 ENOSYS/EACCES。
+        if allow_path and exc.errno in (errno.EACCES, errno.EPERM):
+            try:
+                return os.open(name, os.O_PATH | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                               dir_fd=parent_fd)
+            except OSError as exc2:
+                if exc2.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise UnsafePath(path, "是符号链接或不是目录") from None
+                raise
         raise
 
 
@@ -90,13 +101,14 @@ def open_dir(path, create=False, mode=0o755, uid=None, gid=None,
         for idx, (name, full) in enumerate(comps):
             created = False
             try:
-                child = _open_component(fd, name, full)
+                child = _open_component(fd, name, full, allow_path=idx < len(comps) - 1)
             except FileNotFoundError:
                 if not create:
                     raise
                 os.mkdir(name, mode, dir_fd=fd)
                 created = True
-                child = _open_component(fd, name, full)
+                child = _open_component(fd, name, full,
+                                        allow_path=idx < len(comps) - 1)
             last = idx == len(comps) - 1
             if created or (fix_existing and (last or fix_ancestors)):
                 _fix_fd(child, full, uid, gid, mode if created else None, log)
@@ -112,8 +124,21 @@ def _fix_fd(fd, path, uid, gid, mode, log):
     if uid is not None:
         try:
             st = os.fstat(fd)
-            if st.st_uid != uid or (gid is not None and st.st_gid != gid):
-                os.fchown(fd, uid, gid if gid is not None else -1)
+            need_uid = st.st_uid != uid
+            need_gid = gid is not None and st.st_gid != gid
+            if need_uid or need_gid:
+                if not need_uid and os.geteuid() == uid:
+                    # 包用户模式下进程本身就是目标用户，新建/已有目录的属主
+                    # 已经正确；bwrap 的 user namespace 只映射主 gid，目标 gid
+                    # （如实机 AppUsers=901）在命名空间内不可表达，fchown(-1, gid)
+                    # 会返回 EINVAL。属组改不了不影响本人读写，安静跳过即可。
+                    try:
+                        os.fchown(fd, -1, gid)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EINVAL, errno.EPERM):
+                            raise
+                else:
+                    os.fchown(fd, uid, gid if gid is not None else -1)
         except OSError as exc:
             if log:
                 log("修正目录属主失败 %s：%s" % (path, exc))
@@ -162,7 +187,21 @@ def write_file(path, data, mode=0o600, uid=None, gid=None,
                 fh.flush()
                 os.fsync(fh.fileno())
                 if uid is not None:
-                    os.fchown(fh.fileno(), uid, gid if gid is not None else -1)
+                    st = os.fstat(fh.fileno())
+                    need_uid = st.st_uid != uid
+                    need_gid = gid is not None and st.st_gid != gid
+                    if need_uid or need_gid:
+                        if not need_uid and os.geteuid() == uid:
+                            # 同 _fix_fd：bwrap 里目标属组可能未映射（EINVAL），
+                            # 新建文件属主已是目标用户，属组不改也能安全读写。
+                            try:
+                                os.fchown(fh.fileno(), -1, gid)
+                            except OSError as exc:
+                                if exc.errno not in (errno.EINVAL, errno.EPERM):
+                                    raise
+                        else:
+                            os.fchown(fh.fileno(), uid,
+                                      gid if gid is not None else -1)
                 os.fchmod(fh.fileno(), mode)
         except BaseException:
             try:

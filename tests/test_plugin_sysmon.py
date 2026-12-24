@@ -118,3 +118,34 @@ def test_cpu_percent_needs_two_samples():
     assert mod._cpu_percent() is None
     time.sleep(0.3)          # jiffies 走了一小段才有区间可算
     assert mod._cpu_percent() is not None
+
+
+def test_intel_gpu_uses_rc6_delta():
+    """Intel i915 没有 gpu_busy_percent：用 RC6 驻留差值算忙时占比。"""
+    import tempfile
+    mod = _load()
+    mod._state["intel_prev"] = {}
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "rc6_residency_ms")
+        with open(p, "w") as fh:
+            fh.write("1000\n")
+        # 首拍无基准：必须 None，不能直接写 0
+        assert mod._intel_gpu_percent([p], now=10.0) is None
+        with open(p, "w") as fh:
+            fh.write("2500\n")        # 2 秒里 RC6 只涨 1500ms -> 忙 25%
+        v = mod._intel_gpu_percent([p], now=12.0)
+        assert v is not None and abs(v - 25.0) < 0.01
+        # 计数器重置（变小）不能算出负数或离谱值
+        with open(p, "w") as fh:
+            fh.write("100\n")
+        assert mod._intel_gpu_percent([p], now=14.0) is None
+
+
+def test_gpu_falls_back_to_intel_when_no_amd(monkeypatch):
+    """AMD 接口不存在时要走 Intel，而不是直接返回 —。"""
+    mod = _load()
+    real_glob = mod.glob.glob
+    monkeypatch.setattr(mod.glob, "glob", lambda pat: []
+                        if "gpu_busy_percent" in pat else real_glob(pat))
+    mod._intel_gpu_percent = lambda: 42.0
+    assert mod._gpu_percent() == 42.0

@@ -176,3 +176,56 @@ def test_version_gt_basic():
     assert not P.version_gt("1.0.4", "1.0.4")
     assert not P.version_gt("1.0.3", "1.0.4")
     assert not P.version_gt("", "0.0.1")
+
+
+def test_serve_bootstrap_registers_builtin_plugins(tmp_path, monkeypatch):
+    """serve 启动自愈：包用户升级没跑旧安装步骤，也要把随包插件补进注册表。"""
+    import importlib
+    os.environ["FNOS_TV_PLUGIN_DATA"] = str(tmp_path / "plugin-data")
+    monkeypatch.setattr(P, "PLUGIN_DATA", str(tmp_path / "plugin-data"))
+    monkeypatch.setattr(P, "PLUGINS_ROOT", str(tmp_path / "plugin-data" / "plugins"))
+    monkeypatch.setattr(P, "REGISTRY", str(tmp_path / "plugin-data" / "plugins.json"))
+    monkeypatch.setattr(P, "LEGACY_ROOT", str(tmp_path / "legacy"))
+    monkeypatch.setattr(P, "LEGACY_REGISTRY", str(tmp_path / "legacy.json"))
+
+    import panel
+    monkeypatch.setattr(panel, "tv_plugin", P)
+    monkeypatch.setattr(panel, "builtin_plugins_dir", lambda: EXAMPLES)
+    monkeypatch.setattr(panel, "log", lambda *a, **k: None)
+    conf = tmp_path / "tv_apps.json"
+    conf.write_text('{"schema":2,"slim_migrated":true,"home":[],"apps":[]}',
+                    encoding="utf-8")
+    monkeypatch.setattr(panel, "TV_APPS_CONF", str(conf))
+    monkeypatch.setattr(panel, "sync_tv_conf_mirror", lambda *a, **k: None)
+
+    panel.bootstrap_serve_state()
+    reg = P.load_registry()
+    assert sorted(reg["plugins"].keys()) == sorted(BUILTIN)
+    assert all(not e["enabled"] for e in reg["plugins"].values())
+
+    # 再启动一次必须幂等，不重置用户的启用开关
+    P.set_enabled("weather", True)
+    panel.bootstrap_serve_state()
+    reg2 = P.load_registry()
+    assert reg2["plugins"]["weather"]["enabled"] is True
+    assert sorted(reg2["plugins"].keys()) == sorted(BUILTIN)
+
+
+def test_serve_bootstrap_repairs_lost_default_positions(tmp_path, monkeypatch):
+    import panel
+    monkeypatch.setattr(panel, "log", lambda *a, **k: None)
+    monkeypatch.setattr(panel, "sync_tv_conf_mirror", lambda *a, **k: None)
+    conf = tmp_path / "tv_apps.json"
+    apps = panel.default_tv_app_entries()
+    for a in apps:
+        a.pop("pos", None)               # 历史 bug 保存后丢失的清单
+    conf.write_text(__import__("json").dumps(
+        {"schema": 2, "slim_migrated": True, "home":
+         ["影视TV", "直播", "相册", "音乐TV"], "apps": apps},
+        ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(panel, "TV_APPS_CONF", str(conf))
+    panel.bootstrap_serve_state()
+    after = __import__("json").loads(conf.read_text(encoding="utf-8"))
+    pos = {a["name"]: a.get("pos") for a in after["apps"]}
+    for name in panel.DEFAULT_TV_APP_POS:
+        assert pos[name] == panel.DEFAULT_TV_APP_POS[name]

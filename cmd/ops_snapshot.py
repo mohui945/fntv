@@ -4,7 +4,7 @@
 
 为什么独立：应用中心升级时 `cmd/upgrade_init` 由新包执行，但磁盘上仍是旧版
 应用代码。旧版未必有 snapshot 子命令，所以快照必须随新包的 cmd/ 一起进来，
-用标准库 + psql 自己完成采集。
+只用 Python 标准库完成采集（不访问平台内部数据库）。
 
 产物放在 /var/lib/fnos-desktop/rollback/<旧版本>/（root 0700），保留最近 2 份：
   snapshot.json     版本、时间、文件清单与校验值
@@ -12,7 +12,7 @@
   config/*           desktop.conf / tv_apps.json 等配置副本（0600）
   units/{system,user}/*  systemd 单元副本
   binaries.json     /usr/local/bin/fnos-* 的关键文件哈希
-  entry_rows.json   应用中心两个入口表的只读快照
+  entry_rows.json   统一网关本地配置/socket 状态（不读取平台内部库）
 并复制一份自包含的 rollback_restore.py 到 rollback 根目录，旧包装回后仍可恢复。
 """
 import argparse
@@ -35,7 +35,6 @@ DEFAULT_VAR = "/usr/local/apps/@appdata/fnos-desktop"
 DEFAULT_DEST = "/usr/local/apps/@appcenter/fnos-desktop"
 DEFAULT_ROOT = "/var/lib/fnos-desktop/rollback"
 MONITOR_MAINT = "/var/lib/fnos-desktop/monitor/maintenance.json"
-DB_PASS_FILE = "/var/lib/fnos-tv/db.pass"
 KEEP_SNAPSHOTS = 2
 
 
@@ -229,50 +228,23 @@ def capture_binaries():
 
 
 def capture_entry_rows():
-    """只读抓取应用中心两个库的入口行；失败只记录错误，不阻断快照。"""
-    sqls = (
-        ("appcenter",
-         "SELECT coalesce(url,'(null)')||' | gw='||coalesce(gateway_socket,'(null)')"
-         "||' | pfx='||coalesce(gateway_prefix,'(null)')"
-         " FROM app_service WHERE service_name='fnos-desktop.Application';"),
-        ("trim_sac",
-         "SELECT coalesce(state,'(null)')||' | '||coalesce(url,'(null)')"
-         "||' | gw='||coalesce(gateway_socket,'(null)')"
-         "||' | pfx='||coalesce(gateway_prefix,'(null)')"
-         " FROM entry WHERE service_name='fnos-desktop.Application';"),
-    )
-    out = {}
-    if not shutil.which("psql"):
-        return {"error": "psql 不存在"}
-    pwd = ""
+    """记录本应用统一网关配置与本地 socket 状态；不访问平台内部数据库。"""
+    dest = os.environ.get("TRIM_APPDEST") or DEFAULT_DEST
+    sock = os.path.join(dest, "app.sock")
+    if not os.path.exists(sock) and os.path.isdir(os.path.join(dest, "target")):
+        sock = os.path.join(dest, "target", "app.sock")
+    cfg = {}
+    cfg_path = os.path.join(dest, "ui", "config")
+    if not os.path.isfile(cfg_path):
+        cfg_path = os.path.join(dest, "target", "ui", "config")
     try:
-        with open(DB_PASS_FILE, encoding="utf-8") as fh:
-            pwd = fh.read(200).strip()
-    except OSError:
+        with open(cfg_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        entry = (data.get(".url") or {}).get("fnos-desktop.Application") or {}
+        cfg = {k: entry.get(k) for k in ("url", "gatewaySocket", "gatewayPrefix")}
+    except (OSError, ValueError):
         pass
-    for db, sql in sqls:
-        try:
-            if pwd:
-                env = dict(os.environ, PGPASSWORD=pwd)
-                r = subprocess.run(
-                    ["psql", "-X", "-q", "-U", "fntv_gw", "-d", db, "-Atc", sql],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, timeout=20, env=env)
-            elif os.geteuid() == 0:
-                cmd = "psql -d %s -X -q -Atc %s" % (db, shlex.quote(sql))
-                r = subprocess.run(
-                    ["su", "-", "postgres", "-c", cmd],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, timeout=20)
-            else:
-                out[db] = {"rc": 1, "text": "无数据库口令且非 root"}
-                continue
-            out[db] = {"rc": r.returncode,
-                       "text": (r.stdout or "").strip()[:2000]}
-        except Exception as exc:                 # noqa: BLE001
-            out[db] = {"rc": 1, "text": repr(exc)[:200]}
-    return out
-
+    return {"config": cfg, "socket": sock, "socket_exists": os.path.exists(sock)}
 
 def _safe_version(ver):
     s = "".join(c if (c.isalnum() or c in "._-") else "_" for c in str(ver or ""))

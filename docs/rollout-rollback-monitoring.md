@@ -1,5 +1,10 @@
 # 灰度、回滚、监控、告警现状与落地方案
 
+> **历史评估记录（2.7.115–2.7.118）**：本文是 2026-12-17 对旧 root/systemd/lightdm 架构的评估与 P0/P1/P2 落地记录。
+> 2.7.144 起已改为包用户模式（`run-as=package`，cage + XWayland），不再安装 `fnos-tv-monitor.timer`、`fntv-privd`，
+> 也不再以 `systemd_ok` / `lightdm_active` 判断桌面。文中相关字段、脚本与 systemd 单元均为历史记录；
+> 当前路径、回滚与验收以 `docs/maintenance-log.md`、`docs/rollback-runbook.md` 和源码为准。
+
 - 评估对象：`fnos-desktop`（源码 `/vol2/1000/fnos-tv-desktop`，分支 `slim`，HEAD `e1ba14d`，版本 **2.7.115**）
 - 评估日期：2026-12-17
 - 范围：fpk 发布与升级、运行态监控、故障告警与回滚；不包含硬件驱动回滚本身的实现细节（仓库已有独立机制）。
@@ -25,7 +30,7 @@
 
 1. **构建与版本**
    - `tools/build_fpk.sh` 负责校验 manifest/cmd/JSON、`bash -n`、Python 语法、离线 deb 清单，再打包 `fnos-desktop.fpk`。
-   - `manifest` 维护 `version` 与 `changelog`；当前开发线为 `2.7.115`。README 区分对外发布线 `v0.0.x` 与内部版本 `2.x`。
+   - `manifest` 维护 `version` 与简洁的用户向 `changelog`；当前版本与维护记录见 `docs/maintenance-log.md`。README 区分对外发布线 `v0.0.x` 与内部版本 `2.x`。
    - 打包优先使用 fnOS 开发证书签名；无证书时才 `--nosign`，并提示“仅限本机安装验证，不要发布”。
 2. **测试与验证**
    - `.github/workflows/tests.yml` 在 push/PR 到 `main` 时运行 `tests/ci/run_unit_tests.sh`，在干净 Python 3.11 容器里跑全量 pytest。

@@ -2,23 +2,27 @@
 """panel_deps: 运行时依赖自检（panel.py CLI `deps` 与 /api/status 的 deps 摘要）。
 
 数据来自 fntv_contracts.deps（依赖台账，只放声明）；这里只做探测：
-- 命令：绝对路径看可执行位，裸名走 shutil.which
-- Python 模块：importlib.util.find_spec（不真正 import，避免触发 Qt/WebEngine 初始化）
-- 随包文件：APPDEST 下的源路径或装机后的部署路径任一存在即可
-- 版本：只有命令行深查（deep=True）才调一次 dpkg-query，/api/status 每 2 秒轮询，
-  绝不能在那里起子进程
+- python：宿主解释器版本
+- vendor：随包 app/vendor 下的文件（可要求可执行；一组内要求全部存在）
+- bundle：随包 app 资源（APPDEST 源路径或装机后的部署副本任一存在）
+- sys-py：宿主可选 Python 模块（importlib.util.find_spec，不真正 import）
+- system：宿主文件（只记录）
+
+当前为包用户架构（2.7.144+）：应用不跑 apt，运行依赖随包。
 """
 import importlib.util
 import json
 import os
-import shutil
-import subprocess
 import sys
 
 __all__ = ["deps_report", "deps_summary", "cmd_deps"]
 
+_KINDS = {"python", "vendor", "bundle", "sys-py", "system"}
+
 
 def _probe_bin(cands, which=None, exists=None, access=None):
+    """旧版普通命令探测；保留给单测/兼容调用，不再被当前台账条目使用。"""
+    import shutil
     which = which or shutil.which
     exists = exists or os.path.exists
     access = access or os.access
@@ -49,6 +53,49 @@ def _probe_bundle(path, deploy=""):
     return None
 
 
+def _vendor_roots():
+    roots = []
+    env_vendor = (os.environ.get("FNOS_TV_VENDOR") or "").strip()
+    if env_vendor:
+        roots.append(env_vendor)
+    appdest = (getattr(_P, "APPDEST", "") or
+               os.environ.get("TRIM_APPDEST") or "").strip()
+    if appdest:
+        cand = os.path.join(appdest, "vendor")
+        if cand not in roots:
+            roots.append(cand)
+    return roots
+
+
+def _vendor_rel(rel):
+    rel = str(rel or "").lstrip("/")
+    if rel == "vendor":
+        return ""
+    if rel.startswith("vendor/"):
+        return rel[len("vendor/"):]
+    return rel
+
+
+def _probe_vendor(paths, executable=False, exists=None, access=None):
+    exists = exists or os.path.exists
+    access = access or os.access
+    rels = list(paths or ())
+    if not rels:
+        return None
+    for root in _vendor_roots():
+        found = []
+        ok = True
+        for rel in rels:
+            full = os.path.join(root, _vendor_rel(rel))
+            if not exists(full) or (executable and not access(full, os.X_OK)):
+                ok = False
+                break
+            found.append(full)
+        if ok:
+            return found[0] if len(found) == 1 else root
+    return None
+
+
 def _probe_system(path):
     if path and os.path.exists(path):
         try:
@@ -58,34 +105,13 @@ def _probe_system(path):
     return None
 
 
-def _apt_versions(pkgs):
-    """一次 dpkg-query 拿全部 apt 包版本；没装/查询失败返回空 dict。"""
-    pkgs = sorted({p for p in pkgs if p})
-    if not pkgs:
-        return {}
-    try:
-        out = subprocess.run(
-            ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Status}\n"] + pkgs,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=5,
-        ).stdout or ""
-    except Exception:
-        return {}
-    res = {}
-    for line in out.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 3 and parts[2].endswith(" installed"):
-            res[parts[0]] = parts[1]
-    return res
-
-
 def deps_report(deep=False, which=None, exists=None, access=None):
-    """按台账逐项探测，返回结构化报告。纯只读，不改任何东西。"""
+    """按台账逐项探测，返回结构化报告。纯只读，不改任何东西。
+
+    `deep` 为兼容旧调用保留；当前不再查询 dpkg 版本基线（包用户模式不依赖 apt）。
+    """
     from fntv_contracts import deps as C_DEPS
 
-    pkgs = [d.get("pkg") for d in C_DEPS.DEPS]
-    pkgs += list((getattr(C_DEPS, "BASELINE_PKGS", {}) or {}).keys())
-    versions = _apt_versions(pkgs) if deep else {}
     items = []
     for d in C_DEPS.DEPS:
         kind = d.get("kind")
@@ -93,41 +119,42 @@ def deps_report(deep=False, which=None, exists=None, access=None):
         if kind == "python":
             ok = tuple(sys.version_info[:2]) >= tuple(d.get("min", (3, 11)))
             found = "%d.%d" % sys.version_info[:2]
+        elif kind == "vendor":
+            found = _probe_vendor(d.get("paths"), bool(d.get("executable")),
+                                  exists=exists, access=access)
+            ok = bool(found)
+        elif kind == "bundle":
+            found = _probe_bundle(d.get("path"), d.get("deploy"))
+            ok = bool(found)
+        elif kind == "sys-py":
+            ok = _probe_py(d.get("module"))
+            found = d.get("module") if ok else None
+        elif kind == "system":
+            found = _probe_system(d.get("path"))
+            ok = bool(found)
         elif kind == "bin":
-            found = _probe_bin(d.get("bins"), which=which, exists=exists, access=access)
+            found = _probe_bin(d.get("bins"), which=which, exists=exists,
+                               access=access)
             ok = bool(found)
         elif kind == "py":
             ok = _probe_py(d.get("module"))
             found = d.get("module") if ok else None
-        elif kind == "bundle":
-            found = _probe_bundle(d.get("path"), d.get("deploy", ""))
-            ok = bool(found)
-        elif kind == "system":
-            found = _probe_system(d.get("path"))
-            ok = bool(found)
         else:
             ok = False
         items.append({
             "id": d["id"], "name": d["name"], "hard": bool(d.get("hard")),
             "kind": kind, "ok": ok, "found": found,
             "pkg": d.get("pkg") or "", "module": d.get("module") or "",
+            "paths": list(d.get("paths") or ()),
             "baseline": d.get("baseline") or "",
-            "installed": versions.get(d.get("pkg") or "", ""),
+            "installed": "",
             "what": d.get("what") or "",
             "missing": d.get("missing") or "",
             "note": d.get("note") or "",
         })
     missing_hard = [it for it in items if it["hard"] and not it["ok"]]
-    missing_soft = [it for it in items if not it["hard"] and not it["ok"] and it["kind"] != "system"]
-    baseline_items = []
-    if deep:
-        for pkg, expected in sorted((getattr(C_DEPS, "BASELINE_PKGS", {}) or {}).items()):
-            inst = versions.get(pkg, "")
-            baseline_items.append({
-                "pkg": pkg, "expected": expected, "installed": inst,
-                "ok": bool(inst) and inst == expected,
-            })
-    baseline_drift = [x for x in baseline_items if not x["ok"]]
+    missing_soft = [it for it in items
+                    if not it["hard"] and not it["ok"] and it["kind"] != "system"]
     return {
         "ok": not missing_hard,
         "baseline_at": C_DEPS.VERIFIED_AT,
@@ -136,18 +163,11 @@ def deps_report(deep=False, which=None, exists=None, access=None):
         "items": items,
         "missing_hard": missing_hard,
         "missing_soft": missing_soft,
-        "baseline_versions": {
-            "checked": bool(deep),
-            "total": len(baseline_items),
-            "ok_count": sum(1 for x in baseline_items if x["ok"]),
-            "drift": baseline_drift,
-            "items": baseline_items,
-        },
     }
 
 
 def deps_summary():
-    """给 /api/status 用的轻量摘要：只做 which/exists/find_spec，不起子进程。"""
+    """给 /api/status 用的轻量摘要：只做版本/存在性/find_spec，不起子进程。"""
     try:
         rep = deps_report(deep=False)
     except Exception as exc:  # 自检本身不能把状态接口带崩
@@ -166,25 +186,31 @@ def _line(it):
         parts.append("→ %s" % it["found"])
     elif it["ok"]:
         parts.append("→ 就绪")
-    if it["installed"]:
-        parts.append("（已装 %s；基线 %s）" % (it["installed"], it["baseline"]))
-    elif it["baseline"]:
+    if it["baseline"]:
         parts.append("（基线 %s）" % it["baseline"])
     line = "  ".join(parts)
     if not it["ok"]:
         line += "\n      后果：%s" % (it["missing"] or "未知")
-        if it["pkg"]:
-            line += "\n      修复：apt-get install -y %s" % it["pkg"]
+        kind = it.get("kind")
+        if kind in ("vendor", "bundle", "vendor"):
+            line += "\n      修复：随包文件缺失，请重新安装当前应用包"
+        elif kind == "python":
+            line += "\n      修复：确认宿主 /usr/bin/python3 可用且版本达标"
+        elif kind in ("sys-py", "py"):
+            line += "\n      说明：宿主可选模块，缺失时按降级路径运行"
+        else:
+            line += "\n      说明：只记录宿主状态，不由本应用安装或修复"
     return "  " + line
 
 
 def cmd_deps(args):
-    rep = deps_report(deep=True)
+    rep = deps_report(deep=False)
     if getattr(args, "json", False):
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
         hard = [it for it in rep["items"] if it["hard"]]
-        soft = [it for it in rep["items"] if not it["hard"] and it["kind"] != "system"]
+        soft = [it for it in rep["items"]
+                if not it["hard"] and it["kind"] != "system"]
         sysd = [it for it in rep["items"] if it["kind"] == "system"]
         print("依赖自检（台账基线 %s，实测于 %s %s）" % (
             rep["baseline_at"], rep["verified_on"], rep["verified_date"]))
@@ -200,17 +226,6 @@ def cmd_deps(args):
                 print(_line(it))
                 if it["note"]:
                     print("      注：%s" % it["note"])
-        bv = rep.get("baseline_versions") or {}
-        if bv.get("checked"):
-            drift = bv.get("drift") or []
-            if drift:
-                print("\n[版本基线] %d/%d 与基线一致，以下 %d 项不同（只提示，不判失败）："
-                      % (bv.get("ok_count", 0), bv.get("total", 0), len(drift)))
-                for d in drift:
-                    print("  ! %s  已装 %s；基线 %s" % (
-                        d["pkg"], d["installed"] or "未装", d["expected"]))
-            else:
-                print("\n[版本基线] %d 个系统包与 laomi 基线一致" % bv.get("total", 0))
         if rep["missing_hard"]:
             print("\n结论：缺少 %d 个硬依赖 → %s" % (
                 len(rep["missing_hard"]), "、".join(i["name"] for i in rep["missing_hard"])))

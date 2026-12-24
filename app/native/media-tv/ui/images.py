@@ -1,20 +1,32 @@
-"""图片加载：内存 + 磁盘缓存，后台线程拉取，主线程回调。"""
+"""图片加载：内存 + 磁盘缓存；后台线程只取字节，Qt 解码一律回 GUI 线程。
+
+与音乐TV同源的死锁修复：后台线程直接 `QImage.loadFromData()` 时，第一次遇到
+某种格式会走 `QImageReader → QFactoryLoader → QObject::moveToThread`，需要往
+GUI 线程投事件并取 GIL；GUI 线程此时也可能正持 GIL 等 Qt 全局插件锁，形成锁序
+倒置，整个影视TV进程冻在加载转圈。现在后台线程只做缓存/网络/ffmpeg 转码，把
+bytes 顶回 GUI 线程后再创建 QImage/QPixmap。
+"""
 from __future__ import annotations
 
+import collections
 import hashlib
 import os
 import threading
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from PyQt6.QtCore import QObject, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QImage, QImageReader, QPixmap
 
 from core import config as cfg
 
 
+# GUI 线程每秒最多解这么多张，首页一屏封面分摊到多个事件循环周期里。
+_DECODE_PER_TICK = 3
+
+
 class ImageStore(QObject):
-    _loaded = pyqtSignal(str)
+    # 载荷 (url, bytes, fetched_from_network)：跨线程只传 bytes，不传 Qt 图片对象。
+    _loaded = pyqtSignal(object)
     # 拉不到图（404/超时/解码失败）时发一次，页面据此把占位改成「暂无海报」，
     # 也避免每次重绘都重新发起同一个必然失败的请求
     failed = pyqtSignal(str)
@@ -30,9 +42,19 @@ class ImageStore(QObject):
         cache_root = os.path.join(cfg.config_dir(), "imgcache")
         os.makedirs(cache_root, exist_ok=True)
         self._cache_dir = cache_root
-        self._loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
+        self._decode_q: collections.deque = collections.deque()
+        self._pump_scheduled = False
         self._failed_urls: set = set()
+        self._loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
         self.failed.connect(self._mark_failed, Qt.ConnectionType.QueuedConnection)
+        self._warm_plugins()
+
+    def _warm_plugins(self):
+        """在 GUI 主线程预载图片格式插件，避免首次解码触发非线程安全的插件加载。"""
+        try:
+            QImageReader.supportedImageFormats()
+        except Exception:
+            pass
 
     # ---- public ----
     def _mark_failed(self, url: str):
@@ -50,11 +72,13 @@ class ImageStore(QObject):
         pm = self._pixmaps.get(url)
         if pm is not None:
             return pm
-        if cb:
-            with self._lock:
+        with self._lock:
+            if cb:
                 self._callbacks.setdefault(url, []).append(cb)
-        if url not in self._pending:
-            self._pending.add(url)
+            fresh = url not in self._pending
+            if fresh:
+                self._pending.add(url)
+        if fresh:
             self._pool.submit(self._fetch, url)
         return None
 
@@ -64,83 +88,97 @@ class ImageStore(QObject):
     def clear_memory(self):
         self._pixmaps.clear()
 
-    # ---- worker ----
+    # ---- worker（只有磁盘/网络，永远不碰 Qt 图片类）----
     def _cache_path(self, url: str) -> str:
         h = hashlib.sha1(url.encode("utf-8")).hexdigest()
         return os.path.join(self._cache_dir, h + ".png")
 
     def _fetch(self, url: str):
-        path = self._cache_path(url)
-        image = QImage()
-        # 1) 本机缓存（已转码格式）
+        data = b""
+        fetched = False
         try:
+            path = self._cache_path(url)
             if os.path.exists(path) and os.path.getsize(path) > 512:
-                image.load(path)
+                with open(path, "rb") as fh:
+                    data = fh.read()
         except OSError:
-            pass
-        # 2) 网络拉取
-        if image.isNull():
             data = b""
+        if not data:
             try:
                 data = self.api.fetch_binary(url)
+                fetched = bool(data)
             except Exception:
                 data = b""
-            if data:
-                image = self._decode(data)
-                if not image.isNull():
-                    try:
-                        image.save(path, "PNG")
-                    except Exception:
-                        pass
-        self._pending.discard(url)
-        if image.isNull():
+        if fetched and data:
+            data = _transcode_if_needed(data)
+        if not data:
             with self._lock:
+                self._pending.discard(url)
                 self._callbacks.pop(url, None)
             self.failed.emit(url)
             return
-        self._loaded.emit(self._encode_key(url, image))
+        # 解码交给 GUI 线程：这里只把 bytes 顶回去
+        self._loaded.emit((url, data, fetched))
 
-    @staticmethod
-    def _decode(data: bytes) -> QImage:
-        """Qt 自带插件不含 webp，用 ffmpeg 转 PNG 兜底。"""
-        image = QImage()
-        image.loadFromData(data)
-        if not image.isNull():
-            return image
-        if not (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
-            return image
-        try:
-            import subprocess
-            proc = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-                 "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"],
-                input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-            if proc.returncode == 0 and proc.stdout:
-                image.loadFromData(proc.stdout)
-        except Exception:
-            pass
-        return image
+    # ---- GUI 线程 ----
+    def _on_loaded(self, payload):
+        self._decode_q.append(payload)
+        if not self._pump_scheduled:
+            self._pump_scheduled = True
+            QTimer.singleShot(0, self._pump)
 
-    def _encode_key(self, url, image) -> str:
-        # 用一次信号携带 key；图片本体放暂存区，避免跨线程传 QImage 的隐晦问题
-        with self._lock:
-            self._ready_images = getattr(self, "_ready_images", {})
-            self._ready_images[url] = image
-        return url
-
-    def _on_loaded(self, url: str):
-        with self._lock:
-            image = getattr(self, "_ready_images", {}).pop(url, None)
-            cbs = self._callbacks.pop(url, [])
-        if image is None or image.isNull():
-            return
-        pm = QPixmap.fromImage(image)
-        self._pixmaps[url] = pm
-        for cb in cbs:
+    def _pump(self):
+        done = 0
+        while self._decode_q and done < _DECODE_PER_TICK:
+            url, data, fetched = self._decode_q.popleft()
+            done += 1
+            image = QImage()
             try:
-                cb(url, pm)
+                image.loadFromData(data)
             except Exception:
-                pass
+                image = QImage()
+            if image.isNull():
+                with self._lock:
+                    self._pending.discard(url)
+                    self._callbacks.pop(url, None)
+                self.failed.emit(url)
+                continue
+            if fetched:
+                try:
+                    image.save(self._cache_path(url), "PNG")
+                except Exception:
+                    pass
+            with self._lock:
+                self._pending.discard(url)
+                cbs = self._callbacks.pop(url, [])
+            pm = QPixmap.fromImage(image)
+            self._pixmaps[url] = pm
+            for cb in cbs:
+                try:
+                    cb(url, pm)
+                except Exception:
+                    pass
+        if self._decode_q:
+            QTimer.singleShot(0, self._pump)
+        else:
+            self._pump_scheduled = False
+
+
+def _transcode_if_needed(data: bytes) -> bytes:
+    """Qt 自带插件不含 webp，用 ffmpeg 转 PNG 兜底（纯字节层，不碰 Qt）。"""
+    if not (len(data) > 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        return data
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+            input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except Exception:
+        pass
+    return data
 
 
 def rounded_pixmap(pm: QPixmap, w: int, h: int, radius: int, mode=None) -> QPixmap:

@@ -75,6 +75,27 @@ CACHE_TTL = 15
 _log = lambda _msg: None          # noqa: E731 —— 由 configure() 换成真正的日志函数
 
 
+def _package_mode():
+    return (os.environ.get("FNOS_TV_PACKAGE_MODE") or "").strip() == "1"
+
+
+def _vendor_dir():
+    vendor = (os.environ.get("FNOS_TV_VENDOR") or "").strip()
+    if vendor and os.path.isdir(vendor):
+        return vendor
+    cand = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "vendor")
+    return cand if os.path.isdir(cand) else ""
+
+
+def _vendor_tool(name):
+    vendor = _vendor_dir()
+    if not vendor:
+        return ""
+    path = os.path.join(vendor, "bin", name)
+    return path if os.path.isfile(path) and os.access(path, os.X_OK) else ""
+
+
 def _default_var_dir():
     """应用数据目录：沿用面板那套 TRIM_* 约定，但必须确认目录属于本应用。"""
     val = (os.environ.get("TRIM_PKGVAR") or "").strip()
@@ -770,12 +791,27 @@ def audio_probe():
         elif re.match(r"^pcmC\d+D\d+c$", name):
             res["capture"] += 1
 
-    for pkg in AUDIO_PKGS + (AUDIO_FIRMWARE_PKG,):
-        ver = _pkg_version(pkg)
-        if ver:
-            res["pkgs"][pkg] = ver
+    if _package_mode():
+        # 包用户模式不依赖宿主 dpkg：aplay/amixer 等工具随 app/vendor 打包，
+        # 系统没装 alsa-utils 不影响桌面音量/播放；只有随包工具也缺了才算坏。
+        bundled = []
+        for tool in ("aplay", "amixer"):
+            if _vendor_tool(tool):
+                bundled.append(tool)
+        if len(bundled) == 2:
+            res["pkgs"]["alsa-utils"] = "随包"
         else:
-            res["missing_pkgs"].append(pkg)
+            res["missing_pkgs"].append("alsa-utils")
+        # UCM 配置/固件只影响部分 Intel SOF/HDMI 平台，缺失不判硬失败。
+        res["pkgs"].setdefault("alsa-ucm-conf", "系统/可选")
+        res["pkgs"].setdefault(AUDIO_FIRMWARE_PKG, "系统/可选")
+    else:
+        for pkg in AUDIO_PKGS + (AUDIO_FIRMWARE_PKG,):
+            ver = _pkg_version(pkg)
+            if ver:
+                res["pkgs"][pkg] = ver
+            else:
+                res["missing_pkgs"].append(pkg)
 
     # alsa-utils 是关键包：缺了它 aplay/amixer 都不在，桌面上的音量控制、
     # 应用里的音频探测全废。固件包缺失只在 SOF 平台（新 Intel）才致命，
@@ -1021,6 +1057,11 @@ def install_video(video=None):
         _log("[驱动] 本地备份回滚未成功（%s），改走重装官方包" % msg)
 
     # ② 重装官方包
+    if _package_mode():
+        # 包用户没有 root、也不允许 apt 改宿主系统；硬解运行库随包提供，
+        # 驱动检测不通过应先升级应用包而不是重装系统包。
+        return False, "随包硬件解码运行库不可用：%s（包用户模式不会修改系统驱动，请升级应用）" % (
+            video.get("reason") or "VAAPI 初始化失败")
     pkg = video.get("pkg") or ""
     if not pkg:
         return False, "没识别出显卡厂商，不知道该装哪个 VAAPI 驱动包（%s）" % (
@@ -1050,6 +1091,9 @@ def install_audio(audio=None):
     """
     audio = audio or audio_probe()
     missing = [p for p in (audio.get("missing_pkgs") or []) if p in AUDIO_PKGS]
+    if missing and _package_mode():
+        return False, "随包音频组件缺失：%s（包用户模式不会修改宿主软件包，请升级应用）" % (
+            "、".join(missing))
     if missing:
         ok, err = _apt_install(" ".join(missing))
         if not ok:

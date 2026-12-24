@@ -9,6 +9,8 @@
 
   GET /api/channels  代理 M3U，返回 JSON 频道列表
   GET /api/config    返回直播源配置摘要
+  GET /api/hls?url=  代理并规范化同站 HLS 清单（根相对地址补成绝对地址）
+  GET /api/hls-segment.ts?url=  代理同站无扩展名分片，满足 FFmpeg 扩展名校验
 
 其它路径 404（含 /、/index.html、/player.html）。这里**不再做静态文件服务**：
 以前 `directory=本文件所在目录` 连 server.py 自己都能被下载走。
@@ -62,13 +64,114 @@ class _NoCrossRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch_text(url, timeout=15):
-    """带同主机跳转限制地拉一段文本。"""
+def fetch_text_and_url(url, timeout=15):
+    """带同主机跳转限制地拉文本，同时返回最终 URL（用于解析相对地址）。"""
     opener = urllib.request.build_opener(_NoCrossRedirect)
     req = urllib.request.Request(url)
     req.add_header("User-Agent", "Mozilla/5.0")
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        return resp.read().decode("utf-8", errors="replace"), resp.geturl()
+
+
+def fetch_text(url, timeout=15):
+    """带同主机跳转限制地拉一段文本。"""
+    return fetch_text_and_url(url, timeout=timeout)[0]
+
+
+def _url_origin(url):
+    """返回 (scheme, hostname, port)，只接受无凭据的 http/https 地址。"""
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return None
+        if p.username is not None or p.password is not None:
+            return None
+        port = p.port or (443 if p.scheme == "https" else 80)
+        return (p.scheme, p.hostname.lower(), port)
+    except ValueError:
+        return None
+
+
+def allowed_hls_origins():
+    """只允许面板直播源所在站点与本地 NAS 兜底地址，避免成为任意 SSRF 代理。"""
+    origins = {_url_origin(NAS_URL)}
+    origins.add(_url_origin(configured_m3u()))
+    origins.discard(None)
+    return origins
+
+
+def local_hls_url(url):
+    """把上游 HLS 清单交给本机后端规范化；仅用于 m3u8 以及同站地址。"""
+    return "http://127.0.0.1:%d/api/hls?url=%s" % (
+        PORT, urllib.parse.quote(str(url), safe=""))
+
+
+def local_segment_url(url):
+    """把 HLS 分片包进本机 `.ts` 路径代理。
+
+    IPTV v5.28 央视频分片地址没有扩展名（`/ysp-cast/media/<hash>`）。新版
+    FFmpeg（8.1）的 HLS demuxer 会按 allowed_segment_extensions 拒绝无扩展名
+    分片，parse_playlist 直接失败；mpv 于是退化成普通 playlist 把当时那几片
+    分段播完就停住，不会继续拉直播清单（真机 2.7.178 复现：播约 35 秒后停在
+    「直播流响应很慢…」）。本机代理路径以 `.ts` 结尾，既满足 FFmpeg 的扩展名
+    校验，也让分片继续走同一台 IPTV 服务。
+    """
+    return "http://127.0.0.1:%d/api/hls-segment.ts?url=%s" % (
+        PORT, urllib.parse.quote(str(url), safe=""))
+
+
+def playback_url(url):
+    """同站 m3u8 交给本机 HLS 规范化入口；其他地址（含非 m3u8）原样返回。"""
+    raw = str(url or "").strip()
+    parsed = urllib.parse.urlsplit(raw)
+    if _url_origin(raw) in allowed_hls_origins() and parsed.path.lower().endswith(".m3u8"):
+        return local_hls_url(raw)
+    return raw
+
+
+def rewrite_hls_playlist(text, base_url):
+    """把清单里的相对/根相对地址补成绝对地址。
+
+    IPTV v5.28 的央视频投屏网关会下发 `/ysp-cast/...` 这种根相对地址；浏览器
+    能解析，但 mpv/FFmpeg 会把它当成宿主机本地路径并报
+    “Refusing to load potentially unsafe URL from a playlist”。这里按清单最终
+    URL 解析后再交给 mpv；嵌套 m3u8 继续走本机接口，大小层级都会被规范化。
+    """
+    def resolve(uri):
+        raw = (uri or "").strip()
+        if not raw:
+            return raw
+        absolute = urllib.parse.urljoin(base_url, raw)
+        parsed = urllib.parse.urlsplit(absolute)
+        if parsed.scheme not in ("http", "https"):
+            return raw
+        if parsed.path.lower().endswith(".m3u8"):
+            return local_hls_url(absolute)
+        return absolute
+
+    def resolve_segment(uri):
+        raw = (uri or "").strip()
+        if not raw:
+            return raw
+        absolute = urllib.parse.urljoin(base_url, raw)
+        parsed = urllib.parse.urlsplit(absolute)
+        if parsed.scheme not in ("http", "https"):
+            return raw
+        if parsed.path.lower().endswith(".m3u8"):
+            return local_hls_url(absolute)
+        return local_segment_url(absolute)
+
+    out = []
+    for line in str(text or "").replace("\r", "").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            out.append("")
+        elif stripped.startswith("#"):
+            out.append(re.sub(r'URI="([^"]*)"',
+                              lambda m: 'URI="%s"' % resolve(m.group(1)), line))
+        else:
+            out.append(resolve_segment(stripped))
+    return "\n".join(out)
 
 
 def configured_m3u():
@@ -183,6 +286,10 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/api/channels":
             self.handle_channels()
+        elif path == "/api/hls":
+            self.handle_hls()
+        elif path == "/api/hls-segment.ts":
+            self.handle_hls_segment()
         elif path == "/api/config":
             self.handle_config()
         elif path in ("/", "/index.html", "/player.html"):
@@ -251,7 +358,109 @@ class TVHandler(http.server.SimpleHTTPRequestHandler):
         if not channels:
             self.send_json(502, {"error": "这个地址里没有解析到频道（不是 M3U？）"})
             return
+        # 保持直播源下发的原始线路：/relay/ 与 /proxy/ 由源站按自身可用性选择。
+        # 曾在这里把 relay 批量改写成 proxy，结果源站的 proxy 分片被上游 CDN
+        # 403 后整条流打不开，原生直播只剩黑屏。
+        # 这里只把同站 m3u8 包一层本机清单规范化入口（/api/hls），实际请求 URL
+        # 与 /relay/、/proxy/ 原样不变；IPTV v5.28 的根相对地址要补成绝对地址
+        # 才能被 mpv 加载。
+        for ch in channels:
+            ch["url"] = playback_url(ch.get("url"))
         self.send_json(200, channels)
+
+    def handle_hls(self):
+        """取回同站上游 HLS 清单并把相对地址改成绝对地址后返回给 mpv。"""
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        target = (query.get("url") or [""])[0].strip()
+        origin = _url_origin(target)
+        if origin is None or origin not in allowed_hls_origins():
+            self.send_json(403, {"error": "只允许规范化面板直播源站点的 HLS 清单"})
+            return
+        if not urllib.parse.urlsplit(target).path.lower().endswith(".m3u8"):
+            self.send_json(403, {"error": "只允许规范化 m3u8 清单"})
+            return
+        try:
+            text, final_url = fetch_text_and_url(target, timeout=15)
+        except urllib.error.HTTPError as exc:
+            # 上游真实状态透传给播放器错误分支：429=反探测限流，403/404=频道源失效。
+            if exc.code == 429:
+                self.send_json(429, {"error": "直播源临时限流，停约 5 秒再试"})
+            elif exc.code in (403, 404):
+                self.send_json(503, {"error": "上游频道源不可用（HTTP %d）" % exc.code})
+            else:
+                self.send_json(502, {"error": "拉取 HLS 清单失败: %s" % exc})
+            return
+        except Exception as exc:
+            self.send_json(502, {"error": "拉取 HLS 清单失败: %s" % exc})
+            return
+        if not text.lstrip("\ufeff \t\r\n").startswith("#EXTM3U"):
+            # IPTV 上游某些失败会以 HTTP 200 + 纯文本/JSON 错误体返回，
+            # 例如央视频反探测：「短时间内连续请求了 N 个不同频道，疑似播放器
+            # 批量探测，已暂停解析；停止探测约 5 秒后自动恢复」，或者某个频道
+            # 的 CDN 403。以前这里一律 502「不是 HLS 清单」，原生直播只能显示
+            # 笼统的连接失败。这里按错误类型返回 429/503，播放器据此提示用户。
+            raw = " ".join(text.strip().split())[:240]
+            if ("短时间内连续请求" in raw or "批量探测" in raw
+                    or "暂停解析" in raw):
+                self.send_json(429, {"error": raw})
+            elif ("请求失败" in raw or "CDN 均不可用" in raw
+                  or "HTTP 403" in raw or "没有此投屏频道" in raw):
+                self.send_json(503, {"error": raw})
+            else:
+                self.send_json(502, {"error": "上游返回的不是 HLS 清单"})
+            return
+        body = rewrite_hls_playlist(text, final_url).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_hls_segment(self):
+        """同站 HLS 分片代理：路径以 .ts 结尾满足 FFmpeg 扩展名校验，内容流式转发。"""
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        target = (query.get("url") or [""])[0].strip()
+        origin = _url_origin(target)
+        if origin is None or origin not in allowed_hls_origins():
+            self.send_json(403, {"error": "只允许代理同站 HLS 分片"})
+            return
+        if urllib.parse.urlsplit(target).path.lower().endswith(".m3u8"):
+            self.send_json(403, {"error": "分片接口不接受 m3u8 清单"})
+            return
+        opener = urllib.request.build_opener(_NoCrossRedirect)
+        req = urllib.request.Request(target)
+        req.add_header("User-Agent", "Mozilla/5.0")
+        try:
+            resp = opener.open(req, timeout=15)
+        except Exception as exc:
+            self.send_json(502, {"error": "拉取 HLS 分片失败: %s" % exc})
+            return
+        try:
+            status = getattr(resp, "status", 200) or 200
+            ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip()
+            if not (ctype.startswith("video/") or ctype.startswith("audio/")
+                    or ctype == "application/octet-stream"):
+                ctype = "video/mp2t"
+            length = resp.headers.get("Content-Length")
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            if length and str(length).isdigit():
+                self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def send_json(self, status, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

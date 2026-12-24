@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -43,6 +44,16 @@ from ui.pages.player import PlayerPage
 from ui.pages.settings import SettingsPage
 from ui.pages.eq import EqPage
 from ui.pages.login import LoginPage
+
+# 2.7.202：音量 OSD 统一实现（/usr/local/bin/tv_volume_osd.py，随包部署；本地源码回退到 app/server）
+try:
+    from tv_volume_osd import paint_volume_card
+except ImportError:
+    for _cand in (os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + "/server",
+                  "/usr/local/bin"):
+        if os.path.isfile(os.path.join(_cand, "tv_volume_osd.py")) and _cand not in sys.path:
+            sys.path.insert(0, _cand)
+    from tv_volume_osd import paint_volume_card
 
 
 class SafeApp(QApplication):
@@ -146,31 +157,109 @@ class VolumeOsd(QWidget):
         if parent is None:
             return
         w, h = T.S(420), T.S(150)
-        self.setGeometry((parent.width() - w) // 2, T.S(70), w, h)
+        self.setGeometry((parent.width() - w) // 2,
+                         (parent.height() - h) // 2, w, h)
 
     def paintEvent(self, ev):
+        # 样式统一由 tv_volume_osd.paint_volume_card 绘制（与启动器/直播/影视TV 一致）
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = self.rect().adjusted(T.S(2), T.S(2), -T.S(2), -T.S(2))
-        p.setBrush(QColor(0, 0, 0, 205))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawRoundedRect(rect, T.S(20), T.S(20))
-        p.setPen(QColor("#f2f3f5"))
-        p.setFont(T.F(30, QFont.Weight.DemiBold))
-        p.drawText(rect.adjusted(0, T.S(14), 0, 0 if self._pct is None else -T.S(52)),
-                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, self._text)
-        # 进度条：只有真给了百分比才画。纯文字提示（如「再按一次返回首页」）
-        # 画一条空槽会看成「音量 0%」，反而误导。
-        if self._pct is not None:
-            bar = QRect(rect.left() + T.S(30), rect.bottom() - T.S(44),
-                        rect.width() - T.S(60), T.S(12))
-            p.setBrush(QColor(255, 255, 255, 50))
-            p.drawRoundedRect(bar, T.S(6), T.S(6))
-            fill = QRect(bar.left(), bar.top(), int(bar.width() * max(0, min(100, self._pct)) / 100.0),
-                         bar.height())
-            p.setBrush(QColor("#f26a3d") if not self._muted else QColor("#6d737d"))
-            p.drawRoundedRect(fill, T.S(6), T.S(6))
+        paint_volume_card(p, self.rect(), self._text, self._pct, self._muted)
         p.end()
+
+
+# 启动纯黑遮罩保留时长：只覆盖窗口刚映射、首帧还没完整呈现的极短空档。
+# 以前设成 4.2 秒是早期没有同步整页重绘时的保守等待，用户能明显看到黑屏；
+# 现在 finish() 会同步重绘所有可见子控件再撤幕，600ms 足够完成首次完整绘制。
+SPLASH_MS = 600
+
+
+class BlackSplash(QWidget):
+    """全屏纯黑遮罩（主窗口的子控件）：盖住原生窗口启动/加载的前几秒。
+
+    作为独立顶层窗会被后映射的主窗口压到下面（raise_ 在 cage/Xwayland
+    下不可靠）；作为 MainWindow 的子控件就始终在主窗口表面最上层，主窗口
+    首次映射的每一帧都带这层黑色，不会露出桌面或半张加载页。加载完成后
+    整页重绘再隐藏遮罩。
+    """
+
+    def __init__(self, app, parent=None):
+        if parent is not None:
+            super().__init__(parent)
+        else:
+            super().__init__(None,
+                             Qt.WindowType.FramelessWindowHint
+                             | Qt.WindowType.WindowStaysOnTopHint
+                             | Qt.WindowType.X11BypassWindowManagerHint
+                             | Qt.WindowType.WindowTransparentForInput)
+            scr = app.primaryScreen() if app is not None else None
+            geo = scr.geometry() if scr else None
+            if geo:
+                self.setGeometry(geo)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._timer = QTimer(self)
+        self._timer.setInterval(150)
+        self._timer.timeout.connect(self._tick)
+
+    def _tick(self):
+        if not self.isVisible():
+            return
+        parent = self.parentWidget()
+        if parent is not None and self.geometry() != parent.rect():
+            self.setGeometry(parent.rect())
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#000000"))
+        p.end()
+
+    def start(self):
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+        self.show()
+        self.raise_()
+        self._timer.start()
+
+    def finish(self):
+        self._timer.stop()
+        parent = self.parentWidget()
+        self.hide()
+        # 遮罩是覆盖在页面之上的不透明子控件，收起会一次性暴露下面所有
+        # 页面子控件。Qt/ Xwayland 把这次 expose 分成多个区域逐个刷到
+        # 窗口，4K 抓帧会拍到“只画了左上 1/4 页面其余全黑”的一帧。
+        # 在同一个调用栈里同步把所有可见页面整页重绘完再交还事件循环，
+        # 保证暴露给合成器的是完整帧。
+        if parent is not None:
+            try:
+                from PyQt6.QtWidgets import QWidget as _QW
+                from PyQt6.QtCore import QCoreApplication
+                painted = 0
+                failed = 0
+                for w in parent.findChildren(_QW):
+                    if w is self or not w.isVisible():
+                        continue
+                    try:
+                        w.repaint()
+                        painted += 1
+                    except Exception as exc:  # noqa: BLE001
+                        failed += 1
+                        print("[splash] 子控件重绘失败 %s: %r"
+                              % (type(w).__name__, exc), flush=True)
+                parent.repaint()
+                QCoreApplication.processEvents()
+                print("[splash] 收起遮罩，同步重绘 %d 个子控件（失败 %d）"
+                      % (painted, failed), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print("[splash] 同步收幕失败: %r" % (exc,), flush=True)
+
+    def hideEvent(self, ev):
+        self._timer.stop()
+        super().hideEvent(ev)
 
 
 class MainWindow(QWidget):
@@ -179,6 +268,7 @@ class MainWindow(QWidget):
         self.ctx = ctx
         self.setWindowTitle("音乐tv")
         self.setStyleSheet("background: #0f1013;")
+        self._startup_repaints_armed = False
         self.pages = {}
         self.stack = []
         self.current = None
@@ -186,6 +276,20 @@ class MainWindow(QWidget):
         self.current_payload = None
         self.volume_osd = VolumeOsd(self)
         self._last_key_sig = None
+        # 启动器在 X root 上抓走了音量键，音乐进程收不到 Key_VolumeUp/Down；
+        # 启动器把「音量: N%」写进这个请求文件，这里轮询后画中央 OSD。
+        self._launcher_osd_path = os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "fnos-tv-osd-music.json")
+        self._launcher_osd_seq = 0
+        try:
+            with open(self._launcher_osd_path, encoding="utf-8") as _fh:
+                self._launcher_osd_seq = int(json.load(_fh).get("seq") or 0)
+        except (OSError, ValueError, TypeError):
+            pass
+        self._launcher_osd_timer = QTimer(self)
+        self._launcher_osd_timer.setInterval(120)
+        self._launcher_osd_timer.timeout.connect(self._poll_launcher_osd)
+        self._launcher_osd_timer.start()
         # 根页面「两次返回才退出」：第一次提示，5 秒内再按立即退，5 秒到也退。
         self._exit_armed_until = 0.0
         self._exit_timer = QTimer(self)
@@ -197,6 +301,59 @@ class MainWindow(QWidget):
         self.install_key_filter()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFocus()
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#0f1013"))
+        p.end()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if getattr(self, "_startup_repaints_armed", False):
+            return
+        self._startup_repaints_armed = True
+        # Xwayland/cage(4K30 i915) 下，全屏窗口刚映射时叠加 DRM pageflip
+        # 偶发 EBUSY，wlroots 会按局部 damage 往旧交换缓冲上补帧，未覆盖
+        # 区域就会露出上一帧（桌面或黑块）。映射后前几秒主动整页重绘几次，
+        # 第一帧就把每个交换缓冲刷成完整音乐界面，不再等几十秒 damage
+        # 慢慢铺满；同时避开窗口刚映射、Qt 还在分块首次绘制的过渡态。
+        for ms in (0, 120, 300, 600, 1000, 1500, 2200, 2800, 3400, 3900):
+            QTimer.singleShot(ms, self._force_full_repaint)
+
+    def _poll_launcher_osd(self):
+        """接收启动器转来的音量提示（音量键被启动器全局抓取）。"""
+        try:
+            with open(self._launcher_osd_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            seq = int(data.get("seq") or 0)
+        except (OSError, ValueError, TypeError):
+            return
+        if seq == self._launcher_osd_seq:
+            return
+        self._launcher_osd_seq = seq
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return
+        try:
+            ms = int(data.get("ms") or 2000)
+        except (ValueError, TypeError):
+            ms = 2000
+        pct = data.get("pct")
+        try:
+            pct = None if pct is None else max(0, min(100, int(pct)))
+        except (ValueError, TypeError):
+            pct = None
+        muted = bool(data.get("muted"))
+        print("[music] osd %s pct=%s muted=%s" % (text, pct, muted), flush=True)
+        self.volume_osd.flash(text, pct, muted=muted, ms=ms)
+
+    def _force_full_repaint(self):
+        if not self.isVisible():
+            return
+        self.update(self.rect())
+        page = getattr(self, "current", None)
+        if page is not None and page.isVisible():
+            page.update()
 
     # ---------- 页面 ----------
     # ---------- 每日推荐预热 ----------
@@ -571,6 +728,10 @@ def make_app(argv):
     win.setFixedSize(w, h)
     win.resize(w, h)
 
+    splash = None if args.screenshot else BlackSplash(app, win)
+    if splash is not None:
+        splash.start()
+
     if args.screenshot:
         win.show()
         app.processEvents()
@@ -630,6 +791,9 @@ def make_app(argv):
         return 0, win, ctx
 
     win.showFullScreen()
+    if splash is not None:
+        splash.start()
+        QTimer.singleShot(SPLASH_MS, splash.finish)
     win.setFocus()
     print("[start] window shown %dx%d scale=%.2f" % (w, h, T.scale()), flush=True)
 

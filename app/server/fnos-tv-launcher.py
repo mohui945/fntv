@@ -40,6 +40,7 @@ import glob
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import signal
@@ -47,6 +48,7 @@ import shlex
 from urllib.parse import urlsplit
 import socket
 import subprocess
+import shutil
 import sys
 import urllib.request
 from urllib.parse import quote
@@ -96,7 +98,7 @@ from PyQt6.QtCore import (QByteArray, QCoreApplication, QDateTime, QEvent, QObje
                              pyqtSignal)
 from PyQt6.QtNetwork import (QHostAddress, QLocalServer, QNetworkCookie,
                              QTcpServer)
-from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QLinearGradient,
+from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QImage, QLinearGradient,
                          QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion)
 from PyQt6.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel,
                              QMainWindow, QPushButton, QStackedWidget, QToolButton,
@@ -298,6 +300,11 @@ except Exception as _tv_exc:                    # noqa: BLE001 —— 缺文件�
     tv_volume = _NoVolume()
     print("[tv] 音量模块不可用（%r），音量键退回各进程自行处理" % (_tv_exc,),
           flush=True)
+try:
+    from tv_volume_osd import VolumeCard as _VolumeCard
+except Exception as _vosd_exc:                  # noqa: BLE001 —— 旧包缺文件时退回旧 ElevatedOsd
+    _VolumeCard = None
+    print("[tv] 音量 OSD 统一模块不可用（%r），退回内置提示" % (_vosd_exc,), flush=True)
 
 # 兜底扫描：JS 的 error 事件有竞态（autoplay 的错误可能早于注入、或在子 frame），
 # 所以再加一个定时扫描，直接看每个 <video> 的错误码，命中就交给原生播放。
@@ -1480,7 +1487,18 @@ def backend_pids_on(port):
 # 这样既不会误伤系统进程，也不会误伤 mpv（在 /usr/bin/mpv）。
 NATIVE_APP_MARKERS = ("/@appcenter/", "/usr/local/bin/fn-", "/usr/local/bin/fnos-tv-")
 NATIVE_APP_NOT = ("fnos-tv-launcher", "fnos-tv-session",
-                  "qtwebengineprocess", "/usr/bin/mpv")
+                  "qtwebengineprocess", "/usr/bin/mpv", "/vendor/bin/mpv")
+
+
+def _tool(name):
+    """优先用随包 vendor 里的命令，避免依赖目标机 apt 装过的工具。"""
+    vendor = os.environ.get("FNOS_TV_VENDOR") or ""
+    if vendor:
+        cand = os.path.join(vendor, "bin", name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which(name)
+    return found or ("/usr/bin/" + name)
 
 # 桌面自己会拉起的那几个原生应用的可执行文件名。用来抓「窗口已经没了、进程
 # 还在跑」的残留——它们扫不到窗口，但占着单实例锁，下次进同一个应用会直接
@@ -1646,7 +1664,8 @@ def orphan_mpv_pids():
         cmd = _proc_cmdline(ent)
         if not cmd:
             continue
-        if not (cmd.startswith("/usr/bin/mpv ") or cmd.startswith("mpv ")):
+        if not (cmd.startswith("/usr/bin/mpv ") or cmd.startswith("mpv ")
+                or "/vendor/bin/mpv " in cmd):
             continue
         # 三个来源：
         #   native-live-*        —— 直播原生窗口自己起的 mpv
@@ -1804,11 +1823,12 @@ def set_unclutter(enabled):
         return False
     if proc is not None and proc.poll() is None:
         return True
-    if not os.path.exists("/usr/bin/unclutter"):
+    unclutter_bin = _tool("unclutter")
+    if not os.path.exists(unclutter_bin):
         return False
     try:
         _UNCLUTTER["proc"] = subprocess.Popen(
-            ["/usr/bin/unclutter", "-idle", "2", "-root"],
+            [unclutter_bin, "-idle", "2", "-root"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True)
         return True
@@ -1929,11 +1949,31 @@ def _xss_open():
         x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         x11.XDefaultRootWindow.restype = ctypes.c_ulong
         x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XQueryExtension.restype = ctypes.c_int
+        x11.XQueryExtension.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int)]
         xss.XScreenSaverQueryInfo.restype = ctypes.c_int
         xss.XScreenSaverQueryInfo.argtypes = [
             ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XSSInfo)]
         dpy = x11.XOpenDisplay(None)
         if not dpy:
+            _XSS["state"] = "bad"
+            return False
+        _op = ctypes.c_int(); _ev = ctypes.c_int(); _er = ctypes.c_int()
+        # cage/Xwayland 的 X server 没有 MIT-SCREEN-SAVER 扩展：直接调用
+        # XScreenSaverQueryInfo 只会在每次 tick 打一行 Xlib 警告并返回 0，
+        # 导致空闲时间永远读不到、自动息屏永远不触发（2.7.204 真机）。
+        # 先探测扩展，没有就退出本次连接，让调用方走启动器的输入活动计时。
+        if not x11.XQueryExtension(dpy, b"MIT-SCREEN-SAVER",
+                                   ctypes.byref(_op), ctypes.byref(_ev),
+                                   ctypes.byref(_er)):
+            try:
+                x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                x11.XCloseDisplay(dpy)
+            except (OSError, AttributeError):
+                pass
             _XSS["state"] = "bad"
             return False
         _XSS.update(state="ok", x11=x11, xss=xss, dpy=dpy,
@@ -1991,8 +2031,34 @@ def screen_blanked_now():
     return (dpms_state() or "").strip().lower() == "off"
 
 
+def _cage_ctl_power(on):
+    """让随包 cage 直接关/开 HDMI 输出（cage 持有 DRM master，包用户即可）。
+
+    Xwayland 没有 DPMS 扩展，xset 在包用户 cage 会话里是空操作；cage 控制
+    socket 由 tools/cage-src 的 ctl.c 提供，成功返回 True。
+    """
+    path = os.environ.get("FNTV_CAGE_CTL") or "/run/fntv/cage-ctl.sock"
+    try:
+        import socket as _socket
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(path)
+            s.sendall(b"on\n" if on else b"off\n")
+            resp = s.recv(32)
+        if resp.startswith(b"ok"):
+            return True
+        print("[tv] cage 控制 socket 返回异常：%r" % (resp,), flush=True)
+        return False
+    except OSError:
+        return False
+
+
 def set_dpms(on):
     """真开 / 真关显示器输出。"""
+    # 新架构：cage 直接执行输出 disable/enable（DRM DPMS Off/On）。
+    if _cage_ctl_power(on):
+        return True
+    # 旧 Xorg 会话兼容兜底（无 cage 控制 socket 时）。
     try:
         subprocess.run(["xset", "dpms", "force", "on" if on else "off"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -2710,6 +2776,8 @@ class VoiceOverlay(QWidget):
     TINT_ALPHA_DARK = 62       # 背后很暗时的染色（最透）
     TINT_ALPHA_LIGHT = 176     # 背后很亮时的染色（保证白字能看清）
     TINT_ALPHA = 120           # 抓不到亮度时的兜底（旧实色版观感）
+    WAYLAND_ALPHA = 132        # Wayland 真 ARGB 模式下的固定半透明浓度（约 52%）
+    VOICE_OVERLAY_BIN = "/usr/local/bin/fnos-voice-overlay"
 
     @staticmethod
     def _has_compositor():
@@ -2736,6 +2804,16 @@ class VoiceOverlay(QWidget):
                          | Qt.WindowType.WindowTransparentForInput)
         self._host = host
         self._argb = self._has_compositor()
+        # cage + Xwayland 没有 X 合成器，但 cage 自己是 Wayland 合成器：
+        # 通过随包 fnos-voice-overlay 小程序用 Wayland ARGB 表面显示浮层，
+        # 就能得到真透明 + 圆角，不再退化成不透明实色底条/黑矩形。
+        self._wayland = (not self._argb) and self._wl_available()
+        self._wl_proc = None
+        self._wl_queue = None
+        self._wl_thread = None
+        self._wl_visible = False
+        if self._wayland:
+            self._targb = self.WAYLAND_ALPHA
         if self._argb:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -2747,8 +2825,19 @@ class VoiceOverlay(QWidget):
         self._born = 0.0
         self._tick = 0
         self._targb = self.TINT_ALPHA   # 本次显示用的染色浓度，按背后亮度算
+        if self._wayland:
+            self._targb = self.WAYLAND_ALPHA
         self._bg = None          # 抓来的模糊背景
         self._bg_key = None      # 背景对应的胶囊位置，位置/宽度变了要重抓
+        # cage/Xwayland 无合成器时，整屏不透明窗口会把桌面/视频全部盖成黑；
+        # 之前靠 setMask 裁胶囊，在这套 Xwayland 上实测没生效。改为「窗口只
+        # 有胶囊那么大」：窗口本身紧贴胶囊，四个圆角位置用抓屏底色补齐，
+        # 不依赖 shape mask，也不会遮挡胶囊之外的画面。
+        self._screen_rect = QRect()
+        self._scale = 1.0
+        self._compact = False
+        self._capsule_rect = QRect()
+        self._target_geo = QRect()
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._advance)
@@ -2756,7 +2845,7 @@ class VoiceOverlay(QWidget):
 
     # ---- 尺寸
     def _u(self):
-        return max(1.0, self.height() / 1080.0)
+        return self._scale if self._scale > 0 else max(1.0, self.height() / 1080.0)
 
     def _f_title(self, u):
         f = QFont("Noto Sans CJK SC")
@@ -2769,9 +2858,114 @@ class VoiceOverlay(QWidget):
         f.setPixelSize(int(21 * u))
         return f
 
-    def _capsule(self):
-        u = self._u()
-        w, h = self.width(), self.height()
+    @staticmethod
+    def _wl_available():
+        """有没有可用的 Wayland 会话与随包浮层小程序。"""
+        path = os.environ.get("FNTV_VOICE_OVERLAY") or VoiceOverlay.VOICE_OVERLAY_BIN
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            return False
+        wd = os.environ.get("WAYLAND_DISPLAY") or ""
+        if not wd:
+            return False
+        if not os.path.isabs(wd):
+            xdg = os.environ.get("XDG_RUNTIME_DIR") or ""
+            if not xdg:
+                return False
+            wd = os.path.join(xdg, wd)
+        return os.path.exists(wd)
+
+    def _wl_spawn(self):
+        path = os.environ.get("FNTV_VOICE_OVERLAY") or self.VOICE_OVERLAY_BIN
+        try:
+            proc = subprocess.Popen(
+                [path], stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                close_fds=True)
+            self._wl_proc = proc
+            print("[voice] wayland 浮层已启动 pid=%d" % proc.pid, flush=True)
+            return proc
+        except (OSError, ValueError) as exc:
+            print("[voice] wayland 浮层启动失败：%r" % (exc,), flush=True)
+            return None
+
+    def _wl_writer_loop(self):
+        """后台线程把最新一帧写给 fnos-voice-overlay，绝不阻塞 GUI 线程。"""
+        import struct
+        magic = 0x4f564e46
+        while True:
+            frame = self._wl_queue.get()
+            if frame is None:
+                break
+            w, h, data = frame
+            for _ in range(2):
+                proc = self._wl_proc
+                if proc is None or proc.poll() is not None:
+                    proc = self._wl_spawn()
+                    if proc is None:
+                        break
+                try:
+                    proc.stdin.write(struct.pack("<IIII", magic, w, h, len(data)))
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+                    break
+                except (BrokenPipeError, OSError, ValueError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    self._wl_proc = None
+
+    def _wl_render(self, transparent=False):
+        r = self._capsule()
+        w, h = r.width(), r.height()
+        if w <= 0 or h <= 0:
+            return None
+        ss = 4  # 4x 超采样再缩回目标尺寸，消除圆角胶囊和圆形图标的边缘锯齿
+        hi = QImage(w * ss, h * ss, QImage.Format.Format_ARGB32_Premultiplied)
+        hi.fill(Qt.GlobalColor.transparent)
+        if transparent:
+            img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+        else:
+            p = QPainter(hi)
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                p.scale(ss, ss)
+                self._paint_content(p)
+            finally:
+                p.end()
+            img = hi.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation)
+        ptr = img.constBits()
+        ptr.setsize(img.sizeInBytes())
+        return (w, h, bytes(ptr))
+
+    def _wl_enqueue(self, transparent=False):
+        frame = self._wl_render(transparent)
+        if frame is None:
+            return
+        if self._wl_queue is None:
+            self._wl_queue = queue.Queue(maxsize=2)
+            self._wl_thread = threading.Thread(target=self._wl_writer_loop,
+                                                daemon=True)
+            self._wl_thread.start()
+        try:
+            self._wl_queue.put_nowait(frame)
+        except queue.Full:
+            try:
+                self._wl_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._wl_queue.put_nowait(frame)
+            except queue.Full:
+                pass
+
+    def _measure_capsule(self, u):
+        """按屏幕尺寸算胶囊的全局矩形（不依赖当前窗口大小）。"""
+        sr = self._screen_rect if self._screen_rect.isValid() else self._host.screen().geometry()
+        w, h = sr.width(), sr.height()
         ico = 46 * u
         pad = 28 * u
         need = QFontMetrics(self._f_title(u)).horizontalAdvance(self._title)
@@ -2782,18 +2976,65 @@ class VoiceOverlay(QWidget):
         bh = (92 if not self._detail else 108) * u
         x = (w - bw) / 2.0
         y = h - 112 * u - bh          # 贴底但让开字幕，别压内容
-        return QRect(int(x), int(y), int(bw), int(bh))
+        return QRect(int(sr.x() + x), int(sr.y() + y), int(bw), int(bh))
+
+    def _capsule(self):
+        if self._capsule_rect.isValid():
+            return QRect(self._capsule_rect)
+        return self._measure_capsule(self._u())
 
     def _backdrop_rect(self):
-        """底色比可见胶囊四周各大 2px。
+        """要抓屏/模糊的本地矩形。
 
-        可见边界是 setMask 给的 1 bit 圆角，天生带锯齿；底色画到边界上，
-        抗锯齿的那圈像素被切碎就是「白点/毛刺」。多画 2px 让锯齿切在实色
-        内部，切到的都是同一块底，边缘就干净了。
+        - 无合成器紧凑窗口：窗口本身就是胶囊，直接覆整个窗口（含圆角外
+          那几块像素，用抓到的桌面/视频原样垫着，看起来就是透明圆角）。
+        - 有合成器 ARGB 整屏：比可见胶囊四周大 2px，让 1 bit mask 锯齿切在
+          实色内部；现在 ARGB 也清掉 mask 了，仍保留 2px 避免边框抗锯齿贴边。
         """
-        return self._capsule().adjusted(-2, -2, 2, 2)
+        if self._compact:
+            return QRect(0, 0, self.width(), self.height())
+        r = self._capsule()
+        return r.adjusted(-2, -2, 2, 2)
+
+    def _relayout(self):
+        """按当前屏幕尺寸和是否有合成器，摆好整屏/紧凑窗口。"""
+        try:
+            screen = self._host.screen() or QApplication.primaryScreen()
+            sr = screen.geometry()
+        except Exception:
+            sr = self._screen_rect
+        if not sr.isValid():
+            return
+        self._screen_rect = QRect(sr)
+        self._scale = max(1.0, sr.height() / 1080.0)
+        cap = self._measure_capsule(self._scale)
+        if self._wayland:
+            # Wayland ARGB 小窗：缓冲区就是胶囊本身，cage 负责贴底居中
+            self._compact = False
+            self._target_geo = QRect(cap)
+            self._capsule_rect = QRect(0, 0, cap.width(), cap.height())
+            self._apply_mask()
+            return
+        if self._argb:
+            self._compact = False
+            self._target_geo = QRect(sr)
+            self._capsule_rect = cap.translated(-sr.x(), -sr.y())
+            self.setGeometry(sr)
+        else:
+            self._compact = True
+            self._target_geo = QRect(cap)
+            self._capsule_rect = QRect(0, 0, cap.width(), cap.height())
+            self.setGeometry(cap)
+        self._apply_mask()
 
     def _apply_mask(self):
+        if self._compact or self._argb or self._wayland:
+            # 紧凑窗口不再用 shape mask；ARGB 整屏/Wayland 表面是真透明，无需裁切。
+            try:
+                self.clearMask()
+            except Exception:
+                pass
+            return
         r = self._capsule()
         path = QPainterPath()
         path.addRoundedRect(QRectF(r), r.height() / 2.0, r.height() / 2.0)
@@ -2850,26 +3091,34 @@ class VoiceOverlay(QWidget):
         """抓胶囊背后的屏幕内容，缩到 1/12 再放大回来当模糊底。
 
         抓之前必须先 hide 自己，否则抓到的是上一次的浮层（自己叠自己，
-        越叠越暗）。X11 是异步的，hide 之后补一次 processEvents 让它落地。
+        越叠越暗）。紧凑模式下抓的就是整个胶囊窗口的全局位置。
         """
         if self._argb:
             return                      # 有合成器就不抓屏，直接让 alpha 透
+        if self._compact:
+            # cage/Xwayland 下 grabWindow 只抓到 X root 黑色，紧凑窗不抓屏。
+            return
         r = self._backdrop_rect()
         if r.width() < 8 or r.height() < 8:
             return
+        if self._compact:
+            gr = QRect(self._target_geo)
+        else:
+            gr = r.translated(self._screen_rect.topLeft())
         was = self.isVisible()
         try:
             if was:
                 self.hide()
                 QApplication.processEvents()
-            shot = self._host.screen().grabWindow(0, r.x(), r.y(),
-                                                  r.width(), r.height())
+            shot = self._host.screen().grabWindow(0, gr.x(), gr.y(),
+                                                  gr.width(), gr.height())
         except Exception:
             shot = None
         finally:
             if was:
                 self.show()
                 self.raise_()
+                self._keep_on_top()
         if shot is None or shot.isNull():
             self._bg = None
             self._bg_key = None
@@ -2882,7 +3131,7 @@ class VoiceOverlay(QWidget):
         self._bg = small.scaled(r.width(), r.height(),
                                 Qt.AspectRatioMode.IgnoreAspectRatio,
                                 Qt.TransformationMode.SmoothTransformation)
-        self._bg_key = (r.x(), r.y(), r.width(), r.height())
+        self._bg_key = (gr.x(), gr.y(), gr.width(), gr.height())
         # 没有合成器时也是同一套逻辑：抓到的画面越亮，染色越实
         self._targb = self._tint_for(self._mean_luma(self._bg))
 
@@ -2890,11 +3139,16 @@ class VoiceOverlay(QWidget):
     def _advance(self):
         self._phase += 0.09
         self._tick += 1
+        if self._wayland:
+            if self._wl_visible:
+                self._wl_enqueue(False)
+            return
         # 每 400ms 重新提一次，不然全屏播放器会把自己画到浮层上面
         if self._tick % 8 == 0:
             self._keep_on_top()
-            # 底下可能正在放视频，背景不跟着动一眼就露馅
-            self._refresh_backdrop()
+            # 底下可能正在放视频，背景不跟着动一眼就露馅（紧凑实色条不需要抓屏）
+            if not self._compact:
+                self._refresh_backdrop()
         # 合成器可能被杀掉（用户手动 kill / 崩溃）。真 ARGB 一旦没了合成器就
         # 是一块黑，2 秒内切回抓屏模式，宁可糊一点也别黑屏。
         if self._tick % 40 == 0:
@@ -2908,6 +3162,7 @@ class VoiceOverlay(QWidget):
         self._argb = now
         self._bg = None
         self._bg_key = None
+        self._relayout()
         if not now:
             self._refresh_backdrop()
 
@@ -2928,30 +3183,43 @@ class VoiceOverlay(QWidget):
             self._level = max(0.0, min(1.0, float(level)))
         if changed:
             self._born = time.time()
-        if not self.isVisible():
-            self.setGeometry(self._host.screen().geometry())
-            self._apply_mask()
-            # 还看不见的时候抓一次背后亮度，决定这次要多透
-            self._calibrate_tint()
+        if self._wayland:
+            self._relayout()
+            was = self._wl_visible
+            self._wl_visible = True
+            if not was:
+                self._born = time.time()
+                self._tick = 0
+                self._timer.start()
+            self._wl_enqueue(False)
+            return
+        was = self.isVisible()
+        self._relayout()
+        if not was:
+            # 还看不见的时候先抓一次背后：ARGB 用来定染色，无合成器用来垫底。
+            if self._argb:
+                self._calibrate_tint()
+            else:
+                self._refresh_backdrop()
             self._tick = 0
             self.show()
             self.raise_()
-            # show() 之后 geometry 才真正落到 X 上，此时再算一次 mask
-            self._apply_mask()
-            try:
-                subprocess.run(["xdotool", "windowraise", str(int(self.winId()))],
-                               timeout=2, capture_output=True)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            # 尺寸这会儿才真的落到 X 上，抓背景得等在这儿
-            self._refresh_backdrop()
+            if self._argb:
+                self._refresh_backdrop()
+            self._keep_on_top()
             self._timer.start()
         else:
-            self._apply_mask()
             r = self._backdrop_rect()
-            if self._bg_key != (r.x(), r.y(), r.width(), r.height()):
-                # 文字长短变了胶囊就变宽，背景不重抓会错位
+            if self._compact:
+                gr = QRect(self._target_geo)
+            else:
+                gr = r.translated(self._screen_rect.topLeft())
+            key = (gr.x(), gr.y(), gr.width(), gr.height())
+            if self._bg_key != key:
+                # 文字长短变了胶囊就变宽/变高，位置也重新贴底，背景要重抓
                 self._refresh_backdrop()
+            self.raise_()
+            self._keep_on_top()
         self.update()
 
     def set_level(self, value):
@@ -2960,16 +3228,25 @@ class VoiceOverlay(QWidget):
 
     def hide_overlay(self):
         self._timer.stop()
+        if self._wayland:
+            if self._wl_visible:
+                self._wl_visible = False
+                self._wl_enqueue(True)
+            return
         self.hide()
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
-        # 尺寸变了就得重算胶囊：show() 之前窗口是 1x1，mask 会算空
-        self._apply_mask()
+        # 紧凑模式窗口尺寸就是胶囊尺寸，不再从窗口高度反算；整屏模式才重套 mask
+        if not self._compact:
+            self._apply_mask()
 
     # ---- 画
     def paintEvent(self, _ev):
         p = QPainter(self)
+        self._paint_content(p)
+
+    def _paint_content(self, p):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         u = self._u()
         r = self._capsule()
@@ -2977,8 +3254,8 @@ class VoiceOverlay(QWidget):
         age = time.time() - self._born
         enter = max(0.0, min(1.0, age / 0.22))
 
-        if self._argb:
-            # 有合成器：真 alpha。胶囊直接半透明画，边缘由 Qt 抗锯齿出，
+        if self._argb or self._wayland:
+            # 有 X 合成器或走 Wayland ARGB 浮层：真 alpha。胶囊直接半透明画，
             # 没有抓屏、没有 1 bit 遮罩，边缘是干净的曲线。
             rad = r.height() / 2.0
             clip = QPainterPath()
@@ -2993,41 +3270,57 @@ class VoiceOverlay(QWidget):
             p.fillRect(r, grad)
             p.restore()
             p.setOpacity(1.0)
-            hi = r.adjusted(1, 1, -1, -1)
+            # 白边用“宽柔光 + 细高光”两层叠出来，并限制在胶囊内部：
+            # 不再是单像素级硬描边，缩放和曲面过渡都更柔和，不会出现台阶状锯齿。
+            bw = max(1.0, 1.15 * u)
+            p.save()
+            p.setClipPath(clip)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(255, 255, 255, int(54 * enter)),
-                          int(max(1.0, 1.2 * u))))
-            p.drawRoundedRect(QRectF(hi), hi.height() / 2.0, hi.height() / 2.0)
+            outer = QRectF(r).adjusted(bw * 0.9, bw * 0.9, -bw * 0.9, -bw * 0.9)
+            p.setPen(QPen(QColor(255, 255, 255, int(30 * enter)), bw * 2.2))
+            p.drawRoundedRect(outer, outer.height() / 2.0, outer.height() / 2.0)
+            hi = QRectF(r).adjusted(bw, bw, -bw, -bw)
+            p.setPen(QPen(QColor(255, 255, 255, int(42 * enter)), bw))
+            p.drawRoundedRect(hi, hi.height() / 2.0, hi.height() / 2.0)
+            p.restore()
         else:
             # 抓来的画面当底：圆角裁好铺进去，再压一层品牌蓝灰。
             # 窗口本身不透明，但看到的是「背后的画面 + 一层薄蓝灰」——
             # 没有 compositor 也就这个办法能做到透。
             # 底色画在外扩 2px 的框里，让 1 bit 遮罩的锯齿切在实色内部，边缘才干净。
-            rr = self._backdrop_rect()
-            rrad = rr.height() / 2.0
-            clip = QPainterPath()
-            clip.addRoundedRect(QRectF(rr), rrad, rrad)
-            p.save()
-            p.setClipPath(clip)
-            p.setOpacity(enter)
-            if self._bg is not None:
-                p.drawImage(QRectF(rr), self._bg)
-                p.fillRect(rr, QColor(57, 86, 104, self._targb))
+            if self._compact:
+                # cage/Xwayland 无 compositor/shape，窗口无法真透明；不再抓屏垫圆角。
+                # 整窗铺实色品牌蓝灰底条，干净贴底显示提示，不遮挡条外画面。
+                p.fillRect(self.rect(), QColor(57, 86, 104, 255))
+                grad = QLinearGradient(0, r.top(), 0, r.bottom())
+                grad.setColorAt(0.0, QColor(255, 255, 255, 26))
+                grad.setColorAt(0.55, QColor(255, 255, 255, 0))
+                p.fillRect(r, grad)
+                p.setOpacity(1.0)
             else:
-                # 还没抓到（首帧）或抓失败：退回实色，不能闪一块空白
-                p.fillRect(rr, QColor(57, 86, 104, 255))
-            grad = QLinearGradient(0, rr.top(), 0, rr.bottom())
-            grad.setColorAt(0.0, QColor(255, 255, 255, 40))
-            grad.setColorAt(0.55, QColor(255, 255, 255, 0))
-            p.fillRect(rr, grad)
-            p.restore()
-            p.setOpacity(1.0)
-            # 描边往里收 2px：贴着边界画，白边会被锯齿切碎成一颗颗白点
-            hi = r.adjusted(2, 2, -2, -2)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(255, 255, 255, int(30 * enter)),
-                          int(max(1.0, 1.2 * u))))
-            p.drawRoundedRect(QRectF(hi), hi.height() / 2.0, hi.height() / 2.0)
+                rr = self._backdrop_rect()
+                rrad = rr.height() / 2.0
+                clip = QPainterPath()
+                clip.addRoundedRect(QRectF(rr), rrad, rrad)
+                p.save()
+                p.setClipPath(clip)
+                p.setOpacity(enter)
+                if self._bg is not None:
+                    p.drawImage(QRectF(rr), self._bg)
+                    p.fillRect(rr, QColor(57, 86, 104, self._targb))
+                else:
+                    p.fillRect(rr, QColor(57, 86, 104, 255))
+                grad = QLinearGradient(0, rr.top(), 0, rr.bottom())
+                grad.setColorAt(0.0, QColor(255, 255, 255, 40))
+                grad.setColorAt(0.55, QColor(255, 255, 255, 0))
+                p.fillRect(rr, grad)
+                p.restore()
+                p.setOpacity(1.0)
+                hi = r.adjusted(2, 2, -2, -2)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(255, 255, 255, int(30 * enter)),
+                              int(max(1.0, 1.2 * u))))
+                p.drawRoundedRect(QRectF(hi), hi.height() / 2.0, hi.height() / 2.0)
 
         tone_col = {
             "listen": QColor(96, 160, 255),
@@ -3146,9 +3439,16 @@ def _load_app_module(name):
     一个字没念出来，只留一句「朗读模块不可用」）。
     """
     import importlib.util
-    bases = (os.path.dirname(os.path.abspath(__file__)),
-             "/usr/local/apps/@appcenter/fnos-desktop/server",
-             "/usr/local/bin")
+    bases = [os.path.dirname(os.path.abspath(__file__))]
+    _appdest = (os.environ.get("TRIM_APPDEST") or "").strip()
+    if _appdest:
+        bases.append(os.path.join(_appdest, "server"))
+    bases += [
+        "/var/apps/fnos-desktop/target/server",
+        "/var/apps/fnos-desktop/server",
+        "/usr/local/apps/@appcenter/fnos-desktop/server",
+        "/usr/local/bin",
+    ]
     for base in bases:
         path = os.path.join(base, name + ".py")
         if not os.path.isfile(path):
@@ -3668,11 +3968,23 @@ class TVApplication(QApplication):
     """
 
     key_handler = None
+    activity_hook = None
 
     def notify(self, obj, event):
+        et = event.type()
+        if self.activity_hook is not None and et in (
+                QEvent.Type.KeyPress, QEvent.Type.KeyRelease,
+                QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                QEvent.Type.MouseMove, QEvent.Type.Wheel,
+                QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate,
+                QEvent.Type.TabletMove):
+            try:
+                self.activity_hook()
+            except Exception:  # noqa: BLE001
+                pass
         handler = self.key_handler
-        if handler is not None and event.type() in (QEvent.Type.KeyPress,
-                                                    QEvent.Type.KeyRelease):
+        if handler is not None and et in (QEvent.Type.KeyPress,
+                                          QEvent.Type.KeyRelease):
             try:
                 if handler(event):
                     return True
@@ -3850,7 +4162,7 @@ def _tv_session_home():
                             try:
                                 return pwd.getpwnam(user).pw_dir
                             except KeyError:
-                                return "/home/%s" % user
+                                return os.environ.get("HOME") or "/vol1/@apphome/%s" % user
         except OSError:
             pass
     return home
@@ -4166,8 +4478,16 @@ class HomeMixin:
         if stack is None:
             return
         try:
-            visible = (stack.currentWidget() in (getattr(self, "home", None),
-                                                getattr(self, "listpage", None))
+            # 原生应用运行（或已拉起、幕布还没收起）时桌面不在前台：
+            # 既不该让宠物/磁贴继续每 66ms 重绘，也不能让桌面窗口留在
+            # cage 合成树里——4K30 下 DRM pageflip 偶发 EBUSY 时，残留在
+            # 交换缓冲里的旧桌面帧会从全屏应用下面闪出来。
+            native_busy = (getattr(self, "_native_proc", None) is not None
+                           or getattr(self, "_curtain_timer", None) is not None
+                           and self._curtain_timer.isActive())
+            visible = (not native_busy
+                       and stack.currentWidget() in (getattr(self, "home", None),
+                                                     getattr(self, "listpage", None))
                        and self.isVisible())
             pet = getattr(self, "_pet", None)
             if pet is not None:
@@ -4877,6 +5197,7 @@ class InputMixin:
         et = event.type()
         if et not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
             return False
+        self._note_activity()
         # 有操作就先把屏幕叫回来。DPMS off 之后 X 一般会自己响应输入唤醒，
         # 但「谁在哪个进程收这一下」并不确定；这里在按键入口兜一层，
         # 保证「第一下按键就该看到画面」。只在关屏状态下多花一次 xset。
@@ -4924,16 +5245,24 @@ class InputMixin:
         # 判据只有一条：**一次物理按键 = 一次动作**。自动重复是「键还按着」的
         # 补发，不是用户又按了一下；交接窗口里的按键属于正在交接的那个应用。
         if now < getattr(self, "_input_guard_until", 0.0):
+            nav_keys = (Qt.Key.Key_Up, Qt.Key.Key_Down,
+                        Qt.Key.Key_Left, Qt.Key.Key_Right)
             if event.isAutoRepeat():
                 # 还按着：顺延窗口，别让松手前最后几个重复漏到桌面（上限 2 秒，
                 # 坏设备一直补发也不能把桌面按死）
                 self._input_guard_until = min(
                     now + 0.25,
                     max(getattr(self, "_input_guard_cap", 0.0), now + 0.25))
-            if now - getattr(self, "_guard_log_at", 0.0) > 1.0:
-                self._guard_log_at = now
-                print("[tv] 交接窗口内忽略按键：%s" % name, flush=True)
-            return True
+            elif (key in nav_keys
+                  and now >= getattr(self, "_input_guard_nav_until", 0.0)):
+                # 退出应用后用户马上按方向键是正常操作：只挡交接瞬间的重复/
+                # 残留事件（80ms），不能把 0.6s 内的第一下方向键整块吞掉。
+                pass
+            else:
+                if now - getattr(self, "_guard_log_at", 0.0) > 1.0:
+                    self._guard_log_at = now
+                    print("[tv] 交接窗口内忽略按键：%s" % name, flush=True)
+                return True
         if event.isAutoRepeat():
             if key in OK_KEYS or key in ESC_KEYS or key in MENU_KEYS:
                 # 提交型键绝不重复触发：按住 OK/返回不放，只算一次。
@@ -5916,12 +6245,15 @@ class NativeAppMixin:
             pass
 
     def _curtain_tick(self):
-        """等原生应用接管键盘（= 它的窗口已经在前台），再把幕布收起来。
+        """等原生应用接管键盘（= 它的窗口已经在前台），再把幕布收起来并让出屏幕。
 
-        注意：这里**不 hide 启动器**，只 self.lower() 把它压到子窗口下面。
-        hide 过的话，应用窗口销毁到 finished 信号回来之间有一两百毫秒没有任何
-        窗口，屏幕上就是 X 根窗口（默认灰色织纹）——退出时那一两秒灰屏就是这么来的。
-        压到下层则相反：应用窗口一消失，底下已经画好的桌面立刻顶上来，没有空档。
+        让出屏幕必须真正 hide()/unmap 启动器，不能只 lower()：
+        1. 启动器停在应用窗口下面时 isVisible() 仍为 True，宠物/磁贴/网页
+           定时器会继续绘制，4K30 的 cage 合成压力大，DRM pageflip 偶发
+           EBUSY，旧桌面帧会残留在交换缓冲里从全屏应用下方闪出来；
+        2. X 根窗口启动时已刷成黑色（set_root_black），应用退出瞬间
+           finished 回调会立刻 show() 启动器，空档是黑色而不是旧版默认
+           的灰色织纹，不会出现之前的灰屏。
         """
         self._curtain_ticks += 1
         proc = getattr(self, "_native_proc", None)
@@ -5943,7 +6275,7 @@ class NativeAppMixin:
                   % (self._curtain_ticks * 0.12), flush=True)
             self._hide_curtain()
             try:
-                self.lower()
+                self.hide()
             except RuntimeError:
                 pass
             # 刚刚换成应用持有前台：键盘焦点这一两帧还在换手，按键不归桌面。
@@ -5969,12 +6301,20 @@ class NativeAppMixin:
                 print("[tv] 桌面窗口被藏起来了，强制恢复", flush=True)
             else:
                 try:
-                    act = int(subprocess.run(["xdotool", "getactivewindow"],
-                                             capture_output=True, text=True,
-                                             timeout=2).stdout.strip() or 0)
+                    out = subprocess.run(["xdotool", "getactivewindow"],
+                                         capture_output=True, text=True,
+                                         timeout=2)
+                    if out.returncode != 0:
+                        # cage/Xwayland 根less 模式没有 EWMH WM，读不到
+                        # _NET_ACTIVE_WINDOW；以前把失败当 0 → 每 2 秒都
+                        # show/raise/activateWindow/enter_kiosk，桌面可见却被
+                        # 反复「恢复」，首页磁贴焦点一会儿有一会儿没。
+                        # 看不到焦点就不要抢：桌面本身是可见的。
+                        return
+                    act = int((out.stdout or "0").strip() or 0)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     return
-                if act == int(self.winId()):
+                if not act or act == int(self.winId()):
                     return
                 print("[tv] 桌面不在前台（无原生应用在跑），强制恢复", flush=True)
             self.stack.setCurrentWidget(self.home)
@@ -5985,18 +6325,27 @@ class NativeAppMixin:
         except (RuntimeError, AttributeError):
             pass
 
-    def _guard_input(self, seconds, why=""):
-        """交接窗口：这段时间内收到的按键全部丢弃（自动重复还会顺延窗口）。
+    def _guard_input(self, seconds, why="", nav_seconds=None):
+        """交接窗口：这段时间内收到的按键丢弃（自动重复还会顺延窗口）。
 
         进出原生应用时，屏幕上的"前台"在启动器和应用之间换手：应用刚建出窗口
         的那一两百毫秒、应用窗口刚销毁的那一两百毫秒，按下/松开的按键到底该归
         谁本来就是糊涂账。以前靠 hide() 让启动器收不到，现在改成 lower() 之后
         它会照单全收——于是同一个按键在应用里执行一次、回桌面又执行一次。
+
+        nav_seconds：应用退出后的方向键可放行时间（默认与整段 guard 相同）。
+        退出后用户常立刻按方向键：应用窗口销毁本身要几十到几百毫秒，固定再等
+        80ms 仍会吃掉第一下，所以退出场景对非自动重复的方向键立即放行；只挡
+        自动重复与迟到 release，其它键仍守满 0.6s。
         """
         now = time.monotonic()
-        self._input_guard_until = max(getattr(self, "_input_guard_until", 0.0),
-                                      now + float(seconds))
+        until = max(getattr(self, "_input_guard_until", 0.0),
+                    now + float(seconds))
+        self._input_guard_until = until
         self._input_guard_cap = now + 2.0
+        nav_until = until if nav_seconds is None else now + float(nav_seconds)
+        self._input_guard_nav_until = min(
+            until, max(getattr(self, "_input_guard_nav_until", 0.0), nav_until))
         if why:
             print("[tv] 输入交接窗口 %.1fs（%s）" % (float(seconds), why), flush=True)
 
@@ -6007,6 +6356,11 @@ class NativeAppMixin:
             return
         if getattr(self, "_native_proc", None) is not None:
             return
+        # 黑幕必须第一个盖上去：下面的收尸、切页、特别是 enter_playback_mode()
+        # 的 xrandr 切模式都是阻塞调用（4K30 下能花几百毫秒）。以前幕布放在它们
+        # 后面，语音指令先在 _voice_launch_cmd 里把语音浮层收掉，再等 xrandr
+        # 返回才盖幕布 —— 这段空档桌面首页就整屏露出来了（音乐启动闪一回桌面）。
+        self._show_curtain(app.get("name") or "")
         self._kbd_close()
         try:
             self._native_scan.stop()
@@ -6024,10 +6378,8 @@ class NativeAppMixin:
         # 先切 1080p60 再拉应用：4K30 输出下 GPU 合成只有 ~12fps，怎么调解码
         # 都是 PPT。切换要在子进程创建前完成，应用窗口才会按新屏尺寸铺满。
         self._playback_mode = enter_playback_mode()
-        # 注意：这里**不能**立刻 self.hide()。应用建窗要 1~2 秒，中间那段
-        # 屏幕只有 X 根窗口（默认是灰色织纹），就是用户看到的"灰屏 1~2 秒"。
-        # 先盖黑幕，等子进程真的把窗口映射出来，_curtain_tick 再收起幕布。
-        self._show_curtain(app.get("name") or "")
+        # 注意：这里**不能**立刻 self.hide()，也绝不能把幕布盖在切模式之后：
+        # 黑幕一直盖到 _curtain_tick 确认子进程真的把窗口映射到前台。
         # 拉起应用这一下本身不该被当成操作（用户是"按 OK 打开"，那一下的自动
         # 重复不能落进新应用里）。
         self._guard_input(0.8, "拉起 %s" % (app.get("name") or "原生应用"))
@@ -6180,6 +6532,13 @@ class NativeAppMixin:
         self._native_proc = None
         self._native_cmd = ""
         print("[tv] 原生应用退出 code=%s，回首页" % code, flush=True)
+        # 原生应用独占前台时按键归应用消费，不经过启动器 notify()，所以
+        # _last_activity_at 还停在进应用之前。退出那一下本身就是用户操作：
+        # 回首页前必须重新计时并把 X saver 归零，否则播放期间攒下的旧空闲值
+        # 会让紧接着的一拍 _screen_idle_tick 立刻判定「已闲置 600s」直接关屏
+        #（真机：从红果TV按键退出，同毫秒 dpms=Off）。放在改 _native_proc
+        # 之后立刻做，赶在幕布收起/定时器下一拍之前。
+        self._screen_wake("原生应用退出")
         try:
             proc.deleteLater()
         except Exception:
@@ -6187,7 +6546,7 @@ class NativeAppMixin:
         self._hide_curtain()
         # 应用窗口刚消失、前台正回到桌面：这一瞬间的按键属于刚才那个应用
         # （典型就是"按 OK 退出"的那一下，它的自动重复会落在这里）。
-        self._guard_input(0.6, "应用退出，回桌面")
+        self._guard_input(0.6, "应用退出，回桌面", nav_seconds=0.0)
         # 先 show 再收拾残局：应用窗口已经没了，这段空档如果仍藏着启动器，
         # 屏幕上又是一片根窗口的灰（"退出时灰 1~2 秒"）。启动器是不透明全屏，
         # 先把它拉起来，后面的收尸、分辨率恢复都在它盖着的状态下做。
@@ -6199,6 +6558,12 @@ class NativeAppMixin:
             self.enter_kiosk()
         except RuntimeError:
             pass
+        # 应用窗口销毁后 X 焦点不会自动回到启动器；只依赖 3 秒一次的看门狗
+        # 会让用户回首页后的第一下方向键丢进空洞。这里立即拉一次，并在
+        # 300/900ms 再兜两次（给 openbox 完成窗口销毁留余量）。
+        self._restore_desktop_focus(force=True)
+        QTimer.singleShot(300, lambda: self._restore_desktop_focus(force=True))
+        QTimer.singleShot(900, lambda: self._restore_desktop_focus(force=True))
         # 退出也可能留下东西：应用自己没停掉的 mpv、或者它拉的子窗口。
         self._reap_stale_native("应用退出后")
         self._reap_orphan_mpv("应用退出后")
@@ -6470,6 +6835,17 @@ class NativeAppMixin:
     def _backend_idle_tick(self):
         """定时器：首页停留超过阈值就回收后端。"""
         try:
+            # 原生应用（直播/相册等）是独立全屏窗口，启动器的网页还停在 home，
+            # 只看 page_name() 会把仍在用的后端当空闲停掉：2.7.179 真机在直播
+            # 播放 5 分钟后触发回收 fntv-side@live，随后切台/重试全部 8765
+            # Connection refused。原生进程在跑时不算空闲；mpv 叠层播放同理。
+            if getattr(self, "_native_proc", None) is not None:
+                self._backend_idle_since = time.time()
+                return
+            nat = getattr(self, "_native", None)
+            if nat is not None and getattr(nat, "active", False):
+                self._backend_idle_since = time.time()
+                return
             if self.page_name() != "home":
                 self._backend_idle_since = time.time()
                 return
@@ -6493,6 +6869,25 @@ class ScreenVolumeMixin:
     """屏幕休眠与音量 OSD/热键。"""
 
     # ------------------------------------------------------ 屏幕休眠
+    def _note_activity(self):
+        """记录「人在操作」的时刻（cage/Xwayland 没有 MIT-SCREEN-SAVER 时的
+        空闲计时来源）。按键/鼠标/语音/手机遥控/面板控制命令、以及任何一次
+        显式唤醒都会刷新它。"""
+        try:
+            self._last_activity_at = time.monotonic()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _ui_idle_ms(self):
+        try:
+            last = float(getattr(self, "_last_activity_at", 0.0) or 0.0)
+            if last <= 0:
+                self._last_activity_at = time.monotonic()
+                return 0
+            return int(max(0.0, time.monotonic() - last) * 1000)
+        except Exception:  # noqa: BLE001
+            return 0
+
     def _screen_media_playing(self):
         """当前是否「有视频在播」——原生应用、播放器侧 mpv，或网页 video。
 
@@ -6569,11 +6964,28 @@ class ScreenVolumeMixin:
             return
         if not set_dpms(not blank):
             return
+        if blank:
+            # cage/Xwayland（包用户模式）没有 DPMS 扩展，xset 会打印
+            # “server does not have extension for dpms option” 并返回 0，
+            # 但内核态仍是 On。必须验现实，不能把失败当成功反复“关屏”。
+            try:
+                time.sleep(0.15)
+            except Exception:
+                pass
+            verify = (dpms_state() or "").strip().lower()
+            if verify and verify != "off":
+                if not getattr(self, "_screen_dpms_broken", False):
+                    self._screen_dpms_broken = True
+                    print("[tv] 当前显示环境不支持 DPMS（cage/Xwayland？），"
+                          "无法真正关闭显示器输出（dpms=%s）" % verify,
+                          flush=True)
+                return
         # X 的 saver 层会连带把 DPMS 打成 Off，恢复时就必须把它一起复位，
         # 否则留下一个还在激活态的 saver，下一轮输入/下一轮 tick 又黑回去。
         # 只在唤醒侧做：关屏侧靠 disable_x_auto_blank() 已经把 saver 关掉了。
         if not blank:
             reset_x_saver()
+            self._note_activity()
         self._screen_blanked = blank
         state = dpms_state() or "?"
         if blank:
@@ -6626,6 +7038,7 @@ class ScreenVolumeMixin:
         （1245979ms -> 2ms），所以这里统一用它，所有语音入口都覆盖到。
         """
         reset_x_saver()
+        self._note_activity()
         if force:
             self._screen_apply(False, force=True)
             if where:
@@ -6687,6 +7100,13 @@ class ScreenVolumeMixin:
         这里同时做两件事：自动 xrandr --auto 点亮输出；屏幕有效后强制重铺。
         """
         try:
+            # 2.7.207：cage 息屏会真正 disabled 输出，sysfs enabled 随之变成
+            # disabled。这里不能把「我们自己关的屏」当成开机时显示没起来去
+            # xrandr --auto 抢救——那样既启用不了，还会卡住事件循环、反复报
+            # “自动启用失败”，并让 idle tick 无法唤醒。醒屏由 _screen_apply
+            # 负责重新 enable 输出。
+            if getattr(self, "_screen_blanked", False):
+                return
             now = time.monotonic()
             if (display_status_needs_enable()
                     and now >= getattr(self, "_display_heal_next_at", 0.0)):
@@ -6720,20 +7140,32 @@ class ScreenVolumeMixin:
     def _screen_idle_tick(self):
         """每 10 秒：没视频 + 空闲够久 → 真关输出；有任何输入 → 立刻恢复。"""
         try:
+            if getattr(self, "_screen_dpms_broken", False):
+                return                      # 当前环境无 DPMS，别每 10 秒白试
             sec = desktop_conf_screen_idle()
             if sec <= 0:
                 return                      # 面板选了「不自动息屏」
-            if not display_output_ready():
+            if not getattr(self, "_screen_blanked", False) and not display_output_ready():
                 # 输出没点亮（显示器没接/未启用）时 xset force off 不会改 DRM
                 # dpms 状态，幂等判断失效会每 10 秒狂打「关闭显示器」；这里直接跳过。
+                # 但已经由我们息屏（cage disable 输出）时 enabled 本来就是
+                # disabled，必须继续跑，才能在有人操作后唤醒。
                 return
             self._screen_poll_media()
             playing = self._screen_media_playing()
-            idle = x_idle_ms()
+            xidle = x_idle_ms()
+            uii = self._ui_idle_ms()
+            # cage/Xwayland 无 MIT-SCREEN-SAVER（xidle=None）时退回启动器
+            # 自己记的输入活动时间；两者都有时取较大值（任一来源看到最近
+            # 有操作都算有人，宁可晚点息屏也别刚按完就黑屏）。
+            if xidle is None:
+                idle = uii
+            else:
+                idle = max(int(xidle), int(uii))
             # 排障：touch /tmp/fnos-tv-screen-debug，就每 10 秒打一行判定依据
             if os.path.exists("/tmp/fnos-tv-screen-debug"):
-                print("[tv] screen tick sec=%s playing=%r idle=%r" % (sec, playing, idle),
-                      flush=True)
+                print("[tv] screen tick sec=%s playing=%r idle=%r (x=%r ui=%r)"
+                      % (sec, playing, idle, xidle, uii), flush=True)
             if playing is None:
                 return                      # 还没问到，先不决定
             if playing:
@@ -6758,9 +7190,72 @@ class ScreenVolumeMixin:
         value = tv_volume.pct()
         return 0 if value is None else value
 
+    def _live_osd_path(self):
+        """直播进程的 OSD 请求文件（与 live_native._RUN_DIR 同一个目录）。"""
+        xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+        if not xdg:
+            return ""
+        d = os.path.join(xdg, "fnos-tv-live")
+        return os.path.join(d, "osd.json") if os.path.isdir(d) else ""
+
+    def _notify_live_osd(self, text, ms=2000, pct=None, muted=False):
+        """启动器全局抓了音量键，原生直播自己收不到；写请求文件让它把提示
+        画成主窗口内的子控件（cage 下启动器的独立顶层 OSD 会被直播盖住）。
+        2.7.202：带上 pct/muted，直播用统一 VolumeCard 画文字+橙色进度条。"""
+        path = self._live_osd_path()
+        if not path:
+            return False
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"seq": time.time_ns(), "text": str(text),
+                           "ms": int(ms), "pct": pct, "muted": bool(muted)}, fh,
+                          ensure_ascii=False)
+                fh.write("\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
+
+    def _music_osd_path(self):
+        """音乐TV 的 OSD 请求文件（与音乐进程读同一个 XDG_RUNTIME_DIR）。"""
+        xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+        return os.path.join(xdg, "fnos-tv-osd-music.json") if xdg else ""
+
+    def _notify_music_osd(self, text, ms=2000, pct=None, muted=False):
+        """音量键被启动器全局抓走，音乐TV 收不到按键；写请求文件让音乐窗口
+        自己把音量 OSD 画成主窗口子控件，否则提示会落到隐藏的启动器上。"""
+        path = self._music_osd_path()
+        if not path:
+            return False
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"seq": time.time_ns(), "text": str(text),
+                           "ms": int(ms), "pct": pct, "muted": bool(muted)}, fh,
+                          ensure_ascii=False)
+                fh.write("\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
+
+    def _show_volume_text(self, text, ms=2000, pct=None, muted=False):
+        """音量提示：原生直播/音乐在前台时交给应用窗口内画，否则用启动器 OSD。"""
+        self._note_activity()
+        if getattr(self, "_native_proc", None) is not None:
+            kind = self._voice_context()
+            if kind == "music" and self._notify_music_osd(text, ms, pct, muted):
+                return
+            if kind == "live" and self._notify_live_osd(text, ms, pct, muted):
+                return
+        self._volume_osd.flash(text, pct=pct, muted=muted, ms=ms)
+
     def _show_volume_osd(self, level: int):
         """屏幕中央显示音量 OSD，2 秒后自动消失。"""
-        self._volume_osd.flash(f"音量: {level}%", 2000)
+        self._show_volume_text(f"音量: {level}%", 2000, pct=level, muted=False)
 
     def _volume_persist_path(self):
         return tv_volume.persist_path()
@@ -6809,7 +7304,7 @@ class ScreenVolumeMixin:
     def _volume_apply(self, delta, label):
         level = self._volume_step(delta)
         if level is None:
-            self._volume_osd.flash("音量不可用", 1500)
+            self._show_volume_text("音量不可用", 1500)
             print("[tv] %s 失败（音频服务无响应）" % label, flush=True)
             return
         # 保留原来的日志格式：取证时用 grep VOLUME 一条就能看出「按键有没有到」。
@@ -6830,7 +7325,7 @@ class ScreenVolumeMixin:
         """静音开/关。"""
         state = tv_volume.toggle_mute()
         if state is None:
-            self._volume_osd.flash("音量不可用", 1500)
+            self._show_volume_text("音量不可用", 1500)
             return
         print("[tv] VOLUME_MUTE -> %s" % ("muted" if state else "unmuted"),
               flush=True)
@@ -6839,8 +7334,11 @@ class ScreenVolumeMixin:
         # 只会显得界面在刷两层。取消静音要闪一下 —— 角标消失不如一句话明确。
         if state:
             self._mute_badge.set_state(True)
+            # 原生应用前台时启动器角标被全屏窗口盖住，静音也要给一次应用内提示。
+            if getattr(self, "_native_proc", None) is not None:
+                self._show_volume_text("静音", 2000, pct=tv_volume.pct(), muted=True)
         else:
-            self._volume_osd.flash("取消静音", 1200)
+            self._show_volume_text("取消静音", 1200, pct=tv_volume.pct(), muted=False)
             self._mute_badge.set_state(False)
 
     # ---- 会话级音量键：启动器独占，前台是谁都收得到 ----
@@ -7457,7 +7955,7 @@ class WebRuntimeMixin:
         才会立刻可见；进入应用页时 remap 回来。"""
         print("[tv] _web_surface_map show=%s" % show, flush=True)
         try:
-            tree = subprocess.run(["/usr/bin/xwininfo", "-root", "-tree"],
+            tree = subprocess.run([_tool("xwininfo"), "-root", "-tree"],
                                   capture_output=True, text=True, timeout=3).stdout
         except Exception as e:
             print("[tv] xwininfo failed: %s" % e, flush=True)
@@ -7471,7 +7969,7 @@ class WebRuntimeMixin:
         def is_ancestor_of_me(gid):
             """gid 的 -children 里是否直接包含主窗口（即 gid 是外壳层）。"""
             try:
-                out = subprocess.run(["/usr/bin/xwininfo", "-id", hex(gid), "-children"],
+                out = subprocess.run([_tool("xwininfo"), "-id", hex(gid), "-children"],
                                      capture_output=True, text=True, timeout=3).stdout
                 return me_hex in out
             except Exception:
@@ -7500,9 +7998,9 @@ class WebRuntimeMixin:
             print("[tv] SURFACE gid=%s op=%s" % (hex(gid), "map" if show else "unmap"), flush=True)
             try:
                 if show:
-                    subprocess.run(["/usr/bin/xdotool", "windowmap", hex(gid)], timeout=3)
+                    subprocess.run([_tool("xdotool"), "windowmap", hex(gid)], timeout=3)
                 else:
-                    subprocess.run(["/usr/bin/xdotool", "windowunmap", hex(gid)], timeout=3)
+                    subprocess.run([_tool("xdotool"), "windowunmap", hex(gid)], timeout=3)
                 print("[tv] surface %s %s ok" % (hex(gid), "map" if show else "unmap"), flush=True)
             except Exception as e:
                 print("[tv] surface %s op failed: %s" % (hex(gid), e), flush=True)
@@ -7644,18 +8142,61 @@ class WebRuntimeMixin:
                 return
             if time.monotonic() < getattr(self, "_input_guard_until", 0.0):
                 return
-            if self.isActiveWindow():
+        except (RuntimeError, AttributeError):
+            pass
+        self._restore_desktop_focus()
+
+    def _restore_desktop_focus(self, force=False):
+        """把 X 键盘焦点拉回启动器窗口。
+
+        不能只看 Qt 的 isActiveWindow()：原生应用窗口销毁后，Qt 可能已经认为
+        自己 active，但 X 的输入焦点还停在已消失的窗口/root 上，遥控器第一下
+        方向键就落空了（2.7.154 真机回归实测，要等 3 秒定时器才恢复）。这里
+        直接比对 xdotool 的真实 activewindow，不一致就立刻 activate + focus。
+
+        2.7.204：cage/Xwayland 无 WM，xdotool getactivewindow 必然失败
+        （_NET_ACTIVE_WINDOW 不存在）。以前失败 → active=0 → 每次 3 秒看门狗
+        都无条件 raise/activateWindow + windowactivate/windowfocus，首页焦点
+        反复被重置。现在先查再动；非强制（周期看门狗）查不到焦点时直接返回，
+        不再打扰桌面。强制路径（退出应用回首页）保持原来的拉焦点动作。
+        """
+        if not force and getattr(self, "_native_proc", None) is not None:
+            return
+        wid = 0
+        try:
+            wid = int(self.winId())
+        except (RuntimeError, AttributeError):
+            pass
+        active = None
+        try:
+            out = subprocess.run(["xdotool", "getactivewindow"],
+                                 capture_output=True, text=True, timeout=2)
+            if out.returncode == 0 and (out.stdout or "").strip().isdigit():
+                active = int(out.stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            active = None
+        if not force:
+            # 周期看门狗：已知窗口就是焦点，或环境根本不支持查询（无 WM）且
+            # Qt 认为自己在激活态/至少可见 —— 都不要动它。
+            if active == wid and wid:
                 return
+            if active is None:
+                # 查询不到（cage/Xwayland 无 EWMH WM）：周期看门狗不抢焦点，
+                # 退出原生应用回首页走 force=True 的显式拉焦点路径。
+                return
+        try:
+            self.raise_()
+            self.activateWindow()
         except (RuntimeError, AttributeError):
             pass
         try:
-            wid = hex(self.winId())
-            out = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True, timeout=2)
-            active = out.stdout.strip()
-            out2 = subprocess.run(["xdotool", "getwindowname", wid], capture_output=True, text=True, timeout=2)
-            mine = out2.stdout.strip()
-            if active and mine and active != mine:
-                subprocess.run(["xdotool", "windowactivate", wid], capture_output=True, timeout=2)
+            if not wid or active == wid:
+                return
+            hwid = hex(wid)
+            subprocess.run(["xdotool", "windowactivate", hwid],
+                           capture_output=True, timeout=2)
+            subprocess.run(["xdotool", "windowfocus", hwid],
+                           capture_output=True, timeout=2)
         except Exception:
             pass
 
@@ -7733,7 +8274,7 @@ class VoiceControlMixin:
                     "%s(%s)" % (os.path.basename(p), n) for p, n in devs), flush=True)
             elif watcher.last_error:
                 self._voice_key_logged = True
-                print("[tv] 遥控器语音键读不到设备：%s（检查 60-fnos-tv-remote.rules）"
+                print("[tv] 遥控器语音键读不到设备：%s（检查进程是否在 input 组）"
                       % watcher.last_error, flush=True)
         for _ in watcher.poll():
             print("[voice] 遥控器语音键 -> 切换语音", flush=True)
@@ -8031,6 +8572,7 @@ class VoiceControlMixin:
 
     def _ctl_apply(self, req):
         """手机遥控控制口：按动作名分到对应业务域处理函数。"""
+        self._note_activity()
         t = str(req.get("t") or "")
         group = self._CTL_ACTION_GROUPS.get(t)
         if group is None:
@@ -10093,6 +10635,12 @@ class VoiceControlMixin:
     def _voice_launch_cmd(self, cmd, tries=0, wd_retry=False):
         """替换正在跑的原生应用；旧进程退出需要几百毫秒，轮询等它让位。"""
         if tries == 0:
+            # 先盖黑幕再收语音浮层：浮层是全屏黑幕之上的胶囊，收掉它时下面的
+            # 幕布已经就位，屏幕只会由胶囊切成纯黑，不会露出桌面首页。
+            # （以前先收浮层、再进 _launch_native 盖幕布，中间隔着收尸和
+            # enter_playback_mode() 的 xrandr 阻塞，桌面会整屏闪出来。）
+            if self.isVisible():
+                self._show_curtain("语音启动")
             # 只收浮层，队列留着——「打开影视TV」后面紧跟的「播放中央一台」
             # 还要接着跑，不能被这一句顺手清掉
             self._voice_hide_ui()
@@ -11056,6 +11604,7 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
 
     def _init_overlays(self):
         """退出确认、音量 OSD 与静音角标。"""
+        self._last_activity_at = time.monotonic()
         # 「双击返回退出应用」状态机
         self.exit_confirming = False
         self.exit_hint = ElevatedOsd(self, font_px=30, pad="24px 48px")
@@ -11072,8 +11621,14 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         self.exit_hint.hide()
         self.exit_hint.setGeometry(self.central.rect())
 
-        # 音量 OSD 提示：按音量加减键时屏幕中央显示当前音量，2秒后自动消失
-        self._volume_osd = ElevatedOsd(self, font_px=36)
+        # 音量 OSD 提示：按音量加减键时屏幕中央显示当前音量，2秒后自动消失。
+        # 2.7.202：改用全应用统一的 VolumeCard（圆角卡片+橙色进度条，居中），
+        # 与音乐TV/直播/影视TV 同一实现；旧包回退 ElevatedOsd。
+        if _VolumeCard is not None:
+            self._volume_osd = _VolumeCard(None, top_level=True)
+        else:
+            self._volume_osd = ElevatedOsd(self, font_px=36)
+            self._volume_osd.flash = lambda text, ms=2000, pct=None, muted=False, **kw: ElevatedOsd.flash(self._volume_osd, text, ms)
         self._volume_osd_timer = QTimer(self)
         self._volume_osd_timer.setSingleShot(True)
         self._volume_osd_timer.timeout.connect(self._volume_osd.hide)
@@ -11211,6 +11766,7 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         # 另一个来源是交接窗口：应用窗口刚销毁/刚建出来的一两百毫秒里，按键的
         # 归属本来就是模糊的，不该让桌面再执行一遍。
         self._input_guard_until = 0.0     # 此刻之前收到的按键一律丢弃
+        self._input_guard_nav_until = 0.0 # 交接窗口内方向键的短保护截止时间
         self._input_guard_cap = 0.0       # 被自动重复顺延的上限
         self._nav_repeat_at = 0.0         # 首页/列表按住连移的上一次放行时间
         self._home_focus_idx = 0          # 首页焦点记忆（退出应用回来不跳回第一个）
@@ -11233,6 +11789,7 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         app = QApplication.instance()
         if isinstance(app, TVApplication):
             app.key_handler = self._handle_key
+            app.activity_hook = self._note_activity
         else:
             app.installEventFilter(self)
         self._kiosk_focus_timer = QTimer(self)
@@ -11596,7 +12153,7 @@ def restart_audio_server():
                 os.remove(os.path.join(rt, name))
             except OSError:
                 pass
-        subprocess.run(["/usr/bin/pulseaudio", "--daemonize=yes",
+        subprocess.run([_tool("pulseaudio"), "--daemonize=yes",
                         "--exit-idle-time=-1", "--disallow-exit"],
                        capture_output=True, timeout=10)
         time.sleep(1.5)
@@ -12141,7 +12698,54 @@ def _is_junk_sink(name):
     """
     n = name.lower()
     return ("pcspkr" in n or "snd_pcsp" in n or n.endswith(".beep")
-            or n.endswith(".echo-cancel"))
+            or n.endswith(".echo-cancel")
+            # module-always-sink 建的占位输出：没有任何真实声卡时才会出现。
+            # 不能把它当成可用设备，否则「保持默认输出」会锁死在无声的
+            # auto_null 上，真实 HDMI/模拟 sink 永远没机会被选中。
+            or n == "auto_null" or n.startswith("auto_null."))
+
+
+_AUDIO_NULL_RESTART_AT = 0.0
+
+
+def _physical_audio_card_ids(root="/proc/asound"):
+    """有真实声卡时返回它的 id 列表；pcsp 蜂鸣器/loopback 这类虚拟卡不算。"""
+    out = []
+    for path in sorted(glob.glob(os.path.join(root, "card*", "id"))):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                ident = fh.read().strip()
+        except OSError:
+            continue
+        low = ident.lower()
+        if not low or "pcsp" in low or "loopback" in low:
+            continue
+        out.append(ident)
+    return out
+
+
+def _has_physical_audio_card():
+    return bool(_physical_audio_card_ids())
+
+
+def _should_restart_for_null_sink():
+    """有真实声卡却只有假输出时，允许重启 PulseAudio（60 秒冷却）。
+
+    典型现场（全新 fnOS，2.7.163 momo）：旧 pulseaudio 启动时没挂到随包
+    alsa-mixer profile-set，声卡一个都没建出来；但进程还活着、native socket
+    也在，所以 ensure_audio 的「pactl 不通才重启」不会触发，它只会一直看到
+    auto_null。升级后新会话的 bwrap 挂载已补齐，但 pid 1 的旧 pulseaudio
+    会跨会话存活；这里识别出「有硬件卡却只有 auto_null」后主动重启一次，
+    新进程就能按 profile-sets 建出 HDMI / 模拟 sink。
+    """
+    global _AUDIO_NULL_RESTART_AT
+    if not _has_physical_audio_card():
+        return False
+    now = time.time()
+    if now - _AUDIO_NULL_RESTART_AT < 60.0:
+        return False
+    _AUDIO_NULL_RESTART_AT = now
+    return True
 
 
 def _manual_sink_conf():
@@ -12280,20 +12884,35 @@ def ensure_audio(verbose=False):
                                capture_output=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             pass
-        text = subprocess.run(["pactl", "list", "sinks"], capture_output=True,
-                              text=True, timeout=5,
-                              env=dict(os.environ, LANG="C", LC_ALL="C")).stdout
-        sinks = _parse_sinks(text)
-        # 蜂鸣器不是喇叭：留在候选里就会把"保持上次选择"这条规则锁死在它身上
+        def _read_sinks():
+            text = subprocess.run(["pactl", "list", "sinks"], capture_output=True,
+                                  text=True, timeout=5,
+                                  env=dict(os.environ, LANG="C", LC_ALL="C")).stdout
+            return _parse_sinks(text)
+
+        sinks = _read_sinks()
+        # 蜂鸣器 / auto_null 不是喇叭：留在候选里就会把"保持上次选择"这条
+        # 规则锁死在它们身上，真实 HDMI/模拟输出永远没机会被选中。
         real = {n: i for n, i in sinks.items() if not _is_junk_sink(n)}
+        if sinks and not real and _should_restart_for_null_sink():
+            print("[tv] 有真实声卡但只有假输出（auto_null/蜂鸣器）：重启 PulseAudio 重新加载声卡配置",
+                  flush=True)
+            if restart_audio_server():
+                time.sleep(1.0)
+                try:
+                    ensure_audio_profiles(verbose=verbose)
+                except Exception:               # noqa: BLE001
+                    pass
+                sinks = _read_sinks()
+                real = {n: i for n, i in sinks.items() if not _is_junk_sink(n)}
         if real:
             sinks = real
         elif sinks:
-            # 只剩蜂鸣器这一类假输出，说明真声卡压根没建出 sink（见
-            # ensure_audio_profiles）。这时候把默认输出设成蜂鸣器，等于把
+            # 只剩蜂鸣器/auto_null 这类假输出，说明真声卡压根没建出 sink（见
+            # ensure_audio_profiles）。这时候把默认输出设成假输出，等于把
             # 「没有声音」钉死在这台机器上，下次开机也照抄这份默认值 ——
             # 真机（2026-12-10）就是这么把电视弄哑的，宁可不动。
-            print("[tv] 只有蜂鸣器一类的假输出，暂不改默认输出（等声卡 sink 建出来）",
+            print("[tv] 只有蜂鸣器或 auto_null 一类的假输出，暂不改默认输出（等声卡 sink 建出来）",
                   flush=True)
             return
         if not sinks:

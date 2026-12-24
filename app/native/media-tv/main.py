@@ -35,6 +35,16 @@ from ui.pages.settings import SettingsPage
 from ui.pages.account import AccountPage
 from ui.pages.search import SearchPage
 
+# 2.7.202：音量 OSD 统一实现（/usr/local/bin/tv_volume_osd.py，随包部署；本地源码回退到 app/server）
+try:
+    from tv_volume_osd import VolumeCard
+except ImportError:
+    for _cand in (os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + "/server",
+                  "/usr/local/bin"):
+        if os.path.isfile(os.path.join(_cand, "tv_volume_osd.py")) and _cand not in sys.path:
+            sys.path.insert(0, _cand)
+    from tv_volume_osd import VolumeCard
+
 # 已经在跑的这个窗口，用这条 socket 接「再搜一个」。
 # 为什么需要它：语音说「播放某某」以前走的是启动器的「替换正在跑的应用」——
 # 先 terminate 再起新进程，用户看到的是影视TV 整个退一遍、再从头加载。
@@ -359,86 +369,23 @@ def _toggle_sink_mute():
         pass
 
 
-class VolumeOSD(QWidget):
-    """音量提示条（独立 override-redirect 窗口，盖在全屏视频上也看得见）。
+class VolumeOSD(VolumeCard):
+    """音量提示：改用全应用统一的 VolumeCard（居中圆角卡片+橙色进度条）。
 
-    以前它是主窗口的原生子控件：主窗口是 WM 管的 fullscreen，mpv 的视频层和它
-    在同一个顶层窗口里抢层级，真机上出现过「音量调得动、提示看不见」。
-    现在和启动器的 ElevatedOsd、直播的 OSD 一样绕过 WM
-    （X11BypassWindowManagerHint）自己叠层 —— 这条路径只在启动器没抓走音量键
-    （兜底）时才会走到，但两条路径都必须能看见提示。
+    独立 override-redirect 顶层窗（top_level=True），盖在全屏视频上也看得见。
+    以前是顶部横向蓝条，跟音乐TV/直播各一套样式；2.7.202 起统一。
     """
 
     def __init__(self):
-        super().__init__(None,
-                         Qt.WindowType.Tool
-                         | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.WindowStaysOnTopHint
-                         | Qt.WindowType.X11BypassWindowManagerHint
-                         | Qt.WindowType.WindowTransparentForInput
-                         | Qt.WindowType.WindowDoesNotAcceptFocus)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        super().__init__(None, top_level=True)
         self.level = 50
         self.muted = False
-        self.hide()
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.hide)
 
     def show_level(self, level, muted=False):
         self.level = max(0, min(100, int(level or 0)))
         self.muted = bool(muted)
-        scr = QApplication.primaryScreen().geometry()
-        bw = int(scr.width() * 0.22)
-        bh = int(scr.width() * 0.055)
-        self.setGeometry(scr.x() + int((scr.width() - bw) / 2),
-                         scr.y() + int(scr.width() * 0.07), bw, bh)
-        self.show()
-        self.raise_()
-        try:      # override-redirect 窗口不受 WM 管理，自己压到最上层
-            subprocess.run(["xdotool", "windowraise", str(int(self.winId()))],
-                           capture_output=True, timeout=2)
-        except Exception:
-            pass
-        self.update()
-        self._timer.start(2200)
-
-    def paintEvent(self, ev):
-        from PyQt6.QtCore import QRectF
-        from PyQt6.QtGui import QFontMetrics
-        p = QPainter(self)
-        try:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            r = QRectF(self.rect())
-            # 先把整窗口刷黑：没有合成器，透明区域会露成上一条内容的残影
-            p.fillRect(self.rect(), QColor(0, 0, 0))
-            p.setBrush(QColor(0, 0, 0, 225))
-            p.setPen(QColor(255, 255, 255, 40))
-            p.drawRoundedRect(r, r.height() * 0.28, r.height() * 0.28)
-            # 文字
-            label = "静音" if self.muted else "音量 %d%%" % self.level
-            p.setPen(QColor("#f2f3f5"))
-            f = T.F_normal(30)
-            p.setFont(f)
-            fm = QFontMetrics(f)
-            tw = fm.horizontalAdvance(label)
-            bar_w = r.width() - tw - T.S(70)
-            bar_x = r.left() + T.S(30)
-            bar_y = r.center().y()
-            p.drawText(int(bar_x), int(bar_y + fm.ascent() / 2 - 2), label)
-            # 进度条
-            track = QRectF(bar_x + tw + T.S(24), r.center().y() - T.S(6), bar_w - T.S(40), T.S(12))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 255, 255, 55))
-            p.drawRoundedRect(track, track.height() / 2, track.height() / 2)
-            fill = QRectF(track)
-            fill.setWidth(track.width() * (0 if self.muted else (self.level / 100.0)))
-            p.setBrush(QColor("#4f7cff") if not self.muted else QColor(120, 120, 130))
-            p.drawRoundedRect(fill, track.height() / 2, track.height() / 2)
-        finally:
-            p.end()
+        text = "静音" if self.muted else "音量: %d%%" % self.level
+        self.flash(text, pct=self.level, muted=self.muted, ms=2200, center=True)
 
 
 class MainWindow(QWidget):

@@ -1,35 +1,9 @@
 #!/bin/bash
-# 升级前：备份现有配置 + 采集回滚快照（幂等）
+# 升级前（包用户）：备份配置到应用私有 var，不触碰 /var/lib 系统目录。
 set -u
-mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
-HERE="$(cd "$(dirname "$0")" && pwd)"
-step() { [ -f "${HERE}/record_step.py" ] && python3 "${HERE}/record_step.py" "$@" >/dev/null 2>&1 || true; }
-step upgrade init 1 "upgrade_init 开始"
+mkdir -p "${TRIM_PKGVAR:-/tmp}/backup" 2>/dev/null || true
 if [ -f "${TRIM_PKGETC}/desktop.conf" ]; then
-    cp -f "${TRIM_PKGETC}/desktop.conf" "${TRIM_PKGVAR}/desktop.conf.bak" 2>/dev/null
+    cp -f "${TRIM_PKGETC}/desktop.conf" "${TRIM_PKGVAR}/backup/desktop.conf.pre-upgrade" 2>/dev/null || true
 fi
-
-# 升级期间面板/会话/启动器会按预期重启：先给本地探活打维护窗口，避免误报。
-# 30 分钟自动过期；upgrade_callback 成功完成后会提前清除。
-MON_DIR="/var/lib/fnos-desktop/monitor"
-mkdir -p "${MON_DIR}" 2>/dev/null
-chmod 0700 "${MON_DIR}" 2>/dev/null
-printf '{"until":%d,"reason":"upgrade"}\n' "$(( $(date +%s) + 1800 ))" \
-    > "${MON_DIR}/maintenance.json" 2>/dev/null
-chmod 0600 "${MON_DIR}/maintenance.json" 2>/dev/null
-
-# 回滚快照：脚本随新包 cmd/ 进来，不依赖磁盘上旧版 panel.py。
-if [ -f "${HERE}/ops_snapshot.py" ]; then
-    PYBIN=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
-    if OUT=$("${PYBIN}" "${HERE}/ops_snapshot.py" --trigger upgrade 2>&1); then
-        step upgrade snapshot 1 "${OUT}"
-        echo "[upgrade_init] 回滚快照：${OUT}" >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
-    else
-        step upgrade snapshot 0 "${OUT}"
-        echo "[upgrade_init] 回滚快照失败：${OUT}" >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
-    fi
-else
-    step upgrade snapshot 0 "ops_snapshot.py 缺失"
-    echo "[upgrade_init] 回滚快照脚本缺失（cmd/ops_snapshot.py）" >> "${TRIM_PKGVAR}/install.log" 2>/dev/null
-fi
+echo "升级前备份完成"
 exit 0

@@ -1,7 +1,0 @@
-[Unit]
-Description=老米TV桌面 硬件驱动（%i）
-
-[Service]
-Type=oneshot
-ExecStart=@@PY@@ @@PANEL@@ hw-op %i
-TimeoutStartSec=0

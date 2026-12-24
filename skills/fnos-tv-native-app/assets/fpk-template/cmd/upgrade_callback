@@ -1,5 +1,5 @@
 #!/bin/bash
-# upgrade_callback —— 升级完文件后与全新安装做同一套事（重置 systemd 单元 + 重新注册磁贴）
+# upgrade_callback —— 升级完文件后与全新安装做同一套幂等配置（不重装 systemd/不写数据库）。
 set -u
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 exec "$SELF_DIR/install_callback"

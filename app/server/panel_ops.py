@@ -1,11 +1,14 @@
 # coding: utf-8
 """本地主动探活与本地告警（P0 灰度/回滚/监控/告警基础）。
 
-由 fnos-tv-monitor.timer 每 30 秒以 root 调 `panel.py ops-monitor --once`：
+旧 root 架构的本地探活模块（2.7.144 包用户模式安装流程不再启用对应的 fnos-tv-monitor.timer）：
+
+- 旧入口：fnos-tv-monitor.timer 每 30 秒以 root 调 `panel.py ops-monitor --once`；
 - 检查面板 HTTP、systemd、会话/launcher 进程、控制口、硬依赖、安装失败；
-- 写入 root 独占目录 /var/lib/fnos-desktop/monitor/{status.json,alerts.jsonl}；
+- 状态路径按历史 root 目录 /var/lib/fnos-desktop/monitor/ 设计；
 - 同一故障按阈值防抖、只发一次告警/一次恢复；维护窗口内抑制预期重启告警。
-不依赖外部服务与 Python 第三方库；不修改系统状态。
+
+保留该模块仅供历史测试与迁移参考；新代码不要再依赖 systemd/lightdm 字段。
 """
 import datetime
 import hashlib

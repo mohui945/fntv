@@ -7,8 +7,9 @@
 evdev 转换时直接丢弃 —— X 层根本不存在这个键，XGrabKey / Qt 的 keyPressEvent
 都收不到，日志里也不会有任何痕迹。
 
-唯一可靠的路子是自己读 /dev/input/eventN。设备接口的读权限由随包安装的
-60-fnos-tv-remote.rules 给到 Users 组（0640），不需要 root。
+唯一可靠的路子是自己读 /dev/input/eventN。包用户模式下，进程通过
+config/privilege 的 join-groups（audio/video/render/input）获得 input 组权限，
+不需要 root；旧的 60-fnos-tv-remote.rules 仅在旧 root 架构下使用，不会安装到宿主。
 
 为什么要独立线程
 ----------------

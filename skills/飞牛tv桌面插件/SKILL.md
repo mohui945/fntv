@@ -12,10 +12,19 @@ description: 给飞牛TV桌面（fnos-desktop / fnos-tv-desktop）写、改、�
 `plugins/examples/sysmon.py`（读本机 `/proc`，2 秒 `p.push` 实时刷新）、
 `plugins/examples/weather.py`（联网取数 + 内置图标）、`docs/plugin-api.md`（接口全文）。
 
-内置插件（天气 `weather`、仪表盘 `sysmon`、桌面豆芽 `pet_douya`）随桌面包部署在
-`app/server/builtin-plugins/`（打包时从 `plugins/examples/` 拷入），安装时写进注册表但
-默认 `enabled=false`，面板里点「启用」才上桌面；内置插件只能停用、不能卸载。用户上传的插件
-安装到 `/var/lib/fnos-tv/plugins/<id>/<version>/main.py`。
+内置插件（天气 `weather`、仪表盘 `sysmon`、桌面豆芽 `pet_douya`）源码在
+`plugins/examples/`，打包时拷进 `app/server/builtin-plugins/`；安装后写进注册表但
+默认 `enabled=false`，面板里点「启用」才上桌面；内置插件只能停用、不能卸载。
+升级时包里的内置插件源码会刷新，但用户选择的启用状态和首页位置保持不变。
+
+**当前是包用户运行模式（2.7.144 起 `run-as=package`，用户 `fnos-desktop`，uid 999）**：
+应用装在 `/vol1/@appcenter/fnos-desktop`，应用数据在
+`/vol1/@appdata/fnos-desktop/runtime`。面板和桌面都跑在一个 bwrap 运行时命名空间里：
+命名空间内 `/var/lib/fnos-tv` 对应宿主机
+`/vol1/@appdata/fnos-desktop/runtime/var/lib/fnos-tv`；命名空间内 `/usr/local/bin`
+对应宿主机 `/vol1/@appdata/fnos-desktop/runtime/bin`。用户上传的插件最终落在
+运行时数据目录的 `plugins/<id>/<version>/main.py`。旧文档里的 root、`/usr/local/apps`、
+lightdm / Xorg 流程已经不再适用。
 
 ## 流程
 
@@ -31,7 +40,9 @@ description: 给飞牛TV桌面（fnos-desktop / fnos-tv-desktop）写、改、�
    - 拿不到数据就写 `—`（或 `fallback_text`），别把读失败画成 0——用户会以为机器真空着。
 4. **离屏预览，再装**：
    ```bash
-   QT_QPA_PLATFORM=offscreen /usr/bin/python3 scripts/preview_tile.py \
+   cd /vol2/1000/fnos-tv-desktop
+   QT_QPA_PLATFORM=offscreen /usr/bin/python3 \
+       skills/飞牛tv桌面插件/scripts/preview_tile.py \
        plugins/examples/sysmon.py --size 1x2 --out /tmp/tile.png
    ```
    脚本按真机几何算单元格与圆角（和启动器 `home_metrics` 同一套比例；默认按 4K 屏逻辑尺寸
@@ -40,40 +51,51 @@ description: 给飞牛TV桌面（fnos-desktop / fnos-tv-desktop）写、改、�
    联网插件在预览里通常是「正在获取…」那一帧，正常。
    脚本要 PyQt6 + 仓库本体，只在 laomi 上跑得起来；云主机 / Windows 上只读文档，写代码、
    预览、装插件、打包装机都回 laomi 做。
-5. **装到真机**（写 `/var/lib/fnos-tv`，要 root）：
+5. **装到真机（只走面板上传，不用 root）**：
+   打开 `http://<TV>:5666/` 的「桌面插件」页，上传单个 `.py`（接口是
+   `POST /api/tv-plugins/upload`）。**不要**在宿主机执行旧文档里的
+   `sudo fnos-tv-plugin install`：包用户模式下 `/var/lib/fnos-tv` 只存在于桌面/面板的
+   bwrap 运行时命名空间里，宿主机直接跑 CLI 会写到宿主机根文件系统的 `/var/lib/fnos-tv`，
+   桌面根本看不到。单文件先校验可以用仓库里的只读命令：
    ```bash
-   cd /vol2/1000/fnos-tv-desktop
-   sudo fnos-tv-plugin install plugins/examples/<id>.py
-   fnos-tv-plugin list
+   python3 app/server/tv_plugin_register.py validate plugins/examples/<id>.py
    ```
-   桌面 3 秒内发现注册表变了，新插件自动进首页空格；放不下就不上首页（面板里仍显示已装）。
-   日志：`fnos-tv-plugin logs <id>`，文件优先在 `/var/lib/fnos-tv/plugin-logs/<id>.log`
-   （落不了才退到 `~/.cache/fnos-tv/plugins/logs/<id>.log`）。
+   面板上传成功后，桌面约 3 秒内发现注册表变化并重载：已启用插件自动进首页空格；放不下
+   就不上首页（面板里仍显示已装）。也可以只读查看宿主机上的运行时注册表：
+   `/vol1/@appdata/fnos-desktop/runtime/var/lib/fnos-tv/plugins.json`。
+   日志优先在 `.../runtime/var/lib/fnos-tv/plugin-logs/<id>.log`，目录不存在时 launcher
+   会回退到 `/vol1/@apphome/fnos-desktop/.cache/fnos-tv/plugins/logs/<id>.log`
+   （momo 当前就是后一个路径）。
 6. **截图验证**：
-   ```bash
-   export XAUTHORITY=/var/run/lightdm/root/:0 DISPLAY=:0
-   import -window root /tmp/x.png && convert /tmp/x.png -resize 1400x /tmp/x_s.png
-   # 磁贴特写：convert /tmp/x.png -crop 760x1010+60+40 +repage -resize 420x /tmp/tile.png
-   ```
+   当前包用户模式是 cage + Xwayland，没有 lightdm，也没有
+   `/var/run/lightdm/root/:0`。Wayland socket 在宿主机
+   `/vol1/@appdata/fnos-desktop/runtime/run/user/999/wayland-0`（命名空间内
+   `/run/user/999/wayland-0`）；Xwayland 的 `DISPLAY=:0`，X11 socket 经
+   `/vol1/@appdata/fnos-desktop/runtime/tmp/.X11-unix/X0` 中继。用这台机器已有的
+   Wayland screencopy 或 X11 抓屏工具截图，不要再 `export XAUTHORITY=/var/run/lightdm/root/:0`，
+   电视上也不一定有 ImageMagick。
    交付给用户前必须 `FileBatchUpload` 换成 `https://aka.doubaocdn.com/...`——
    本地路径放到 `<RichMediaCard>` 里用户看到的只是「暂不支持查看」。
 7. **补测试 + 记一笔**：插件行为用 `tests/test_plugin_sysmon.py` 那套写法（stub 掉
    `fntv_plugin` 再 exec，否则 import 期 `p.run()` 会卡住）。全量跑：
-   `PATH=/usr/bin:$PATH /usr/bin/python3 -m pytest -q tests`（root 下仓库目录只读时，
-   临时文件相关的用例会假失败，提权/可写目录下重跑）。动了示例插件就升 `manifest` 版本并在
-   changelog 写一条。
+   `PATH=/usr/bin:$PATH /usr/bin/python3 -m pytest -q tests`（仓库目录只读时，临时文件
+   相关的用例可能假失败，换可写的临时目录/工作副本重跑）。动了示例插件就升清单里的
+   `version` 并在项目维护日志记一条。
 
 ## 硬约束
 
 插件跑在**独立子进程**里（每个插件一条 stdio 一行 JSON，互不拖死）；2.7.35 起套进 `bwrap`
 沙箱，2.7.83 起拿不到 bwrap 就**拒绝运行**插件（fail-closed，面板也会拒绝启用，不再退回直跑）。
-沙箱把 `/home`、`/root`、`/tmp`、`/var`、`/run` 与 `/vol1`–`/vol4` 换成空 tmpfs，`/proc` 单独挂载，
-只留系统目录（只读）、插件代码（只读）和 `ctx.data_dir`（可写）。所以插件读不到桌面用户的
-家目录、WebEngine profile 和桌面进程的 environ。
+包用户模式下 `_sandbox_bin()` 优先用 `$FNOS_TV_VENDOR/bin/bwrap`（实机即
+`/vol1/@appcenter/fnos-desktop/vendor/bin/bwrap`），没有才退回 `/usr/bin/bwrap`。
+沙箱把 `/home`、`/root`、`/tmp`、`/var`、`/run` 与 `/vol1`–`/vol4`、`/media`、`/mnt`、`/opt`、
+`/srv`、`/boot` 换成空 tmpfs，`/proc` 单独挂载，只留系统目录（只读）、插件代码（只读）和
+`ctx.data_dir`（可写）。所以插件读不到桌面用户的家目录、WebEngine profile 和桌面进程的 environ。
 
 | 项 | 规则 |
 |---|---|
-| 依赖 | 只用标准库；电视上没有 pip |
+| 依赖 | 只用标准库；电视上没有 pip，也不要在单文件里自带依赖 |
+| 安装 | 只支持面板「桌面插件」上传 `.py`；不要用宿主机 `sudo fnos-tv-plugin install` |
 | 单文件 | ≤ 512KB，`PLUGIN` 必须字面量 |
 | 尺寸 | 写格子不写像素；4K/1080 共用一份版面等比放大 |
 | `id` | 2–32 位小写字母数字 `_` `-`；装上后不能改，改了就是另一个插件，位置和数据都丢 |
@@ -112,8 +134,9 @@ description: 给飞牛TV桌面（fnos-desktop / fnos-tv-desktop）写、改、�
 - 位置插值、翻面、按帧播放在桌面做。插件每帧推坐标 = 每帧一次 socket 通信 + 整卡重绘，别这么写。
 - 两种引擎：帧版（`engine` 缺省，base64 内联 PNG，单文件 ≤512KB，`pet.fps` 2–24，
   出图用 `ARGB32_Premultiplied`，合成要预乘 alpha，直给 ARGB32 边缘会有黑边）；
-  骨骼版（`pet.engine = "rig"`，`pet.assets` 指贴图目录，如 `pet_douya`，`pet_rig.py`
-  按 60fps 实时绘制，`pet.fps` 最高 60，`pet.size` 可到 720）。示例见 `plugins/examples/pet_douya.py`。
+  骨骼版（`pet.engine = "rig"`，`pet.assets` 指贴图目录名，如 `pet_douya`，贴图由桌面部署在
+  `/usr/local/share/fnos-tv/pet/<id>/`，`pet_rig.py` 按 60fps 实时绘制，`pet.fps` 最高 60，
+  `pet.size` 可到 720）。示例见 `plugins/examples/pet_douya.py`。
 
 节拍就是代价：`pet.fps` 由插件给（帧版 2–24，骨骼版 2–60）；静止帧率给走动的一半，
 且不快于 8。真机 4K 实测（帧版）：
@@ -141,6 +164,16 @@ description: 给飞牛TV桌面（fnos-desktop / fnos-tv-desktop）写、改、�
 注册表与数据目录、控制口自检、`status` 各状态含义见 `references/host-runtime.md`。
 磁贴停在「加载中…」：先看控制口那一行，再看插件日志，最后才怀疑渲染。
 
+包用户模式下优先在宿主机只读查这些运行时文件：
+```text
+/vol1/@appdata/fnos-desktop/runtime/var/lib/fnos-tv/plugins.json
+/vol1/@appdata/fnos-desktop/runtime/var/lib/fnos-tv/plugins/<id>/<ver>/main.py
+/vol1/@apphome/fnos-desktop/.cache/fnos-tv/plugins/logs/<id>.log
+/vol1/@appdata/fnos-desktop/runtime/logs/desktop.log   # 启动器 stderr/stdout
+/vol1/@appdata/fnos-desktop/panel.log                  # 面板日志
+/vol1/@appdata/fnos-desktop/runtime/tmp/fnos-tv-ctl-999 # 控制口（uid 动态）
+```
+
 ## 常见坑
 
 - 只给 `refresh` 不给 `p.push`，以为「实时」，实际 30 秒才动一次。
@@ -152,20 +185,23 @@ description: 给飞牛TV桌面（fnos-desktop / fnos-tv-desktop）写、改、�
 - 画布比例和卡片不搭（1×2 的卡用 10×10）→ 内容被横向拉扁。
 - 想给磁贴带图片素材：单文件插件没有素材目录，图片只能走内置 `icon` 块（老 zip 包插件
   才从插件目录读 `image`）。
-- 改了宿主（`fnos_tv_plugin.py` / `fnos_tv_tile.py` / launcher）却只 `fnos-tv-plugin install`
-  → 不生效。改插件文件才走 CLI；改宿主必须重新打包 fpk、走应用中心装机。
+- 改了宿主（`fnos_tv_plugin.py` / `fnos_tv_tile.py` / launcher）却只上传插件文件
+  → 不生效。改插件文件走面板上传；改宿主必须改源码、重新打包 fpk、走应用中心装机。
 - **宿主模块漏部署一个，整组插件磁贴一起消失，而面板照旧是满的**：启动器里
   `fnos_tv_plugin` / `fnos_tv_plugin_host` / `fnos_tv_tile` / `fnos_tv_pet`（以及
   `fnos_tv_pet_rig`）是**同一条 try 里连导**的，少一个，整组全置 `None`，天气、仪表盘、
-  宠物一起不渲染；而 `/var/lib/fnos-tv/plugins.json` 里的 `pos` / `size` 一个没动——面板直接读注册表，
+  宠物一起不渲染；而运行时注册表里的 `pos` / `size` 一个没动——面板直接读注册表，
   画得出来，电视上却是空首页，看着像「升级把布局打乱了」。
-  2.7.20 就栽在这：`fnos_tv_pet.py` 没进部署表（`/usr/local/bin` 下其余几个都在，就差它）。
-  改宿主模块必须同步三处：`app/server/panel_display.py` 的 `voice_files` 部署表（现在在这里，
-  部署到 `/usr/local/bin`）、`panel.py` 的 `SHIP_PATHS`（卸载照单删，不然留残骸）、
-  `tools/build_fpk.sh` 的 py_compile 列表；`tests/test_plugin_modules_deployed.py` 拿
-  「启动器 import 了什么」跟「部署表发了什么」逐个对，缺一个就红。
-- 排障顺序别搞反：插件磁贴不显示，先看 `/home/mohui945/.xsession-errors` 里有没有
-  `插件模块未加载：ModuleNotFoundError(...)`。有就是模块没部署全，跟插件代码、
+  2.7.20 就栽在这：`fnos_tv_pet.py` 没进部署表。改宿主模块必须同步三处：
+  `app/server/panel_display.py` 的 `voice_files` 部署表（部署到运行时命名空间
+  `/usr/local/bin`，宿主机路径 `/vol1/@appdata/fnos-desktop/runtime/bin`）、
+  `panel.py` 的 `SHIP_PATHS`（卸载照单删，不然留残骸）、`tools/build_fpk.sh` 的
+  py_compile 列表；`tests/test_plugin_modules_deployed.py` 拿「启动器 import 了什么」跟
+  「部署表发了什么」逐个对，缺一个就红。
+- 排障顺序别搞反：插件磁贴不显示，先看包用户模式启动器日志
+  `/vol1/@appdata/fnos-desktop/runtime/logs/desktop.log` 里有没有
+  `插件模块未加载：ModuleNotFoundError(...)`（旧文档里的
+  `/home/mohui945/.xsession-errors` 已不存在）。有就是模块没部署全，跟插件代码、
   注册表、焦点逻辑都无关——别去重启桌面、重装插件、拖布局，那些都不解决。
   日志里出现 `refuse: sandbox unavailable` / 面板报「这台机器不支持插件隔离」＝ 缺 bwrap，
   插件被 fail-closed 拒跑，不是插件本身坏了。

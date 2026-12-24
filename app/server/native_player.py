@@ -188,6 +188,9 @@ BASE_ARGS = [
     "--focus-on-open=yes",
     "--input-conf=" + INPUT_CONF,
     "--vo=gpu",
+    # 同直播：有 WAYLAND_DISPLAY 时 mpv 会自动选 Wayland 后端，另建独立
+    # Wayland 窗口且 xdotool 找不到它的 X 窗口（输入穿透/定位/焦点守护全失效）。
+    "--gpu-context=x11egl",
     *present_args(),
     "--hwdec=auto-safe",          # Vega 8: hevc-vaapi 硬解
     # 关掉 mpv 自带 OSC，换 fnos_osc.lua 画的电视底栏（片名/进度/时间/暂停）
@@ -933,7 +936,7 @@ class OverlayPlayer(QObject):
                 "--input-conf=" + INPUT_CONF,
                 "--input-default-bindings=no",
                 "--geometry=%dx%d+%d+%d" % (w, h, x, y),
-                "--vo=gpu", "--hwdec=auto-safe",
+                "--vo=gpu", "--gpu-context=x11egl", "--hwdec=auto-safe",
                 *present_args(),
                 "--cache=yes", "--demuxer-max-bytes=512MiB",
                 "--demuxer-readahead-secs=30", "--network-timeout=15",

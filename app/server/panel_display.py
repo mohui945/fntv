@@ -27,6 +27,9 @@ def ensure_display_gpu_xorg():
     Xorg 只剩显示卡一个 provider，mpv/Chromium/Qt 都不会再碰另一张卡。
     这是按显示卡走的通用规则，不写死某一台机器的型号或 render 节点。
     """
+    if _P.PACKAGE_MODE:
+        # 包用户模式由 cage/wlroots 按 WLR_DRM_DEVICES 选显示卡，不写 /etc/X11。
+        return True
     try:
         from vaapi_gpu import _gpus, display_gpu
         gpus = _gpus()
@@ -80,6 +83,8 @@ EndSection
 
 def _tv_desktop_user():
     """面板视角的桌面用户（配置里写的，没写就自动挑一个）。"""
+    if _P.PACKAGE_MODE:
+        return _P.BUNDLE_USER
     try:
         user = str(_P.read_conf().get("user") or "").strip()
     except Exception:                             # noqa: BLE001 — 配置读不到也要能用
@@ -93,6 +98,10 @@ def display_xrandr(args, timeout=15):
     面板是 root，DISPLAY / XAUTHORITY 都不在自己身上；而「这台显示器支持哪些
     档位」只有接到那个 X 会话上才看得到，所以必须 runuser 过去。
     """
+    if _P.PACKAGE_MODE:
+        env = {"DISPLAY": ":0", "XDG_RUNTIME_DIR": "/run/user/%d" % _P.os.getuid(),
+               "PATH": _P.os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
+        return _P.run(list(args), timeout=timeout, env=env)
     user = _P._tv_desktop_user()
     try:
         uid = _P.pwd.getpwnam(user).pw_uid
@@ -144,7 +153,7 @@ def native_apps_running():
 
 def display_state():
     """当前输出/档位/可选档位 + 面板里存的设置（给「显示」卡片用）。"""
-    if not _P.am_root():
+    if (not _P.am_root()) and (not _P.PACKAGE_MODE):
         got = _P.helper_json("display-state", timeout=40, default=None)
         return got if isinstance(got, dict) else {
             "ok": False, "error": "读取显示状态失败（特权 helper 未就绪）"}
@@ -179,7 +188,7 @@ def display_apply(mode):
     if _P.tv_display is None:
         raise ValueError("显示模块未加载：%s" % (_P.DISPLAY_IMPORT_ERROR or "未知原因"))
     mode = str(mode or "auto").strip() or "auto"
-    if not _P.am_root():
+    if (not _P.am_root()) and (not _P.PACKAGE_MODE):
         # 档位经固定投递文件交给 helper，再以 root 身份 runuser 到桌面用户执行 xrandr
         if not _P.spool_write("display.mode", mode):
             raise ValueError("写显示档位失败（/run/fntv 不可用）")
@@ -235,6 +244,45 @@ def display_apply(mode):
     return state
 
 
+def _deploy_tree_clean(src, dst, extra_files=()):
+    """把后端目录部署到 dst：先完整复制到同目录临时目录，再整体换入。
+
+    旧版直接 rmtree(dst) 后 copytree：历史上 root 架构留下的
+    __pycache__ 属 root，包用户删不掉，rmtree 抛异常后整个后端目录
+    只剩空壳（2.7.176 在 momo 上直播后端 server.py 缺失就是这条）。
+    这里改走临时目录 + rename 切换；即使旧目录里有无权限残留，也只
+    影响旧目录清理，不影响新代码落地。
+    """
+    import shutil as _sh
+    import time as _time
+    parent = _P.os.path.dirname(dst)
+    _P.os.makedirs(parent, exist_ok=True)
+    tmp = dst + ".new-%d" % _P.os.getpid()
+    _sh.rmtree(tmp, ignore_errors=True)
+    _sh.copytree(src, tmp, ignore=_sh.ignore_patterns("__pycache__", "*.pyc"))
+    for name, src_path in extra_files:
+        if _P.os.path.isfile(src_path):
+            _sh.copyfile(src_path, _P.os.path.join(tmp, name))
+    for root, _dirs, files in _P.os.walk(tmp):
+        _P.os.chmod(root, 0o755)
+        for f in files:
+            _P.os.chmod(_P.os.path.join(root, f), 0o644)
+    if _P.os.path.exists(dst) or _P.os.path.islink(dst):
+        old = dst + ".old-%d-%d" % (_P.os.getpid(), int(_time.time()))
+        try:
+            _P.os.rename(dst, old)
+        except OSError:
+            # 极端情况下无法重命名旧目录，就在原目录增量覆盖新文件。
+            _sh.copytree(tmp, dst, dirs_exist_ok=True)
+            _sh.rmtree(tmp, ignore_errors=True)
+        else:
+            _P.os.rename(tmp, dst)
+            _sh.rmtree(old, ignore_errors=True)
+    else:
+        _P.os.rename(tmp, dst)
+    _P.os.chmod(dst, 0o755)
+
+
 def ensure_tv_session():
     """部署 TV 桌面的会话入口与启动器（install 时与升级补装时都会跑）。"""
     # 旧版随包模型必须在 ensure_tv_assets 重铺资源前搬走：那个目录是随包
@@ -266,12 +314,13 @@ def ensure_tv_session():
     except Exception as _exc:
         _P.log("音乐TV 磁贴迁移异常：%r" % (_exc,))
     # 0) 合成器：语音浮层的真透明靠它，装不上就退回抓屏
-    try:
-        _P.ensure_compositor()
-    except Exception as _exc:
-        _P.log("合成器部署异常：%r" % (_exc,))
-    # 1) 会话入口：lightdm 认的是 /usr/share/xsessions 下的 .desktop 文件名
-    _P.atomic_write(_P.TV_XSESSIONS, _P.TV_XSESSIONS_BODY, mode=0o644)
+    if not _P.PACKAGE_MODE:
+        try:
+            _P.ensure_compositor()
+        except Exception as _exc:
+            _P.log("合成器部署异常：%r" % (_exc,))
+        # 1) 会话入口：lightdm 认的是 /usr/share/xsessions 下的 .desktop 文件名
+        _P.atomic_write(_P.TV_XSESSIONS, _P.TV_XSESSIONS_BODY, mode=0o644)
     # 2) 启动器：从应用目录拷到 /usr/local/bin。
     #    会话运行期不引用应用目录：应用升级时 fnOS 会先删再建
     #    /var/apps/fnos-desktop/target，若启动器还住在里面，正在跑的 TV
@@ -283,13 +332,7 @@ def ensure_tv_session():
     live_dst = "/usr/local/bin/fnos-tv-live"
     try:
         if _P.os.path.isdir(live_src):
-            if _P.os.path.isdir(live_dst):
-                _sh.rmtree(live_dst)
-            _sh.copytree(live_src, live_dst)
-            for root, _dirs, files in _P.os.walk(live_dst):
-                for f in files:
-                    _P.os.chmod(_P.os.path.join(root, f), 0o644)
-            _P.os.chmod(live_dst, 0o755)
+            _deploy_tree_clean(live_src, live_dst)
             _P.log("TV 直播后端已部署：" + live_dst)
         else:
             _P.log("TV 直播后端源缺失：%s（直播入口将不可用）" % live_src)
@@ -301,19 +344,12 @@ def ensure_tv_session():
     album_dst = "/usr/local/bin/fnos-tv-album"
     try:
         if _P.os.path.isdir(album_src):
-            if _P.os.path.isdir(album_dst):
-                _sh.rmtree(album_dst)
-            _sh.copytree(album_src, album_dst)
             # 会话模块只有 app/server 下一份；www/album 不再自带副本
-            for mod in ("album_client.py", "cdp_cookies.py", "fnos_login.py",
-                        "tls_pin.py", "tvuser.py"):
-                mod_src = _P.os.path.join(_P.APPDEST, "server", mod)
-                if _P.os.path.isfile(mod_src):
-                    _sh.copyfile(mod_src, _P.os.path.join(album_dst, mod))
-            for root, _dirs, files in _P.os.walk(album_dst):
-                for f in files:
-                    _P.os.chmod(_P.os.path.join(root, f), 0o644)
-            _P.os.chmod(album_dst, 0o755)
+            _deploy_tree_clean(album_src, album_dst, extra_files=[
+                (mod, _P.os.path.join(_P.APPDEST, "server", mod))
+                for mod in ("album_client.py", "cdp_cookies.py", "fnos_login.py",
+                            "tls_pin.py", "tvuser.py")
+            ])
             _P.log("TV 相册后端已部署：" + album_dst)
         else:
             _P.log("TV 相册后端源缺失：%s（相册入口将不可用）" % album_src)
@@ -325,18 +361,11 @@ def ensure_tv_session():
     files_dst = "/usr/local/bin/fnos-tv-files"
     try:
         if _P.os.path.isdir(files_src):
-            if _P.os.path.isdir(files_dst):
-                _sh.rmtree(files_dst)
-            _sh.copytree(files_src, files_dst)
-            for mod in ("album_client.py", "cdp_cookies.py", "fnos_login.py",
-                        "tls_pin.py", "tvuser.py"):
-                src_mod = _P.os.path.join(_P.APPDEST, "server", mod)
-                if _P.os.path.isfile(src_mod):
-                    _sh.copyfile(src_mod, _P.os.path.join(files_dst, mod))
-            for root, _dirs, files in _P.os.walk(files_dst):
-                for f in files:
-                    _P.os.chmod(_P.os.path.join(root, f), 0o644)
-            _P.os.chmod(files_dst, 0o755)
+            _deploy_tree_clean(files_src, files_dst, extra_files=[
+                (mod, _P.os.path.join(_P.APPDEST, "server", mod))
+                for mod in ("album_client.py", "cdp_cookies.py", "fnos_login.py",
+                            "tls_pin.py", "tvuser.py")
+            ])
             _P.log("TV 文件管理后端已部署：" + files_dst)
             # 升级后旧进程还守着被 rmtree 掉的旧代码（inode 仍在内存里），
             # 用户装完新版看到的还是旧行为。部署完就把 8768 的服务收掉，
@@ -370,6 +399,16 @@ def ensure_tv_session():
         return False
     _P.shutil.copyfile(src, _P.TV_LAUNCHER)
     _P.os.chmod(_P.TV_LAUNCHER, 0o755)
+    # Wayland 语音浮层小窗（真 ARGB 半透明圆角）：随包二进制铺到 /usr/local/bin
+    ov_src = _P.os.path.join(_P.APPDEST, "bin", "fnos-voice-overlay")
+    ov_dst = "/usr/local/bin/fnos-voice-overlay"
+    if _P.os.path.isfile(ov_src):
+        try:
+            _P.shutil.copyfile(ov_src, ov_dst)
+            _P.os.chmod(ov_dst, 0o755)
+            _P.log("语音浮层 Wayland 程序已部署：" + ov_dst)
+        except Exception as e:
+            _P.log("语音浮层程序部署失败：%r" % (e,))
     # 语音输入后台：独立进程，启动器只按绝对路径拉起。放 /usr/local/bin
     # 同样是为了升级时不被 /var/apps 的删目录带走。
     voice_files = (
@@ -392,12 +431,10 @@ def ensure_tv_session():
         ("fnos_tv_voice_registry.py", "fnos_tv_voice_registry.py", 0o644),
         # socket / http 落地调用器（启动器用 QProcess 起，必须可执行）
         ("voice_call.py", "fnos-tv-voice-call", 0o755),
-        # 应用安装时登记自己语音能力的 CLI（第三方应用的 install_callback 调）
-        ("tv_voice_register.py", "fnos-tv-voice-register", 0o755),
         # 显示模式：解析 xrandr / 挑档位 / 读写 display.json，启动器与面板共用
         ("tv_display.py", "tv_display.py", 0o644),
-        # 插件体系：清单/注册表、进程宿主、磁贴渲染、作者 SDK、安装 CLI。
-        # 启动器按 import 名字加载前四个，所以文件名不能改。
+        # 插件体系：清单/注册表、进程宿主、磁贴渲染、作者 SDK；
+        # 安装 CLI 由 config/resource usr-local-linker 暴露为 fnos-tv-plugin。
         ("fnos_tv_plugin.py", "fnos_tv_plugin.py", 0o644),
         ("fnos_tv_plugin_host.py", "fnos_tv_plugin_host.py", 0o644),
         # 本机回环口令（审计 FNTV-17）：启动器、语音问答客户端、光鸭反代、
@@ -413,14 +450,16 @@ def ensure_tv_session():
         # 首页 5×4 网格的落位算法：启动器和面板共用（面板拖动预览要跟电视一致）
         ("tv_home_grid.py", "tv_home_grid.py", 0o644),
         ("fntv_plugin.py", "fntv_plugin.py", 0o644),
-        ("tv_plugin_register.py", "fnos-tv-plugin", 0o755),
     )
-    # 公共契约包：所有进程都 import 它，整目录铺到 /usr/local/bin
-    # （入口脚本同目录，import 直接能找到）并留一份在 /usr/lib/fntv/python。
+    # 公共契约包：所有进程都 import 它，整目录铺到运行时 /usr/local/bin
+    # （入口脚本同目录，import 直接能找到）；旧 root 架构才额外写一份到
+    # /usr/lib/fntv/python，包用户模式不再写宿主目录。
     contracts_src = _P.os.path.join(_P.APPDEST, "lib", "fntv_contracts")
     if _P.os.path.isdir(contracts_src):
-        for dst_dir in ("/usr/local/bin/fntv_contracts",
-                        "/usr/lib/fntv/python/fntv_contracts"):
+        dst_dirs = ["/usr/local/bin/fntv_contracts"]
+        if not _P.PACKAGE_MODE:
+            dst_dirs.append("/usr/lib/fntv/python/fntv_contracts")
+        for dst_dir in dst_dirs:
             try:
                 if _P.os.path.isdir(dst_dir):
                     _sh.rmtree(dst_dir)
@@ -439,6 +478,9 @@ def ensure_tv_session():
     for src_name, dst_name, mode in voice_files:
         src_path = _P.os.path.join(_P.APPDEST, "server", src_name)
         dst_path = _P.os.path.join("/usr/local/bin", dst_name)
+        if _P.os.path.islink(dst_path):
+            # 已由 fnOS 按 config/resource usr-local-linker 创建稳定软链，不覆盖
+            continue
         if _P.os.path.exists(src_path):
             _P.shutil.copyfile(src_path, dst_path)
             _P.os.chmod(dst_path, mode)
@@ -587,8 +629,16 @@ def ensure_tv_session():
             _P.os.chmod(dest, 0o644)
         else:
             _P.log(name + " 缺失，对应功能降级（不影响启动）")
-    _P.atomic_write(_P.TV_SESSION, _P.TV_SESSION_BODY, mode=0o755)
-    _P.ensure_openbox_rc()
+    if _P.PACKAGE_MODE:
+        try:
+            import fnos_tv_bundle as _bundle
+            _P.atomic_write(_P.TV_SESSION, _bundle.PACKAGE_TV_SESSION, mode=0o755)
+        except Exception as _exc:
+            _P.log("写包用户会话脚本失败：%r" % (_exc,))
+            _P.atomic_write(_P.TV_SESSION, _P.TV_SESSION_BODY, mode=0o755)
+    else:
+        _P.atomic_write(_P.TV_SESSION, _P.TV_SESSION_BODY, mode=0o755)
+        _P.ensure_openbox_rc()
     _P.log("已部署 TV 会话入口与启动器：%s" % _P.TV_LAUNCHER)
     # 部署完立刻落清单：卸载时应用目录已不存在，只有这份清单能把上面这些
     # 文件（含以后新增的）点对点清掉。
@@ -729,6 +779,8 @@ def lightdm_dropin_body(root_login, de="tv"):
 
 def ensure_lightdm(root_login, de="tv"):
     """登录管理器配置：面板身份交给 helper（它读的是刚写好的桌面配置）。"""
+    if _P.PACKAGE_MODE:
+        return True
     if not _P.am_root():
         rc, _out = _P.helper("desktop-apply", timeout=30)
         return rc == 0
@@ -1417,6 +1469,22 @@ def apply_autostart(enable):
 
     返回是否成功（原来是恒 True，现在如实反映 helper 的失败）。
     """
+    if _P.PACKAGE_MODE:
+        val = "1" if str(enable) == "1" else "0"
+        try:
+            import fnos_tv_bundle as _bundle
+            rt = _bundle.runtime_root(_P.PKGVAR)
+            pid = _bundle.read_pidfile(_P.os.path.join(rt, "supervisor.pid"))
+            if pid:
+                ok, _err = _bundle.request_control(
+                    "set-autostart", timeout=25, extra={"enabled": val == "1"})
+            else:
+                ok = True
+        except Exception as exc:                   # noqa: BLE001
+            _P.log("包用户自启切换失败：%r" % (exc,))
+            ok = False
+        _P.apply_autostart_result(val, ok)
+        return ok
     if not _P.am_root():
         rc, _out = _P.helper("autostart", "on" if str(enable) == "1" else "off",
                           timeout=30)
@@ -1626,6 +1694,8 @@ def systemd_probe():
     内核 console_lock 死锁时 PID 1 也会卡住，此时任何 systemctl 调用都会挂死。
     这里做一次短超时探测并缓存结果，避免状态接口把几十秒耗在等待上。
     """
+    if _P.PACKAGE_MODE:
+        return True
     now = _P.time.time()
     if _P._SD["ok"] is not None and now - _P._SD["checked"] < _P._SD["ttl"]:
         return _P._SD["ok"]
@@ -1638,6 +1708,15 @@ def systemd_probe():
 
 
 def _lightdm_state():
+    if _P.PACKAGE_MODE:
+        try:
+            import fnos_tv_bundle as _bundle
+            rt = _bundle.runtime_root(_P.PKGVAR)
+            if _bundle.desktop_running(rt):
+                return "active"
+            return "inactive"
+        except Exception:                          # noqa: BLE001
+            return "inactive"
     rc, out = _P.systemctl("is-active", "lightdm", timeout=8)
     state = out.strip()
     if rc == 124:
@@ -1653,6 +1732,8 @@ def desktop_stop_issue():
     才应提示，避免刚装好、桌面正常运行时也弹出「未能停止」的吓人警告。
     """
     state = _P._lightdm_state()
+    if _P.PACKAGE_MODE:
+        return ""
     if state == "inactive":
         return ""
     if state == "deactivating":
@@ -1668,6 +1749,27 @@ def desktop_stop_issue():
 
 
 def desktop_action(action):
+    if _P.PACKAGE_MODE:
+        try:
+            import fnos_tv_bundle as _bundle
+            rt = _bundle.runtime_root(_P.PKGVAR)
+            if action == "start":
+                ok, err = _bundle.request_control("start", timeout=25)
+                if not ok:
+                    return False, err or "桌面启动失败"
+                for _ in range(30):
+                    if _bundle.desktop_running(rt):
+                        return True, ""
+                    _P.time.sleep(0.2)
+                return False, "桌面进程未起来，请查看 runtime/logs/desktop.log"
+            if action == "stop":
+                ok, err = _bundle.request_control("stop", timeout=25)
+                if not ok:
+                    return False, err or "桌面停止失败"
+                return True, ""
+        except Exception as exc:                   # noqa: BLE001
+            return False, "包用户桌面控制异常：%r" % (exc,)
+        return False, "未知动作"
     if not _P.systemd_probe():
         return False, ("系统管理接口(systemd)无响应，无法启停桌面，"
                        "需重启 NAS 才能恢复。")

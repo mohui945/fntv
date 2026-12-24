@@ -154,3 +154,72 @@ def test_uninstall_stops_user_sessions():
     fn = fn[:fn.index("\n\ndef ")]
     assert "stop_all_fntv_user_sessions()" in fn
     assert "USER_UNITS" in fn
+
+
+def test_backend_idle_reaper_keeps_backends_while_native_app_runs():
+    """原生直播全屏时网页仍停在 home，空闲回收不能停掉它正在用的后端。"""
+    src = _read(SERVER, "fnos-tv-launcher.py")
+    tick = src[src.index("def _backend_idle_tick"):]
+    tick = tick[:tick.index("\n    def ", 1)]
+    assert 'if getattr(self, "_native_proc", None) is not None:' in tick
+    assert 'getattr(nat, "active", False)' in tick
+    native = _read(SERVER, "live_native.py")
+    play = native[native.index("    def play(self, idx):"):]
+    play = play[:play.index("\n    def ", 1)]
+    assert "not ensure_backend()" in play
+    assert "self._fail_channel" not in play or "播放失败：本地直播服务没有启动" in play
+
+
+def test_live_micro_flicker_and_upstream_rate_limit_messages():
+    """播放中偶尔闪屏：短缓冲不立刻压全屏层；不周期 raise/activate 主窗口；
+    时钟仅跨分钟重绘；上游 429 限流有明确提示。"""
+    live = _read(SERVER, "live_native.py")
+    assert "self._buf_since = 0.0" in live
+    tick = live[live.index("    def _tick_play_state(self):"):]
+    tick = tick[:tick.index("\n    def ", 1)]
+    assert 'if self.mode == "play":' in tick
+    assert "now - self._buf_since < 1.5" in tick
+    assert "self._buf_since = 0.0" in tick
+    keep = live[live.index("    def _keep_focus(self):"):]
+    keep = keep[:keep.index("\n    @staticmethod", 1)]
+    assert "self.raise_()" not in keep
+    assert "self.activateWindow" not in keep
+    grab = live[live.index("    def _grab_focus(self):"):]
+    grab = grab[:grab.index("\n    def ", 1)]
+    assert "_x11_input_focus() == wid" in grab
+    clock = live[live.index("class ClockBadge(Overlay):"):]
+    clock = clock[:clock.index("\nclass ", 1)]
+    assert "minute != self._minute" in clock
+    assert "self.update()" in clock
+    assert "self._clock_timer.setInterval(1000)" in live
+    assert 'if "HTTP error 429" in tail:' in live
+    assert 'elif "HTTP error 503" in tail:' in live
+    assert "换台太快，直播源临时限流了" in live
+
+def test_live_back_autorepeat_and_volume_osd_child_overlay():
+    """直播：长按返回自动重复不能当第二次确认；音量/界面浮层用主窗口子控件。"""
+    live = _read(SERVER, "live_native.py")
+    filt = live[live.index("    def eventFilter(self, obj, ev):"):]
+    filt = filt[:filt.index("\n    def ", 1)]
+    assert "_down_keys" in filt and "_defer_key_release" in filt
+    assert "setInterval(90)" in live
+    assert "if key in BACK_KEYS:" in live and "self.ask_exit()" in live
+    ask = live[live.index("    def ask_exit(self):"):]
+    ask = ask[:ask.index("\n    def ", 1)]
+    assert "< 0.25" in ask and "self._exit_armed_at" in ask
+    assert "self.osd = QLabel(self)" in live
+    assert "TopBar(self)" in live and "BottomBar(self)" in live
+    assert "ClockBadge(self)" in live
+    hide = live[live.index("    def _hide_gate(self):"):]
+    hide = hide[:hide.index("\n    def ", 1)]
+    assert "show_chrome" not in hide.split("#", 1)[0] or "不能在这里自动 show_chrome" in hide
+    launcher = _read(SERVER, "fnos-tv-launcher.py")
+    keep = live[live.index("    def _keep_focus(self):"):]
+    keep = keep[:keep.index("\n    @staticmethod", 1)]
+    assert "_raise_visible_overlays()" not in keep
+    assert "self.flash(text, ms, center=True)" in live
+    assert "def flash(self, text, ms=1600, center=False):" in live
+    assert "self.video_host = QWidget(self)" in live
+    assert "Mpv(int(host.winId()), self.settings)" in live
+    assert "def _notify_live_osd" in launcher
+    assert "self._notify_live_osd(text, ms)" in launcher

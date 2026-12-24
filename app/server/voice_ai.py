@@ -31,6 +31,7 @@ from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
 
 
 MANIFESTS = ("/var/apps/fnos-desktop/manifest",
+             "/var/apps/fnos-desktop/target/manifest",
              "/usr/local/apps/@appconf/fnos-desktop/manifest")
 DEFAULT_PORT = C_PORTS.PANEL
 

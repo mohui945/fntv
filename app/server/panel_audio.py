@@ -236,6 +236,8 @@ def boost_mic_capture_gain(force=False):
     用户已拍板：优先「面板用户加入 audio 组」，真机上校验不过再交给 helper。
     以 root 运行时（安装期）直接走实现。
     """
+    if _P.PACKAGE_MODE:
+        return _P._mic_boost_impl(force)
     if not _P.am_root():
         try:
             wrote = _P._mic_boost_impl(force)
@@ -573,10 +575,24 @@ def ensure_tv_volume():
     try:
         _P.shutil.copyfile(src, _P.TV_VOLUME_MODULE)
         _P.os.chmod(_P.TV_VOLUME_MODULE, 0o644)
-        return True
     except OSError as exc:
         _P.log("音量模块部署失败：%r" % (exc,))
         return False
+    # 2.7.202：四套音量 OSD 样式统一到 tv_volume_osd.py，同样放 /usr/local/bin
+    # （PYTHONPATH 含该目录，启动器/直播/音乐TV/影视TV 都 import 它）。
+    osd_src = _P.os.path.join(_P.APPDEST, "server", "tv_volume_osd.py")
+    osd_dst = _P.os.path.join(_P.os.path.dirname(_P.TV_VOLUME_MODULE), "tv_volume_osd.py")
+    if _P.os.path.isfile(osd_src):
+        try:
+            _P.shutil.copyfile(osd_src, osd_dst)
+            _P.os.chmod(osd_dst, 0o644)
+        except OSError as exc:
+            _P.log("音量 OSD 模块部署失败：%r" % (exc,))
+            return False
+    else:
+        _P.log("音量 OSD 模块源缺失：%s" % osd_src)
+        return False
+    return True
 
 
 def cmd_mic_boost(_args):

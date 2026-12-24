@@ -269,9 +269,16 @@ def _tts_engine():
         # 唤醒进程跑的是 /usr/local/bin/fnos-tv-wake-word.py，同目录里没有
         # tts_engine.py（2.5.15 就是栽在「复制过去的脚本 import 不到兄弟模块」），
         # 所以按候选目录逐个找，不能只看 __file__ 旁边。
-        bases = (Path(__file__).resolve().parent,
-                 Path("/usr/local/apps/@appcenter/fnos-desktop/server"),
-                 Path("/usr/local/bin"))
+        appdest = (os.environ.get("TRIM_APPDEST") or "").strip()
+        bases = [Path(__file__).resolve().parent]
+        if appdest:
+            bases.append(Path(appdest) / "server")
+        bases += [
+            Path("/var/apps/fnos-desktop/target/server"),
+            Path("/var/apps/fnos-desktop/server"),
+            Path("/usr/local/apps/@appcenter/fnos-desktop/server"),
+            Path("/usr/local/bin"),
+        ]
         path = None
         for base in bases:
             cand = base / "tts_engine.py"

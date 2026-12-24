@@ -1,4 +1,8 @@
-"""依赖治理 P1/P2：包名单单一来源、离线 deb 校验、版本基线、第三方许可声明。"""
+"""依赖治理兼容层：旧 apt 包名单隔离、离线 deb 校验、第三方许可声明。
+
+当前包用户架构（2.7.144+）的运行依赖台账在 fntv_contracts/deps.py；
+旧 root/apt 包表只在 legacy_apt.py 里保留历史兼容，不再进入运行自检。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -17,6 +21,7 @@ for _n in [n for n in list(sys.modules)
     del sys.modules[_n]
 sys.path.insert(0, LIB)
 from fntv_contracts import deps as C_DEPS  # noqa: E402
+from fntv_contracts import legacy_apt as C_LEGACY  # noqa: E402
 
 INSTALL_PART = os.path.join(ROOT, "app", "server", "panel_install.py")
 
@@ -37,38 +42,53 @@ def _load_install_part(tmp_path):
     return mod, debs, manifest, logs
 
 
-# ---------------------------------------------------------------- P1 包名单
-def test_package_lists_are_single_sourced_from_contract():
+# ---------------------------------------------------------------- P1 旧包名单隔离
+def test_legacy_package_lists_are_single_sourced_from_legacy_module():
     panel = open(os.path.join(ROOT, "app", "server", "panel.py"), encoding="utf-8").read()
     for name in ("TV_DE_PKGS", "BASE_PKGS", "DE_EXTRA_PKGS", "AUDIO_PKGS", "PURGE_PKGS"):
-        assert f"{name} = list(C_DEPS.{name})" in panel, name
-    assert "LEGACY_OPTIONAL_PKGS = tuple(C_DEPS.LEGACY_OPTIONAL_PKGS)" in panel
+        assert f"{name} = list(C_LEGACY.{name})" in panel, name
+    assert "LEGACY_OPTIONAL_PKGS = tuple(C_LEGACY.LEGACY_OPTIONAL_PKGS)" in panel
     assert "for pkg in _P.PURGE_PKGS:" in panel_source.read_all()
+    assert "legacy_apt as C_LEGACY" in panel
 
     uninstall = open(os.path.join(ROOT, "cmd", "uninstall_init"), encoding="utf-8").read()
-    # 卸载脚本不再手抄包名清单，兜底读打包时生成的 txt
     assert "xfce4 xfce4-goodies" not in uninstall
-    assert "fntv-purge-pkgs.txt" in uninstall
-    assert "tr -cd 'a-zA-Z0-9.+- '" in uninstall
 
     gen = open(os.path.join(ROOT, "cmd", "fntv-purge-pkgs.txt"), encoding="utf-8").read()
     pkgs = [ln.strip() for ln in gen.splitlines()
             if ln.strip() and not ln.strip().startswith("#")]
-    assert pkgs == list(C_DEPS.PURGE_FALLBACK_PKGS)
+    assert pkgs == list(C_LEGACY.PURGE_FALLBACK_PKGS)
     for must in ("openbox", "bubblewrap", "pulseaudio", "firefox-esr", "xfce4"):
         assert must in pkgs
 
 
+def test_runtime_ledger_has_no_apt_fields_or_legacy_tables():
+    for d in C_DEPS.DEPS:
+        assert not d.get("pkg"), d["id"]
+    for attr in ("TV_DE_PKGS", "BASE_PKGS", "AUDIO_PKGS", "DE_EXTRA_PKGS",
+                 "PURGE_PKGS", "PURGE_FALLBACK_PKGS", "BASELINE_PKGS",
+                 "BUNDLE_DEBS_DIRNAME", "BUNDLE_DEBS_MANIFEST_NAME"):
+        assert not hasattr(C_DEPS, attr), attr
+    # 当前真正需要声明的运行环境都在随包 vendor/bundle 或系统解释器里
+    kinds = {d["kind"] for d in C_DEPS.DEPS}
+    assert kinds <= {"python", "vendor", "bundle", "sys-py", "system"}
+    for want in ("bwrap", "mpv", "pyqt6", "qtwebengine", "display-session",
+                 "x11-tools", "pulseaudio", "alsa-utils", "websockets"):
+        assert want in C_DEPS.BY_ID, want
+
+
 def test_build_generates_purge_list_and_checks_bundle_manifest():
     build = open(os.path.join(ROOT, "tools", "build_fpk.sh"), encoding="utf-8").read()
-    assert "bundle_debs_manifest.py\" --check" in build
+    # 包用户架构不打包离线 deb，也不再做 deb 清单包装前校验
+    assert "bundle_debs_manifest" not in build
     assert "fntv-purge-pkgs.txt" in build
+    assert "legacy_apt as C_LEGACY" in build
     assert "PURGE_FALLBACK_PKGS" in build
     assert "THIRD_PARTY_NOTICES.md" in build
     assert "C_DEPS.THIRD_PARTY" in build
 
 
-# ---------------------------------------------------------------- P1 离线 deb
+# ---------------------------------------------------------------- P1 离线 deb（旧架构兼容）
 def test_manifest_parse_rejects_bad_paths(tmp_path):
     mod, _debs, _manifest, logs = _load_install_part(tmp_path)
     p = tmp_path / "bad.sha256"
@@ -92,13 +112,11 @@ def test_verify_bundle_debs_good_tampered_missing_extra(tmp_path):
     assert mod.bundle_debs() == [str(deb)]
     assert any("校验通过" in x for x in logs)
 
-    # 篡改 1 字节 → fail-closed 全部拒绝
     deb.write_bytes(b"fake-deb-payloaX")
     logs.clear()
     assert mod.verify_bundle_debs() == []
     assert any("sha256 不符" in x for x in logs)
 
-    # 修回后多放一个未登记 deb → 拒绝
     deb.write_bytes(b"fake-deb-payload")
     extra = debs / "extra.deb"
     extra.write_bytes(b"x")
@@ -107,13 +125,11 @@ def test_verify_bundle_debs_good_tampered_missing_extra(tmp_path):
     assert any("未登记" in x for x in logs)
     extra.unlink()
 
-    # 清单缺失 → 包内有 deb 也拒绝
     manifest.unlink()
     logs.clear()
     assert mod.verify_bundle_debs() == []
     assert any("无法读取离线依赖清单" in x for x in logs)
 
-    # 无离线 deb 目录/空目录 → 空列表且不报错
     assert mod.verify_bundle_debs(debs=[]) == []
 
 
@@ -132,56 +148,6 @@ def test_bundle_manifest_tool_write_and_check(tmp_path):
     (debs / "a.deb").write_bytes(b"tampered")
     rc, msgs = mod.check(str(tmp_path))
     assert rc == 1 and any("sha256 不符" in m for m in msgs)
-
-
-# ---------------------------------------------------------------- P1 版本基线
-def test_baseline_covers_all_current_install_packages():
-    for pkg in (C_DEPS.TV_DE_PKGS + C_DEPS.BASE_PKGS +
-                C_DEPS.DE_EXTRA_PKGS + C_DEPS.AUDIO_PKGS):
-        assert pkg in C_DEPS.BASELINE_PKGS, "缺少基线版本：" + pkg
-    assert C_DEPS.BASELINE_PKGS["bubblewrap"] == "0.8.0-2+deb12u1"
-
-
-def test_deep_report_reports_baseline_drift(monkeypatch):
-    part = os.path.join(ROOT, "app", "server", "panel_deps.py")
-    spec = importlib.util.spec_from_file_location("panel_deps_p1_test", part)
-    mod = importlib.util.module_from_spec(spec)
-    mod._P = types.SimpleNamespace(APPDEST="")
-    spec.loader.exec_module(mod)
-    fake_versions = {p: v for p, v in C_DEPS.BASELINE_PKGS.items()}
-    fake_versions["bubblewrap"] = "9.9.9-drift"
-    mod._apt_versions = lambda pkgs: {p: fake_versions.get(p, "") for p in pkgs}
-    rep = mod.deps_report(deep=True, which=lambda c: "/fake/" + c,
-                          exists=lambda p: True, access=lambda p, m: True)
-    bv = rep["baseline_versions"]
-    assert bv["checked"] is True
-    assert [d["pkg"] for d in bv["drift"]] == ["bubblewrap"]
-    assert bv["total"] == len(C_DEPS.BASELINE_PKGS)
-
-
-def test_cmd_deps_prints_baseline_drift():
-    part = os.path.join(ROOT, "app", "server", "panel_deps.py")
-    spec = importlib.util.spec_from_file_location("panel_deps_p1_cli_test", part)
-    mod = importlib.util.module_from_spec(spec)
-    mod._P = types.SimpleNamespace(APPDEST="")
-    spec.loader.exec_module(mod)
-    mod.deps_report = lambda deep=False: {
-        "ok": True, "items": [], "missing_hard": [], "missing_soft": [],
-        "baseline_at": "2.7.112", "verified_on": "test", "verified_date": "2026-12-17",
-        "baseline_versions": {
-            "checked": True, "total": 2, "ok_count": 1,
-            "drift": [{"pkg": "mpv", "expected": "0.35.1-4", "installed": "0.36.0-1"}],
-            "items": [],
-        },
-    }
-    import io
-    from contextlib import redirect_stdout
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        mod.cmd_deps(types.SimpleNamespace(json=False, strict=True))
-    out = buf.getvalue()
-    assert "版本基线" in out
-    assert "mpv" in out and "0.36.0-1" in out and "0.35.1-4" in out
 
 
 # ---------------------------------------------------------------- P2 第三方

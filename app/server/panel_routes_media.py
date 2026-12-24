@@ -133,7 +133,7 @@ class MediaRoutesMixin:
         username = str(data.get("username") or "").strip()
         password = str(data.get("password") or "")
         try:
-            if _P.am_root():
+            if _P.am_root() or _P.PACKAGE_MODE:
                 cur, _user, _p = _P.read_media_tv_config()
                 server = server or (cur.get("server") or "")
                 username = username or (cur.get("username") or "")

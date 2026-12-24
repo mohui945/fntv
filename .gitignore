@@ -23,3 +23,8 @@ release-*.txt
 
 # 发布门禁运行记录（本地/流水线生成，不提交）
 release-gates/
+app/vendor/
+
+# cage 构建产物与本地下载的 deb（prepare_vendor 会临时下载）
+tools/cage-src/build/
+*.deb

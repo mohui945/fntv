@@ -735,18 +735,37 @@ def native_cmd_ok(cmd):
     return _P._native_path_allowed(_P.os.path.realpath(exe))
 
 
+def _clean_layout_pos(pos):
+    """首页格位坐标：只收 5×4 内的整数 [列, 行]，其余当没钉。"""
+    if not isinstance(pos, (list, tuple)) or len(pos) != 2:
+        return None
+    try:
+        x, y = int(pos[0]), int(pos[1])
+    except (TypeError, ValueError):
+        return None
+    cols = getattr(_P.home_grid, "HOME_COLS", 5)
+    rows = getattr(_P.home_grid, "HOME_ROWS", 4)
+    if x < 0 or y < 0 or x >= cols or y >= rows:
+        return None
+    return [x, y]
+
+
 def normalize_tv_app_entries(items, prev_apps=None):
-    """把面板提交的清单归一化，并保住每条记录的来源标记。
+    """把面板提交的清单归一化，并保住每条记录的来源标记与钉位。
 
     纯函数（不读盘、不写盘），面板 POST 与单测共用。规则：
     - 原生入口必须有 name + cmd；网页入口必须有 name + url；其余丢弃。
     - added_by 优先取提交值，其次按 key 从盘上旧记录找回来，都没有才算 user。
       面板提交的是整份清单、不带这个字段，所以第二步不能省。
+    - pos 优先取提交值，其次按 key 从盘上旧记录找回来：面板前端新增应用时
+      只造 {name,type,cmd/url}，以前这里把整份清单里的 pos 全丢了，加一个
+      新应用就把默认四项从第三排全挤回第一排（真机 2026-12-21 踩到）。
     - 不按「可用性」过滤：应用升级中/端口还没监听时，用户保存一次不能把记录删掉。
     - 同一个入口（原生按名字、网页按地址）只留第一条，重复提交不会攒出多块磁贴。
     """
     prev_origin = {}
     prev_voice = {}
+    prev_pos = {}
     for a in (prev_apps or []):
         if isinstance(a, dict):
             k = _P.tv_app_key(a)
@@ -754,6 +773,9 @@ def normalize_tv_app_entries(items, prev_apps=None):
                 prev_origin[k] = a.get("added_by")
                 if isinstance(a.get("voice"), dict):
                     prev_voice[k] = a["voice"]
+                pp = _clean_layout_pos(a.get("pos"))
+                if pp is not None:
+                    prev_pos[k] = pp
     clean = []
     seen = set()
     for item in items:
@@ -782,6 +804,11 @@ def normalize_tv_app_entries(items, prev_apps=None):
                 continue
             seen.add(key)
             entry = _P._carry_voice(entry, item, prev_voice.get(key))
+            pos = _clean_layout_pos(item.get("pos"))
+            if pos is None:
+                pos = prev_pos.get(key)
+            if pos is not None:
+                entry["pos"] = pos
             clean.append(_P.resolve_icon_field(entry))
             continue
         if isinstance(item.get("url"), str) and item["url"].strip():
@@ -801,6 +828,11 @@ def normalize_tv_app_entries(items, prev_apps=None):
                 continue
             seen.add(key)
             entry = _P._carry_voice(entry, item, prev_voice.get(key))
+            pos = _clean_layout_pos(item.get("pos"))
+            if pos is None:
+                pos = prev_pos.get(key)
+            if pos is not None:
+                entry["pos"] = pos
             clean.append(entry)
     return clean
 
@@ -1121,6 +1153,11 @@ def plugin_sandbox_status(max_age=300):
     if cache["ok"] is not None and now - float(cache["at"] or 0) < max_age:
         return {"ok": bool(cache["ok"]), "reason": cache["reason"]}
     bin_path = "/usr/bin/bwrap"
+    _vendor = _P.os.environ.get("FNOS_TV_VENDOR") or ""
+    if _vendor:
+        _cand = _P.os.path.join(_vendor, "bin", "bwrap")
+        if _P.os.path.isfile(_cand) and _P.os.access(_cand, _P.os.X_OK):
+            bin_path = _cand
     ok = False
     reason = ""
     if not (_P.os.path.isfile(bin_path) and _P.os.access(bin_path, _P.os.X_OK)):
@@ -1210,7 +1247,7 @@ def _drop_plugin_from_conf(pid):
 
 def app_start_pkg(pkg):
     """让应用中心启动一个已安装的包（面板非 root 时经 helper）。"""
-    if not _P.am_root():
+    if (not _P.am_root()) and (not _P.PACKAGE_MODE):
         if not _P.spool_write("app.pkg", pkg):
             return {"ok": False, "rc": 1, "state": "",
                     "error": "投递文件不可用（/run/fntv）"}
@@ -1565,11 +1602,9 @@ def _serve_gateway_socket(sock_path=None):
 
 
 def cmd_serve(args):
-    # 面板绝不能以 root 常驻：降权后所有特权动作都走 helper。
-    # 这条闸也是「以后有人手工改回去」的兜底——unit 里本来就已经是 User=fnos-desktop。
-    if _P.am_root():
-        msg = ("面板拒绝以 root 运行：请用 fnos-desktop-panel.service"
-               "（User=fnos-desktop）启动，特权动作走 /usr/lib/fntv/privileged/fntv。")
+    # 面板绝不能以 root 常驻：包用户模式由 cmd/main 用 bwrap 降权启动。
+    if _P.am_root() and not _P.PACKAGE_MODE:
+        msg = ("面板拒绝以 root 运行：请通过 cmd/main 以包用户模式启动。")
         try:
             _P.log(msg)
         except Exception:                          # noqa: BLE001
@@ -1611,13 +1646,24 @@ def cmd_serve(args):
 
     # 本机口令的桌面侧镜像写在桌面用户家目录（面板用户无写权限），
     # 交给 helper 同步一次；失败不影响端口服务。
-    def _token_sync():
+    if _P.PACKAGE_MODE:
         try:
-            _P.helper("local-token", timeout=30)
+            _P.local_auth.ensure()
         except Exception:                          # noqa: BLE001
             pass
+        try:
+            import fnos_tv_bundle as _bundle
+            _bundle.bootstrap_inside()
+        except Exception as _exc:                  # noqa: BLE001
+            _P.log("包用户初始化异常：%r" % (_exc,))
+    else:
+        def _token_sync():
+            try:
+                _P.helper("local-token", timeout=30)
+            except Exception:                      # noqa: BLE001
+                pass
 
-    _P.threading.Thread(target=_token_sync, name="local-token", daemon=True).start()
+        _P.threading.Thread(target=_token_sync, name="local-token", daemon=True).start()
 
     # 面板每次启动都补一次 Vosk 下载：应用中心升级会重铺 fnos-tv 目录，
     # 但模型在 fnos-tv-voice 不受影响；只有首次装/被手动删掉才会真的下。
@@ -1628,6 +1674,21 @@ def cmd_serve(args):
             pass
 
     _P.threading.Thread(target=_vosk_bootstrap, name="vosk-bootstrap",
+                        daemon=True).start()
+
+    # 遥控器语音指令默认走 SenseVoice；未安装时 serve 启动自动补下，
+    # 复用面板下载任务的进度/校验/断点续传（2.7.163 momo 语音失效根因）。
+    def _sense_bootstrap():
+        try:
+            started, why = _P.start_sense_ensure_async()
+            if started:
+                _P.log("SenseVoice 模型后台下载：已启动")
+            elif why and why != "SenseVoice 已就绪":
+                _P.log("SenseVoice 模型后台下载未启动：%s" % why)
+        except Exception as exc:                   # noqa: BLE001
+            _P.log("SenseVoice 模型后台下载启动异常：%r" % (exc,))
+
+    _P.threading.Thread(target=_sense_bootstrap, name="sense-bootstrap",
                         daemon=True).start()
 
     # 没有 local_auth 就没有本机口令这道闸：宁可起不来，也不裸奔。

@@ -3,7 +3,10 @@
 
 数据全从本机读，不联网：
   CPU  —— /proc/stat 两次采样求差（和 top 一个算法，算的是「这 2 秒里忙的比例」）
-  GPU  —— /sys/class/drm/card*/device/gpu_busy_percent（amdgpu 提供；没有这块卡就显示 —）
+  GPU  —— AMD 读 /sys/class/drm/card*/device/gpu_busy_percent；
+          Intel i915 读 /sys/class/drm/card*/gt/gt*/rc6_residency_ms 两次
+          采样的 RC6 驻留差（忙时占比 = 1 - RC6 增量 / 经过的毫秒数）；
+          两种接口都读不到就显示 —（绝不编一个 0 出来）
   内存 —— /proc/meminfo 的 MemTotal / MemAvailable
 
 为什么要「两次采样」：/proc/stat 里是开机以来的累计值，单看一次只能算出平均
@@ -19,7 +22,7 @@ PLUGIN = {
     "api": 1,
     "id": "sysmon",
     "name": "仪表盘",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "author": "老米",
     "desc": "CPU / GPU / 内存实时占用，1×2 竖格",
     "tile": {
@@ -46,7 +49,7 @@ from fntv_plugin import Plugin
 
 p = Plugin(PLUGIN["id"])
 
-_state = {"lock": threading.Lock(), "prev": None, "data": {}}
+_state = {"lock": threading.Lock(), "prev": None, "intel_prev": {}, "data": {}}
 
 
 def _cpu_times():
@@ -76,8 +79,62 @@ def _cpu_percent():
     return max(0.0, min(100.0, 100.0 * (dt - di) / dt))
 
 
+def _intel_rc6_paths():
+    """Intel i915/xe 的 RC6 驻留计数 sysfs 路径（0 个 = 不是 Intel 或旧内核）。"""
+    hits = []
+    for pat in ("/sys/class/drm/card*/gt/gt*/rc6_residency_ms",
+                "/sys/class/drm/card*/device/gt/gt*/rc6_residency_ms",
+                "/sys/class/drm/card*/device/tile*/gt*/rc6_residency_ms"):
+        for path in glob.glob(pat):
+            if path not in hits:
+                hits.append(path)
+    return sorted(hits)
+
+
+def _intel_gpu_percent(paths=None, now=None):
+    """Intel 核显忙时占比（0~100），首拍或读不到返回 None。
+
+    i915 没有 AMD 的 gpu_busy_percent，但每颗 GT 都暴露单调递增的
+    rc6_residency_ms（GPU 进入 RC6 idle 的累计毫秒）。两次采样的墙钟间隔
+    与 RC6 增量之差就是 GPU 醒着的时间占比；首拍无基准返回 None，由 2 秒
+    后的 _sample 出第一个数。SysV/多 GT 取各 GT 平均。
+    """
+    paths = _intel_rc6_paths() if paths is None else list(paths)
+    if not paths:
+        return None
+    now = time.monotonic() if now is None else float(now)
+    vals = {}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                vals[path] = float(fh.read().strip())
+        except (OSError, ValueError):
+            continue
+    if not vals:
+        return None
+    with _state["lock"]:
+        prev = _state.get("intel_prev") or {}
+        _state["intel_prev"] = {path: (val, now) for path, val in vals.items()}
+    busies = []
+    for path, val in vals.items():
+        old = prev.get(path)
+        if not old:
+            continue
+        old_val, old_t = old
+        dt_ms = (now - old_t) * 1000.0
+        drc6 = val - old_val
+        if dt_ms <= 0 or drc6 < 0:
+            # 计数器重置或同一时刻双采样：这一拍不算数，等下一拍。
+            continue
+        busy = 100.0 * (1.0 - drc6 / dt_ms)
+        busies.append(max(0.0, min(100.0, busy)))
+    if not busies:
+        return None
+    return sum(busies) / len(busies)
+
+
 def _gpu_percent():
-    """AMD 核显/独显的忙时占比。没有这块卡返回 None（磁贴显示 —）。"""
+    """GPU 忙时占比；AMD 接口优先，其次 Intel RC6，都没有返回 None。"""
     best = None
     for path in glob.glob("/sys/class/drm/card*/device/gpu_busy_percent"):
         try:
@@ -86,7 +143,9 @@ def _gpu_percent():
         except (OSError, ValueError):
             continue
         best = val if best is None else max(best, val)
-    return best
+    if best is not None:
+        return best
+    return _intel_gpu_percent()
 
 
 def _mem():

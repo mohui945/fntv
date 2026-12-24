@@ -1,4 +1,4 @@
-# 由 tools/build_fpk.sh 从 app/lib/fntv_contracts/deps.py 的 PURGE_FALLBACK_PKGS 生成，勿手改
+# 由 tools/build_fpk.sh 从 app/lib/fntv_contracts/legacy_apt.py 的 PURGE_FALLBACK_PKGS 生成，勿手改
 openbox
 python3-pyqt6
 python3-pyqt6.qtwebengine

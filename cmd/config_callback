@@ -1,30 +1,27 @@
 #!/bin/bash
-# 应用设置保存后：落盘配置（只有 TV 桌面，不存在切换桌面）
+# 运行设置保存（包用户）：写配置 + 通过守护进程切换桌面自启。
 set -u
-
-# TRIM_APPDEST 真机上是 /vol1/@appcenter/<app>（= /var/apps/<app>/target 的内容目录），
-# 老代码多拼一层 target/ 会指向不存在的路径。两种布局都认。
-APPDEST="${TRIM_APPDEST}"
+APPDEST="${TRIM_APPDEST:-/var/apps/fnos-desktop/target}"
 [ -d "${APPDEST}/server" ] || APPDEST="${APPDEST}/target"
 PANEL="${APPDEST}/server/panel.py"
-mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}" 2>/dev/null
+export FNOS_TV_PACKAGE_MODE=1
+mkdir -p "${TRIM_PKGETC:-/tmp}" "${TRIM_PKGVAR:-/tmp}" 2>/dev/null
 
-# 应用中心运行设置不接收/不修改面板密码：密码必须走面板内的改密接口
-# （校验当前密码 + 只存哈希）。即使旧版应用中心缓存里还带着
-# wizard_panel_pwd，也一律忽略，面板侧固定 --keep-pwd。
-python3 "${PANEL}" apply \
+/usr/bin/python3 "${PANEL}" apply \
     --de tv \
-    --user "${wizard_user:-}" \
-    --root-login "${wizard_root_login:-0}" \
+    --user "fnos-desktop" \
+    --root-login "0" \
     --audio "${wizard_audio:-1}" \
     --autostart "${wizard_autostart:-0}" \
-    --stop-deps "${wizard_stop_deps:-1}" \
+    --stop-deps "0" \
     --keep-pwd >/dev/null 2>"${TRIM_PKGVAR}/config.err"
 rc=$?
-if [ "${rc}" != "0" ]; then
+if [ "$rc" != 0 ]; then
     err=$(tail -n3 "${TRIM_PKGVAR}/config.err" 2>/dev/null | tr '\n' ' ')
-    echo "保存配置失败：${err}" > "${TRIM_TEMP_LOGFILE}"
+    echo "保存配置失败：${err}" > "${TRIM_TEMP_LOGFILE:-/tmp/fnos-desktop-config.err}" 2>/dev/null
     exit 1
 fi
-
+# 面板/守护在跑时同步桌面启停；不在跑时只落盘（下次启动生效）
+/usr/bin/python3 "${APPDEST}/server/fnos_tv_bundle.py" control set-autostart \
+    enabled="${wizard_autostart:-0}" >/dev/null 2>&1 || true
 exit 0

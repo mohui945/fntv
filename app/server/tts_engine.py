@@ -55,9 +55,16 @@ def _load_sibling(name):
     """按绝对路径加载 server 目录里的模块（启动器跑在 /usr/local/bin）。"""
     import importlib.util
     import sys
-    bases = (os.path.dirname(os.path.abspath(__file__)),
-             "/usr/local/apps/@appcenter/fnos-desktop/server",
-             "/usr/local/bin")
+    bases = [os.path.dirname(os.path.abspath(__file__))]
+    _appdest = (os.environ.get("TRIM_APPDEST") or "").strip()
+    if _appdest:
+        bases.append(os.path.join(_appdest, "server"))
+    bases += [
+        "/var/apps/fnos-desktop/target/server",
+        "/var/apps/fnos-desktop/server",
+        "/usr/local/apps/@appcenter/fnos-desktop/server",
+        "/usr/local/bin",
+    ]
     for base in bases:
         path = os.path.join(base, name + ".py")
         if not os.path.isfile(path):
@@ -147,7 +154,7 @@ def edge_ready():
 def _conf_voice():
     """面板里选的音色（desktop.conf 的 tts_voice）。读不到就当没配。"""
     path = os.path.join(os.environ.get("TRIM_PKGETC",
-                                       "/usr/local/apps/@appconf/fnos-desktop"),
+                                       "/var/apps/fnos-desktop/etc"),
                         "desktop.conf")
     try:
         with open(path, encoding="utf-8") as fh:

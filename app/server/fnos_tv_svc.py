@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """桌面会话内的常驻服务：统一入口（2.7.83）。
 
-这些服务原来由启动器 Popen 拉起、自己数进程、自己看门狗重启；会话脚本里
-还另有一套 `while :; do ... done` 的重启循环。2.7.83 起改由 systemd 用户单元
-托管（fntv-side@<name> / fntv-voice@<name> / fntv-remote），单元只执行本报
-告，启动方式、工作目录、参数集中在这里，启动器只负责 `systemctl --user
-start/stop`。
+这些服务原来由启动器 Popen 拉起、自己数进程、自己看门狗重启；2.7.83 起改由
+会话内的服务管理入口托管（fntv-side@<name> / fntv-voice@<name> / fntv-remote
+对应关系），启动方式、工作目录、参数集中在这里。旧 root 架构下由 systemd
+用户单元执行；2.7.144 包用户模式下由 fnos_tv_bundle 提供最小 `systemctl --user`
+兼容命令，用 pid 文件托管同样的服务名。
 
 约定：
   * 本脚本用 os.execv 换成真正的服务进程，保证 systemd 看到的 MainPID 就是
@@ -28,10 +28,13 @@ from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
 
 
 
-APP_SERVER_DIRS = (
+APP_SERVER_DIRS = tuple(d for d in (
+    os.path.join(os.environ.get("TRIM_APPDEST", ""), "server")
+    if os.environ.get("TRIM_APPDEST") else "",
+    "/var/apps/fnos-desktop/target/server",
     "/usr/local/apps/@appcenter/fnos-desktop/server",
     "/usr/local/bin",
-)
+) if d)
 
 SIDES = {
     "live": "/usr/local/bin/fnos-tv-live",

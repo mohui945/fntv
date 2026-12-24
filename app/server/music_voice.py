@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP_DIRS = ("/usr/local/bin/fnos-tv-music",
             "/usr/local/bin/fn-music-tv",
-            "/usr/local/apps/@appcenter/fn-music-tv")
+            "/var/apps/fn-music-tv/target")
 
 # 已经在放音乐的那个进程，用这条 unix socket 接「再放一首」。
 # 为什么需要它：音乐 TV 自己没有单实例/控制通道（main.py 只认启动参数），
@@ -439,9 +439,10 @@ def play(track, app=None, roam=False, page="", play_page=False):
     if d not in sys.path:
         sys.path.insert(0, d)
     os.chdir(d)
-    from main import AppContext, MainWindow, cleanup_stale_mpv
+    from main import AppContext, MainWindow, BlackSplash, SPLASH_MS, cleanup_stale_mpv
     from core.config import Config
     from core.playback import PlaybackController
+    from PyQt6.QtCore import QTimer
 
     cleanup_stale_mpv()
     if app is None:
@@ -470,7 +471,13 @@ def play(track, app=None, roam=False, page="", play_page=False):
     ctx.window = win
     if geo:
         win.setFixedSize(geo.size())
+    # 纯黑遮罩作为 MainWindow 子控件，主窗口首次映射就带全黑表面；
+    # 首帧完整绘制后（SPLASH_MS）由 finish() 同步整页重绘再收起，
+    # 既避免闪桌面/半张黑图，也不再让用户干看几秒黑屏。
+    splash = BlackSplash(app, win)
     win.showFullScreen()
+    splash.start()
+    QTimer.singleShot(SPLASH_MS, splash.finish)
     win.setFocus()
 
     def apply_track(t):
@@ -574,44 +581,24 @@ def main():
         print(json.dumps({"ok": False, "reason": text}, ensure_ascii=False))
         return 3
     app = None
-    splash = None
     if not args.dry_run:
-        # 搜索要 5 秒左右（后端没有搜索接口），先把屏压住，别让用户看着
-        # 上一个应用/桌面发呆，误以为语音没响应。
+        # 搜索期间只由启动器黑幕盖着；音乐主窗口创建后在内部挂全屏纯黑
+        # 子控件遮罩（见 play()），等加载和整页重绘完成后再收起，避免顶层
+        # splash 与主窗口抢叠层导致闪桌面/半张黑图。
         d = _find_app_dir()
         if d not in sys.path:
             sys.path.insert(0, d)
         from main import SafeApp
-        from PyQt6.QtCore import Qt
-        from PyQt6.QtWidgets import QLabel
         app = SafeApp([sys.argv[0]])
         app.setApplicationName("fn-music-tv-voice")
-        splash = QLabel("正在打开「%s」…" % PAGES[args.page]["title"] if args.page
-                        else "正在进入随机漫游…" if args.roam
-                        else "正在音乐库找「%s」…" % query)
-        splash.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        splash.setStyleSheet("background:#080a0e;color:#f2f4f8;font-size:42px;")
-        splash.setWindowFlags(Qt.WindowType.FramelessWindowHint
-                              | Qt.WindowType.WindowStaysOnTopHint)
-        scr = app.primaryScreen()
-        if scr:
-            splash.setGeometry(scr.geometry())
-        splash.show()
-        app.processEvents()
     if args.page:
         print("[music-voice] page：直接打开 %s" % args.page, flush=True)
         print(json.dumps({"ok": True, "title": PAGES[args.page]["title"]},
                          ensure_ascii=False))
-        if splash is not None:
-            splash.close()
-            splash = None
         return play(None, app, page=args.page, play_page=args.play)
     if args.roam:
         print("[music-voice] roam：直接进随机漫游", flush=True)
         print(json.dumps({"ok": True, "title": "随机漫游"}, ensure_ascii=False))
-        if splash is not None:
-            splash.close()
-            splash = None
         return play(None, app, roam=True)
     try:
         track, scanned = find_track(query)
@@ -626,16 +613,6 @@ def main():
               flush=True)
         print(json.dumps({"ok": False, "reason": "没找到「%s」" % query,
                           "opened": True}, ensure_ascii=False))
-        if splash is not None:
-            splash.setText("音乐库里没找到「%s」\n先打开音乐TV" % query)
-            splash.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            splash.setWordWrap(True)
-            t0 = time.monotonic()
-            while time.monotonic() - t0 < 1.4:
-                app.processEvents()
-                time.sleep(0.05)
-            splash.close()
-            splash = None
         return play(None, app)
     print("[music-voice] %s - %s (scanned %d)"
           % (getattr(track, "title", ""), getattr(track, "artist_name", ""), scanned),
@@ -644,8 +621,6 @@ def main():
         print(json.dumps({"guid": track.guid, "title": track.title,
                           "artist": track.artist_name}, ensure_ascii=False))
         return 0
-    if splash is not None:
-        splash.close()
     return play(track, app)
 
 

@@ -1,34 +1,13 @@
 #!/bin/bash
-# uninstall_init —— 卸载前停掉本应用的三处：systemd 网页服务、电视端实例、播放器残留
+# uninstall_init —— 卸载前（包用户）：停掉本应用自己的 webconfig，不碰别的用户/别的包。
 set -u
-APPNAME="@@APPNAME@@"
-LOG="${TRIM_PKGVAR}/install.log"
-log() { echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null || true; }
-UNIT="${APPNAME}-web.service"
-TV_USER="${FNOS_TV_USER:-mohui945}"
-APPDEST="${TRIM_APPDEST:-}"
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG="${TRIM_PKGVAR:-/var/apps/@@APPNAME@@/var}/install.log"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+echo "$(date '+%F %T') uninstall_init: uid=$(id -u) user=$(id -un)" >> "$LOG" 2>/dev/null || true
 
-if [ "$(id -u)" -eq 0 ]; then
-  systemctl stop "$UNIT" >/dev/null 2>&1 || true
-  systemctl disable "$UNIT" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/${UNIT}"
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  rm -f "/usr/local/bin/${APPNAME}"
-  log "uninstall: web unit removed, dir link removed"
+# cmd/main 与 cmd/ 同级；卸载前调用 stop（包用户可停自己拉起的 webconfig）
+if [ -x "$SELF_DIR/main" ]; then
+  "$SELF_DIR/main" stop >> "$LOG" 2>&1 || true
 fi
-
-PIDFILE="/tmp/${APPNAME}-run.pid"
-if [ -f "$PIDFILE" ]; then
-  PID="$(head -n 1 "$PIDFILE" 2>/dev/null | tr -d '[:space:]')"
-  case "$PID" in ""|*[!0-9]*) : ;; *) kill -TERM "$PID" 2>/dev/null || true ;; esac
-  rm -f "$PIDFILE"
-fi
-for pid in $(pgrep -u "$TV_USER" -f "python3 .*/${APPNAME}/main\.py" 2>/dev/null); do
-  [ "$pid" = "$$" ] && continue
-  kill -TERM "$pid" 2>/dev/null || true
-done
-[ -n "${TV_KILL_PATTERN:-}" ] || exit 0
-for pid in $(pgrep -u "$TV_USER" -f "$TV_KILL_PATTERN" 2>/dev/null); do
-  kill -TERM "$pid" 2>/dev/null || true
-done
 exit 0

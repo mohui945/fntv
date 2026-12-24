@@ -4,7 +4,7 @@
         "items": [
             {
                 "type": "tips",
-                "helpText": "本应用只提供 fnos TV 电视桌面（遥控器操作）。安装会通过 apt 把 X 服务、lightdm、openbox 与 Qt6 WebEngine 装到系统分区，依赖随包附带，断网也能装完；期间 NAS 的文件与网络服务不受影响。"
+                "helpText": "本应用提供 TV 电视桌面（遥控器操作）。安装会通过 apt 把 X 服务、lightdm、openbox 与 Qt6 WebEngine 等依赖装到系统分区，需要 NAS 能访问系统软件源；期间 NAS 的文件与网络服务不受影响。"
             },
             {
                 "type": "text",

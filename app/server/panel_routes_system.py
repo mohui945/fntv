@@ -44,15 +44,14 @@ class SystemRoutesMixin:
         return
 
     def _get_entry_diag(self, path=None, query=None, data=None):
-        # 只读诊断：这条应用在两个库里的真实入口 + 最近几条入口日志。
-        # 点开只有「拒绝连接 / invalid token」时，先看这里，别猜。
+        # 只读诊断：检查应用 socket 与统一网关声明 + 最近几条入口日志。
         logs = []
         try:
             with open(_P.LOG_PATH, encoding="utf-8", errors="replace") as fh:
                 logs = [ln.rstrip() for ln in fh if "入口" in ln][-8:]
         except OSError:
             pass
-        self._json({"ok": True, "rows": _P._entry_rows(), "log": logs})
+        self._json({"ok": True, "rows": _P.gateway_status(), "log": logs})
         return
 
     def _get_login_diag(self, path=None, query=None, data=None):
@@ -157,6 +156,13 @@ class SystemRoutesMixin:
             _P.TOKENS.pop(current["panel_pwd"], None)
         if new_conf.get("nas_user"):
             _P.apply_album_creds(new_conf)
+            try:
+                # 面板保存 NAS 账号 = 所有内置应用共用账号：同步进影视TV
+                # 配置（覆盖账号口令并清旧 token）。以前只写了相册凭据，
+                # 影视TV 一直停在首装时生成的空账号配置（2.7.163 momo）。
+                _P._write_media_tv_user_config(force=True)
+            except Exception as exc:               # noqa: BLE001
+                _P.log("同步影视TV账号失败：%r" % (exc,))
         if new_conf["root_login"] != current["root_login"]:
             _P.ensure_lightdm(new_conf["root_login"])
         _P.apply_autostart(new_conf["autostart"])

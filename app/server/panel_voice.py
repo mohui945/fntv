@@ -108,7 +108,7 @@ def _voice_helper_error(out):
 def write_voice_config(data):
     clean = dict(_P.VOICE_DEFAULTS)
     clean.update({k: data[k] for k in _P.VOICE_KEYS if k in data})
-    if _P.am_root():
+    if _P.am_root() or _P.PACKAGE_MODE:
         _write_voice_conf_root(clean)
         return clean
     # 面板以 fnos-desktop 运行，shared 目录与桌面用户家目录都不归它；
@@ -620,7 +620,7 @@ def ensure_vosk_assets(force=False):
     if vosk_assets_ready() and not force:
         _ensure_vosk_links()
         return True
-    if not _P.am_root():
+    if (not _P.am_root()) and (not _P.PACKAGE_MODE):
         raise RuntimeError("Vosk 模型要写到 /usr/local/share，必须由 root 安装任务执行")
     _P.os.makedirs(_P.VOICE_MODEL_CACHE, mode=0o755, exist_ok=True)
     import fcntl

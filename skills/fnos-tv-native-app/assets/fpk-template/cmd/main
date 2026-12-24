@@ -1,100 +1,100 @@
 #!/bin/bash
 # cmd/main —— @@DISPLAY_NAME@@ 的启停入口（应用中心「打开 / 停止 / 启动」调用）。
-# 语义（平台硬约定）：
-#   start  = 拉起网页设置服务（systemd @@APPNAME@@-web.service）
-#   stop   = 停网页服务 + 结束电视端正在跑的实例（launcher 拉起的 main.py 与残留播放器）
-#   status = 服务在跑就 0，否则非 0
-# 注意：本脚本只有在 config/privilege run-as=root 时才拿得到 root，才能 systemctl。
+# 架构：run-as: package（包用户），不申请 root、不写 /etc、不依赖 systemd。
+#   start  = 以包用户后台拉起 $APPDEST/webconfig.py，并轮询端口
+#   stop   = 按 pidfile/本包用户精确 cmdline 停 webconfig，确认端口关闭
+#   status = 端口 200 返回 0，否则非 0
 set -u
 APPNAME="@@APPNAME@@"
-UNIT="${APPNAME}-web.service"
 PORT="@@WEB_PORT@@"
-LOG="${TRIM_PKGVAR:-/var/apps/$APPNAME/var}/install.log"
+PREFIX="/app/${APPNAME}"
+APPDEST="${TRIM_APPDEST:-/var/apps/${APPNAME}/target}"
+if [ ! -f "$APPDEST/webconfig.py" ] && [ -f "$APPDEST/target/webconfig.py" ]; then
+  APPDEST="$APPDEST/target"
+fi
+VAR="${TRIM_PKGVAR:-/var/apps/${APPNAME}/var}"
+ETC="${TRIM_PKGETC:-/var/apps/${APPNAME}/etc}"
+LOG="${VAR}/install.log"
+PIDFILE="${VAR}/webconfig.pid"
+mkdir -p "$VAR" "$ETC" 2>/dev/null || true
 log() { echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null || true; }
 
-# 电视桌面登录用户：优先显式环境变量，其次第一个普通用户（uid>=1000）
-TV_USER="${FNOS_TV_USER:-}"
-if [ -z "$TV_USER" ] && getent passwd mohui945 >/dev/null 2>&1; then TV_USER=mohui945; fi
-if [ -z "$TV_USER" ]; then
-  TV_USER="$(getent passwd | awk -F: '$3>=1000 && $3<65534 {print $1; exit}')"
-fi
-[ -n "$TV_USER" ] || TV_USER=nobody
-
-APPDEST="${TRIM_APPDEST:-/usr/local/apps/@appcenter/$APPNAME}"
-# root 安装（manifest install_type=root）固定在 /usr/local/apps；
-# /vol1/@appcenter 只适用于 package 安装，不能当 root 形态的兜底。
-if [ ! -d "$APPDEST" ] && [ -d "/usr/local/apps/@appcenter/$APPNAME" ]; then
-  APPDEST="/usr/local/apps/@appcenter/$APPNAME"
+# 若被 root 调起（人工测试/旧脚本），自动降权回安装目录的包用户再执行。
+if [ "$(id -u)" = "0" ]; then
+  OWNER="$(stat -c %U "$APPDEST" 2>/dev/null || true)"
+  if [ -n "$OWNER" ] && [ "$OWNER" != "root" ] && command -v runuser >/dev/null 2>&1; then
+    exec runuser -u "$OWNER" --preserve-environment -- bash "$0" "$@"
+  fi
 fi
 
 web_up() {
-  code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/" 2>/dev/null || echo 000)"
+  code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/state" 2>/dev/null || echo 000)"
   [ "$code" = "200" ]
 }
 
-stop_tv_app() {
-  # 1) 入口壳写的 pid（最准）
-  PIDFILE="/tmp/${APPNAME}-run.pid"
+stop_web() {
   if [ -f "$PIDFILE" ]; then
     PID="$(head -n 1 "$PIDFILE" 2>/dev/null | tr -d '[:space:]')"
     case "$PID" in
       ""|*[!0-9]*) : ;;
-      *) log "stop tv app pid=$PID (pidfile)"; kill -TERM "$PID" 2>/dev/null || true ;;
+      *) log "stop web pid=$PID (pidfile)"; kill -TERM "$PID" 2>/dev/null || true ;;
     esac
     rm -f "$PIDFILE"
+    sleep 1
+    case "$PID" in
+      ""|*[!0-9]*) : ;;
+      *) kill -KILL "$PID" 2>/dev/null || true ;;
+    esac
   fi
-  # 2) cmdline 兜底：只认本应用安装目录下的 main.py，别用宽泛的 main.py
-  for pid in $(pgrep -u "$TV_USER" -f "python3 ${APPDEST}/main\.py" 2>/dev/null); do
-    [ "$pid" = "$$" ] && continue
-    log "stop tv app pid=$pid (cmdline)"
+  # 兜底只匹配当前包用户 + 本端口，避免误杀别的应用或别的用户进程
+  for pid in $(pgrep -u "$(id -u)" -f "webconfig\.py --port ${PORT}( |$)" 2>/dev/null); do
+    case "$pid" in ""|*[!0-9]*) continue ;; esac
+    log "stop web pid=$pid (cmdline)"
     kill -TERM "$pid" 2>/dev/null || true
   done
   sleep 1
-  for pid in $(pgrep -u "$TV_USER" -f "python3 ${APPDEST}/main\.py" 2>/dev/null); do
+  for pid in $(pgrep -u "$(id -u)" -f "webconfig\.py --port ${PORT}( |$)" 2>/dev/null); do
+    case "$pid" in ""|*[!0-9]*) continue ;; esac
     kill -KILL "$pid" 2>/dev/null || true
   done
-  # 3) 应用自己的播放器子进程：有就用应用声明的 PATTERN，没有就跳过
-  if [ -n "${TV_KILL_PATTERN:-}" ]; then
-    for pid in $(pgrep -u "$TV_USER" -f "$TV_KILL_PATTERN" 2>/dev/null); do
-      [ "$pid" = "$$" ] && continue
-      kill -TERM "$pid" 2>/dev/null || true
-    done
-  fi
+  rm -f "${APPDEST}/app.sock" 2>/dev/null || true
 }
 
 log "cmd[$1] uid=$(id -u) user=$(id -un) appdest=$APPDEST"
 
 case "${1:-}" in
   start)
-    systemctl start "$UNIT" >/dev/null 2>&1 || true
-    # 端口监听有 1~2 秒延迟，必须轮询；立刻判会把正常启动误判成失败
+    if web_up; then log "start: already up"; exit 0; fi
+    [ -f "$APPDEST/webconfig.py" ] || { log "start failed: 缺少 $APPDEST/webconfig.py"; exit 1; }
+    export APP_UNIX_SOCKET="${APPDEST}/app.sock"
+    export APP_PATH_PREFIX="$PREFIX"
+    export APP_WEB_PORT="$PORT"
+    nohup setsid /usr/bin/python3 "$APPDEST/webconfig.py" --port "$PORT" \
+      >> "$LOG" 2>&1 < /dev/null &
+    echo "$!" > "$PIDFILE"
     for _i in 1 2 3 4 5 6 7 8 9 10; do
-      if web_up; then log "start ok"; exit 0; fi
+      if web_up; then log "start ok pid=$(cat "$PIDFILE" 2>/dev/null)"; exit 0; fi
       sleep 1
     done
-    if [ "$(id -u)" -eq 0 ] && [ -x /usr/bin/runuser ] && ! systemctl cat "$UNIT" >/dev/null 2>&1; then
-      runuser -u "$TV_USER" -- env HOME="/home/$TV_USER" \
-        APP_UNIX_SOCKET="$APPDEST/app.sock" APP_PATH_PREFIX="/app/$APPNAME" \
-        python3 "$APPDEST/webconfig.py" --port "$PORT" >/tmp/${APPNAME}-web.log 2>&1 &
-      sleep 2
-      if web_up; then log "start ok (runuser fallback)"; exit 0; fi
-    fi
-    log "start failed"
+    log "start failed：端口 ${PORT} 未就绪（看 ${LOG}）"
     exit 1
     ;;
   stop)
-    systemctl stop "$UNIT" >/dev/null 2>&1 || true
-    stop_tv_app
+    stop_web
     if web_up; then log "stop: web still up"; exit 1; fi
     log "stop ok"
     exit 0
     ;;
   status)
-    systemctl is-active --quiet "$UNIT" 2>/dev/null && exit 0
     web_up && exit 0
     exit 3
     ;;
+  restart)
+    stop_web
+    exec bash "$0" start
+    ;;
   *)
-    exit 1
+    echo "用法：$0 start|stop|status|restart" >&2
+    exit 2
     ;;
 esac

@@ -1,0 +1,5 @@
+#!/bin/sh
+# 稳定入口（config/resource usr-local-linker → /usr/local/bin）
+# 不依赖调用方环境变量：第三方应用可能带着自己的应用目录环境调过来。
+APP_DIR=/var/apps/fnos-desktop/target
+exec /usr/bin/python3 "$APP_DIR/server/tv_plugin_register.py" "$@"

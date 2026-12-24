@@ -1,5 +1,26 @@
 # 清单字段与宿主运行时
 
+## 包用户运行方式（先看这段）
+
+2.7.144 起桌面按应用中心包用户（`run-as=package`）运行：用户 `fnos-desktop`（uid 999），
+应用目录 `/vol1/@appcenter/fnos-desktop`，运行时根目录
+`/vol1/@appdata/fnos-desktop/runtime`。面板和桌面进程都套在 bwrap 运行时命名空间里，
+所以文档里的“逻辑路径”和宿主机上的“真实路径”是两套：
+
+| 命名空间内（面板/桌面/插件进程看到） | 宿主机真实路径（SSH 查文件用） |
+|---|---|
+| `/var/lib/fnos-tv` | `/vol1/@appdata/fnos-desktop/runtime/var/lib/fnos-tv` |
+| `/usr/local/bin` | `/vol1/@appdata/fnos-desktop/runtime/bin` |
+| `/tmp` | `/vol1/@appdata/fnos-desktop/runtime/tmp` |
+| `/run/user/999` | `/vol1/@appdata/fnos-desktop/runtime/run/user/999` |
+| `/usr/local/share/fnos-tv` | `/vol1/@appdata/fnos-desktop/runtime/share/fnos-tv` |
+| `/var/apps/fnos-desktop/target`（指向应用目录） | `/vol1/@appcenter/fnos-desktop` |
+
+桌面用户家目录保持为 `/vol1/@apphome/fnos-desktop`（内含 `.cache/fnos-tv/plugins`）。
+**因此不要在宿主机直接执行 `sudo fnos-tv-plugin install`**：宿主机根文件系统下的
+`/var/lib/fnos-tv` 并不是桌面看到的运行时目录，写进去桌面不会加载。插件安装只走面板上传，
+CLI 由面板在运行时命名空间内调用。
+
 ## PLUGIN 清单（宿主 `app/server/fnos_tv_plugin.py::normalize_manifest()` 校验）
 
 | 字段 | 规则 | 备注 |
@@ -53,12 +74,12 @@ p.run()                                  # 阻塞读 stdin，必须最后一行
 | `p.toast(text, ms=1600)` | 屏幕浮层提示，60 字截断 |
 | `p.speak(text)` | 走助手朗读通道（没装语音资源时静默跳过） |
 | `p.open(page_id)` | 让桌面跳到本插件的某个页面 |
-| `p.log(msg, level="info")` | 写插件日志（`fnos-tv-plugin logs <id>`） |
+| `p.log(msg, level="info")` | 写插件日志（位于运行时 `plugin-logs` 或桌面用户 cache/logs） |
 | `p.pet_def(frames)` | 宠物：交贴图/帧表规格（`kind="pet"` 用） |
 | `p.pet_state(state, to=None, flip=None)` | 宠物：报状态（走/坐/睡）、目标与朝向 |
 | `p.ctx.get(key, default)` | 读面板里配的 `config` |
 | `p.ctx.unit` | 当前 unit（卡片短边 × 0.78） |
-| `p.ctx.data_dir` / `p.ctx.path(...)` | 可写数据目录（= 插件进程 `HOME`，`~/.cache/fnos-tv/plugins`；**所有插件共用**，存自己的东西请带插件名前缀） |
+| `p.ctx.data_dir` / `p.ctx.path(...)` | 可写数据目录（宿主把插件进程 `HOME` 也指到这里；当前是 `/vol1/@apphome/fnos-desktop/.cache/fnos-tv/plugins`，**所有插件共用**，存自己的东西请带插件名前缀） |
 
 `ctx` 还带 `screen`（屏幕逻辑尺寸/unit）、`tile`（本卡尺寸）、`theme`、`locale`、`host`。
 
@@ -75,60 +96,96 @@ p.run()                                  # 阻塞读 stdin，必须最后一行
 - 连续 3 次失败 → 状态 `error`，磁贴右上角黄点；进程退出后按 5/15/60 秒退避重起。
 - 首页不可见满 60 秒发 `suspend`，10 分钟杀进程；回到前台重起，先画磁盘缓存的旧 payload。
 - `status`：`idle` / `starting` / `ready` / `error` / `asleep`。磁贴「加载中…」= 还没拿到 payload。
-- **沙箱**：2.7.35 起子进程套 `bwrap`（`/usr/bin/bwrap`）；2.7.83 起找不到 bwrap 直接拒跑
-  （fail-closed，`SANDBOX_UNAVAILABLE_MSG`），面板 `/api/tv-plugins/upload` 此时回 409。
+- **沙箱**：2.7.35 起子进程套 `bwrap`；2.7.83 起找不到 bwrap 直接拒跑（fail-closed，
+  `SANDBOX_UNAVAILABLE_MSG`），面板 `/api/tv-plugins/upload`、启用接口此时都拒绝。
+  `_sandbox_bin()` 优先用 `$FNOS_TV_VENDOR/bin/bwrap`（实机即
+  `/vol1/@appcenter/fnos-desktop/vendor/bin/bwrap`），没有才退回 `/usr/bin/bwrap`。
   沙箱内 `/home`、`/root`、`/tmp`、`/run`、`/var`、`/vol1`–`/vol4`、`/media`、`/mnt`、`/opt`、
   `/srv`、`/boot` 是空 tmpfs；`/proc` 单独挂载；`/etc` 等系统目录只读（还挂回 DNS
-  `/etc/resolv.conf`）；插件目录只读、`data_dir` 可写；`--unshare-pid/ipc/uts/cgroup`。
+  `/etc/resolv.conf` / `/run/resolvconf` / `/run/systemd/resolve`）；插件目录只读、
+  `data_dir` 可写；`--unshare-pid/ipc/uts/cgroup`。
 
 ## 文件系统布局
 
-| 路径 | 内容 |
-|---|---|
-| `/var/lib/fnos-tv/plugins/<id>/<ver>/main.py` | 插件本体（安装时拷进来，root 才可写） |
-| `/var/lib/fnos-tv/plugins.json` | 注册表（v:1）：启用状态、首页 `pos`、manifest 摘要；旧位置 `/usr/local/share/fnos-tv/plugins.json` 自动迁移 |
-| `/var/lib/fnos-tv/plugin-logs/<id>.log` | 插件日志（launcher 有写权限）；launcher 写不了才退到 `~/.cache/fnos-tv/plugins/logs/<id>.log`，CLI 依次找这两处和 `/tmp/fnos-tv-plugin-logs` |
-| `~/.cache/fnos-tv/plugins/` | 插件进程 `HOME` 与 `ctx.data_dir`（桌面用户下，如 `/home/mohui945/.cache/fnos-tv/plugins`），**所有插件共用**；宿主也把 payload 快照 `<id>.json` 放这里 |
-| `/tmp/fnos-tv-ctl-1000` | 桌面控制口（unix socket，uid=1000 时；随登录用户 uid 变） |
-| `/usr/local/apps/@appcenter/fnos-desktop/server/builtin-plugins/` | 内置插件（weather/sysmon/pet_douya，打包时从 `plugins/examples/` 拷入），安装后自动登记但默认停用，不可卸载 |
+下表同时给出命名空间内逻辑路径与宿主机真实路径（`R=/vol1/@appdata/fnos-desktop/runtime`）：
 
-插件源码不在 fpk 插件目录里：`plugins/examples/*.py` 只是仓库里的源码，装法永远是
-`fnos-tv-plugin install <文件>` 或面板「桌面插件」上传。
+| 逻辑路径 | 宿主机路径 | 内容 |
+|---|---|---|
+| `/var/lib/fnos-tv/plugins/<id>/<ver>/main.py` | `$R/var/lib/fnos-tv/plugins/<id>/<ver>/main.py` | 插件本体（面板安装时写入，属主 `fnos-desktop`） |
+| `/var/lib/fnos-tv/plugins.json` | `$R/var/lib/fnos-tv/plugins.json` | 注册表（`v:1`）：启用状态、首页 `pos`、manifest 摘要；旧位置 `/usr/local/share/fnos-tv/plugins.json` 仅在存在时自动迁移 |
+| `/var/lib/fnos-tv/plugin-logs/<id>.log` | `$R/var/lib/fnos-tv/plugin-logs/<id>.log` | 插件日志（目录存在且可写时优先） |
+| `~/.cache/fnos-tv/plugins/logs/<id>.log` | `/vol1/@apphome/fnos-desktop/.cache/fnos-tv/plugins/logs/<id>.log` | 回退日志路径；momo 当前实际在这里 |
+| `~/.cache/fnos-tv/plugins/` | `/vol1/@apphome/fnos-desktop/.cache/fnos-tv/plugins/` | 插件进程 `HOME` 与 `ctx.data_dir`（所有插件共用）；宿主也把 payload 快照 `<id>.json` 放这里 |
+| `/tmp/fnos-tv-ctl-<uid>` | `$R/tmp/fnos-tv-ctl-<uid>` | 桌面控制口（unix socket；包用户默认 uid=999，即 `...-999`） |
+| `/usr/local/bin/fnos-tv-plugin` | `$R/bin/fnos-tv-plugin`（指向应用目录 `bin/fnos-tv-plugin`） | 面板/运行时命名空间内使用的 CLI；宿主机 `/usr/local/bin/fnos-tv-plugin` 属 root，别拿它直接 install |
+| `/var/apps/fnos-desktop/target/server/builtin-plugins/` | `/vol1/@appcenter/fnos-desktop/server/builtin-plugins/` | 内置插件（weather/sysmon/pet_douya，打包时从 `plugins/examples/` 拷入），随安装登记、默认停用、不可卸载 |
 
-## 调试命令（CLI 源 `app/server/tv_plugin_register.py`，装为 `/usr/local/bin/fnos-tv-plugin`）
+插件源码不在 fpk 插件目录里：`plugins/examples/*.py` 只是仓库里的源码；单文件插件安装只走
+面板「桌面插件」上传，旧 `.fntvp` zip 包也由面板上传入口交给运行时 CLI 安装。
+
+## 调试方式（包用户模式）
+
+**安装/升级/启停/卸载**：在面板「桌面插件」页操作（或网页调
+`POST /api/tv-plugins/upload` 与 `POST /api/tv-plugins`）。不要从宿主机 SSH 直接跑
+`sudo fnos-tv-plugin install/enable/uninstall`，原因见上面“包用户运行方式”。
+
+**只读校验源码**（不写注册表，宿主机可跑）：
 
 ```bash
-sudo fnos-tv-plugin install <file.py|file.fntvp>   # 装/升级（写 /var/lib/fnos-tv 要 root）
-fnos-tv-plugin list                                # id / name / version / size / 位置 / permissions
-fnos-tv-plugin validate <file.py>                  # 只跑清单校验，不装
-fnos-tv-plugin info <id>                           # 清单与安装详情
-fnos-tv-plugin logs [id] [-n 行数]                 # 插件自己 log() 的内容
-fnos-tv-plugin enable <id> / disable <id>          # 启停
-fnos-tv-plugin uninstall <id> [--purge-data]       # 卸载（--purge-data 连数据一起清）
+cd /vol2/1000/fnos-tv-desktop
+python3 app/server/tv_plugin_register.py validate plugins/examples/<id>.py
+```
 
-echo '{"t":"plugin_state"}' | nc -U /tmp/fnos-tv-ctl-1000
-# {"workers":["weather","sysmon"],"tiles":[{"pid":"sysmon","version":12,"status":"ready","blocks":9}]}
+**看注册表/插件文件/日志**（宿主机直接读运行时目录，不需要进命名空间）：
+
+```bash
+R=/vol1/@appdata/fnos-desktop/runtime
+python3 -m json.tool "$R/var/lib/fnos-tv/plugins.json" | head -80
+tail -n 60 /vol1/@apphome/fnos-desktop/.cache/fnos-tv/plugins/logs/<id>.log
+```
+
+**控制口自检**（宿主机 socket 路径；`<uid>` 默认 999）：
+
+```bash
+python3 - <<'PY'
+import json, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(4)
+s.connect("/vol1/@appdata/fnos-desktop/runtime/tmp/fnos-tv-ctl-999")
+s.sendall(b'{"t":"plugin_state"}\n')
+print(s.recv(65536).decode())
+PY
+# {"ok": true, "t": "plugin_state", "workers": ["sysmon", "weather"],
+#  "tiles": [{"pid": "sysmon", ... "status": "ready", "blocks": 9}, ...]}
 ```
 
 `version` 每变一次说明桌面重画过一帧——数字一直涨而屏幕不动，问题在渲染不在数据。
+CLI 的 `list/info/logs/enable/disable/uninstall` 仍存在于 `app/server/tv_plugin_register.py`，
+但只在运行时命名空间内（面板正是这么调它）指向正确数据目录；日常排障直接读上面的运行时文件
+和控制口即可。
 
 ## 首页落位
 
-- 装完即进首页空格：宿主按 `size` 找第一块放得下的空矩形，放不下先减行再减列；
-  完全放不下就**不上首页**（面板「桌面插件」页仍显示已装/可调），不会进「全部应用」。
-- 内置插件装好后首次都在停用状态（`enabled=false`），面板点开启才上桌面。
+- 装好后 `enabled=true` 的磁贴插件进首页空格：宿主按 `size` 找第一块放得下的空矩形，
+  放不下先减行再减列；完全放不下就**不上首页**（面板「桌面插件」页仍显示已装/可调），
+  不会进「全部应用」。
+- 内置插件首次安装都在停用状态（`enabled=false`），面板点开启才上桌面；升级时
+  `ensure_builtin_plugins()` 会用包内新版源码刷新已存在的内置插件，但保留用户的启用状态和位置。
 - 面板「桌面插件」页有一块 5×4 的格子，拖动能改 `pos`（不能重叠/越界），存进注册表，
   电视端 3 秒内跟随。
-- 想强制某个位置：改注册表里的 `pos`（或面板拖），别在插件里做。
+- 想强制某个位置：在面板里拖（或只读检查注册表 `pos`），别在插件里做。
 
 ## 与宿主代码的分工
 
 | 只改插件文件 | 改宿主（要重新打包装机） |
 |---|---|
 | 数据怎么取、排版怎么写、`p.every` 节奏 | 新增块类型、新增内置图标、新权限前缀、新的 `on_ok` 类型、新清单字段 |
-| `fnos-tv-plugin install` 即可 | `tools/build_fpk.sh` → 应用中心装 → 再验证 |
+| 面板重新上传 `.py` 即可，~3 秒热重载 | `tools/build_fpk.sh` → momo Web UI 应用中心安装 → 再验证 |
 
 宿主相关文件：`app/server/fnos_tv_plugin.py`（清单/块校验）、`fnos_tv_tile.py`（渲染）、
 `fnos_tv_plugin_host.py`（进程/超时/沙箱）、`fnos-tv-launcher.py`（首页落位与 1 秒 tick）、
 `fnos_tv_pet.py` / `fnos_tv_pet_rig.py`（宠物引擎）、`fntv_plugin.py`（SDK 本体）、
-`tv_plugin_register.py`（CLI）。接口全文另见仓库 `docs/plugin-api.md`。
+`tv_plugin_register.py`（CLI）。改宿主模块还要核对
+`app/server/panel_display.py` 的 `voice_files` 部署表、`panel.py` 的 `SHIP_PATHS`、
+`tools/build_fpk.sh` 的 py_compile 清单和 `tests/test_plugin_modules_deployed.py`。
+接口全文另见仓库 `docs/plugin-api.md`。

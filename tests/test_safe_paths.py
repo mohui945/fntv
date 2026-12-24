@@ -378,3 +378,28 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_write_file_tolerates_unmapped_gid_in_bwrap():
+    """bwrap 只映射主 gid 时，目标属组在命名空间内不可表达会返回 EINVAL。
+
+    包用户进程本身就是目标 uid，此时 fchown(-1, gid) 失败不应阻断写入，
+    也不应刷「修正目录属主失败」错误日志。
+    """
+    base = _mkroot()
+    orig = os.fchown
+    def boom(fd, uid, gid):
+        raise OSError(22, "Invalid argument")
+    os.fchown = boom
+    logs = []
+    try:
+        p = os.path.join(base, "cfg", "config.json")
+        safe_paths.write_file(p, "{}", mode=0o600, uid=os.geteuid(),
+                              gid=os.getegid() + 12345, dir_mode=0o700,
+                              log=logs.append)
+        assert open(p).read() == "{}"
+        assert os.stat(p).st_mode & 0o777 == 0o600
+        assert logs == []
+    finally:
+        os.fchown = orig
+        shutil.rmtree(base)

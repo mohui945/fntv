@@ -36,7 +36,7 @@ PACKAGING_ALLOW = {
     "manifest", "app/ui/config",
     "app/packaging/fnos-desktop-panel.service",
     "app/packaging/fntv-remote.service", "app/packaging/fntv-side@.service",
-    "app/packaging/fntv-voice@.service", "app/packaging/fntv-privd.service",
+    "app/packaging/fntv-voice@.service",
 }
 
 
@@ -148,6 +148,51 @@ def test_store_display_name_has_no_official_brand():
 
     first = re.search(r"^desc=<p>([^<]+)", manifest, re.M)
     assert first and "飞牛" not in first.group(1), "商店简介开头仍含官方品牌词"
+
+
+def test_gateway_requires_min_system_version():
+    """应用商店审核：使用统一网关时 os_min_version 不得低于 1.1.3100。"""
+    manifest = open(os.path.join(ROOT, "manifest"), encoding="utf-8").read()
+    ui = json.loads(open(os.path.join(ROOT, "app", "ui", "config"),
+                         encoding="utf-8").read())
+    entry = ui[".url"]["fnos-desktop.Application"]
+    uses_gateway = bool(entry.get("gatewayPrefix") or entry.get("gatewaySocket"))
+    m = re.search(r"^os_min_version\s*=\s*(\S+)$", manifest, re.M)
+    assert m, "manifest 缺少 os_min_version"
+    ver = tuple(int(x) for x in m.group(1).split("."))
+    if uses_gateway:
+        assert ver >= (1, 1, 3100), "统一网关要求 os_min_version >= 1.1.3100，当前 " + m.group(1)
+
+
+def test_manifest_platform_matches_x86_package():
+    """本仓库当前只打 x86 包，manifest 不得声明同时支持 x86/ARM。"""
+    manifest = open(os.path.join(ROOT, "manifest"), encoding="utf-8").read()
+    m = re.search(r"^platform\s*=\s*(\S+)$", manifest, re.M)
+    assert m, "manifest 缺少 platform"
+    assert m.group(1) == "x86", (
+        "当前包内含 x86_64 二进制且产物为 _x86.fpk，platform 应为 x86，"
+        "不能写 all（all 要求同时支持 x86 与 ARM）"
+    )
+
+
+def test_store_copy_is_concise_and_user_facing():
+    """应用商店介绍/更新说明保持简洁，不把整本开发日志塞进 manifest。"""
+    manifest = open(os.path.join(ROOT, "manifest"), encoding="utf-8").read()
+    desc = re.search(r"^desc=(.*)$", manifest, re.M)
+    changelog = re.search(r"^changelog=(.*)$", manifest, re.M)
+    assert desc and changelog, "manifest 缺少 desc 或 changelog"
+    assert len(desc.group(1)) < 4000, "商店介绍过长"
+    assert len(changelog.group(1)) < 2000, "更新说明过长，应只保留简洁的用户向摘要"
+    assert "实测" not in desc.group(1) and "permission denied" not in changelog.group(1)
+
+
+def test_install_wizard_dependency_copy_matches_package():
+    """包内没有离线 deb，不能宣称断网也能装完。"""
+    steps = json.loads(open(os.path.join(ROOT, "wizard", "install"),
+                            encoding="utf-8").read())
+    text = "".join(it.get("helpText", "") for step in steps for it in step["items"])
+    assert "断网也能装完" not in text and "依赖随包附带" not in text
+    assert "apt" in text and "软件源" in text
 
 
 def test_every_consumer_imports_contracts():

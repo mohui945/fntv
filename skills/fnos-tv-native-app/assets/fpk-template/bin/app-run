@@ -1,24 +1,44 @@
 #!/bin/sh
-# @@APPNAME@@ 电视桌面入口（fpk 打包版）
+# @@APPNAME@@ 电视桌面入口（包用户 fpk 打包版）
 #
-# 平台约定（照抄不要改）：
-# 1) 必须自定位：usr-local-linker 会在 /usr/local/bin/@@APPNAME@@-run 建软链，
-#    升级/重装后安装目录可能变，写死路径早晚会在某个版本失效。
+# 平台约定：
+# 1) 必须自定位：包安装目录是 /vol1/@appcenter/<appname>（$TRIM_APPDEST），升级后可能变化；
+#    不要写死 /usr/local/apps/@appcenter 或 /home/<user>。
 # 2) 前台运行、退出即回桌面：fnos-tv-launcher 用 QProcess 拉起本进程，进程退出
 #    它才会 show() 回首页。不要 fork 到后台、不要自带守护/常驻。
-# 3) stdout/stderr 不要丢：launcher 会把子进程输出转到会话日志
-#    （~/.xsession-errors / journalctl），排查「按了没反应」只有这一条第一手证据。
+# 3) stdout/stderr 不要丢：launcher 会把子进程输出转到桌面会话日志，排查时看
+#    $TRIM_PKGVAR/runtime/logs/desktop.log 或面板日志。
 # 4) 同一用户只跑一个实例：flock 抢不到就安静退出（launcher 也会兜底收尸）。
+# 5) 独立第三方 FPK 的 PyQt6/mpv 等运行依赖随本包 app/vendor 提供；这里把 vendor
+#    路径前置注入环境。由 fnos-desktop 启动器拉起时，桌面已注入其 vendor PATH。
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BINDIR="$(dirname "$SELF")"
 APPDIR="$(dirname "$BINDIR")"
-[ -f "$APPDIR/main.py" ] || APPDIR="/usr/local/bin/@@APPNAME@@"
+
+# 优先保证本包 vendor 生效（目录不存在则跳过；内置桌面应用走桌面 vendor）
+if [ -d "$APPDIR/vendor/bin" ]; then
+  PATH="$APPDIR/vendor/bin:$PATH"
+fi
+if [ -d "$APPDIR/vendor/python" ]; then
+  PYTHONPATH="$APPDIR/vendor/python${PYTHONPATH:+:$PYTHONPATH}"
+fi
+if [ -d "$APPDIR/vendor/lib" ]; then
+  LD_LIBRARY_PATH="$APPDIR/vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if [ -d "$APPDIR/vendor/qt6/plugins" ]; then
+  QT_PLUGIN_PATH="$APPDIR/vendor/qt6/plugins"
+  QT_QPA_PLATFORM_PLUGIN_PATH="$APPDIR/vendor/qt6/plugins/platforms"
+fi
+if [ -d "$APPDIR/vendor/qt6/libexec" ]; then
+  QTWEBENGINEPROCESS_PATH="$APPDIR/vendor/qt6/libexec/QtWebEngineProcess"
+fi
+export PATH PYTHONPATH LD_LIBRARY_PATH QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QTWEBENGINEPROCESS_PATH
 
 : "${DISPLAY:=:0}"
 : "${XAUTHORITY:=$HOME/.Xauthority}"
 [ -z "${XDG_RUNTIME_DIR:-}" ] && export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export DISPLAY XAUTHORITY PYTHONUNBUFFERED=1
-export PATH="/usr/local/bin:/usr/bin:/bin"
+export PATH="$PATH:/usr/local/bin:/usr/bin:/bin"
 
 LOCK="/tmp/@@APPNAME@@.lock"
 exec 9>"$LOCK"

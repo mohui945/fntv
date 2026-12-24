@@ -1,22 +1,3 @@
 #!/bin/bash
-# 应用设置保存前：校验向导输入（不通过则中断并弹窗）
-set -u
-
-# 只有 TV 桌面。老版本升级上来时向导字段可能还是 xfce/gnome/none，
-# 一律按 tv 处理，不再因为历史值把用户挡在安装之外。
-case "${wizard_de:-tv}" in
-    tv|xfce|gnome|none|"") ;;
-    *) echo "不支持的桌面环境：${wizard_de}（本应用只提供 TV 电视桌面）" \
-           > "${TRIM_TEMP_LOGFILE}"; exit 1 ;;
-esac
-
-if [ -n "${wizard_user:-}" ]; then
-    id -u "${wizard_user}" >/dev/null 2>&1 \
-        || { echo "系统中不存在用户：${wizard_user}" > "${TRIM_TEMP_LOGFILE}"; exit 1; }
-fi
-
-# 应用中心运行设置不再接收面板密码：面板密码只能在面板内登录后用
-# 「当前密码 + 新密码」修改，desktop.conf 只存 PBKDF2 哈希。旧版应用中心
-# 缓存里可能还会提交 wizard_panel_pwd，这里一律忽略，不校验也不落盘。
-
+# 运行设置初始化：只读检查，无 root 操作。
 exit 0

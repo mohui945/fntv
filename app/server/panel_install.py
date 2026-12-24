@@ -6,7 +6,7 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['_path_exists', 'bundle_manifest_entries', 'verify_bundle_debs', 'de_runtime_missing', '_owner_pkg_of', 'precheck_de_install', 'repair_de_runtime', 'de_session_ready', 'de_session_id', 'session_runtime_ok', 'bundle_debs', '_deb_name_version', 'installed_versions', 'bundle_pending', 'install_bundle_debs', 'tail_log', 'apt_update', '_explain_apt_failure', 'apt_install', 'dpkg_state_installed', 'pkg_files_intact', 'dpkg_status_abbrev', 'pkg_unconfigured', 'pkg_installed', '_pkg_foreign_dependents', 'purge_legacy_optional', '_legacy_unit_is_ours', 'purge_legacy_remote_units', '_gateway_upstream_state', '_schedule_app_rekick', '_gateway_restart', 'ensure_gateway_upstream', '_path_owner', 'find_file_conflicts', 'hold_conflicts', 'release_stale_holds', 'ensure_default_locale', 'ensure_locale', 'user_home_writable', 'ensure_user_home', 'ensure_user_xdg_dirs', 'ensure_xdg_env', 'ensure_user_files', 'ensure_root_audio_quiet', '_pid_alive', '_read_ops_raw', 'get_ops', '_spawn_priv_task', 'desktop_action_async', 'cmd_desktop_op', '_hw_idle', 'get_hw_state', 'hw_action_async', 'cmd_hw_op', 'ensure_hw_drivers', 'start_install_async', '_proc_cmdline', 'desktop_running', 'wait_desktop_up', 'lightdm_last_words', 'install_now', 'cmd_splash', 'cmd_purge_plan', 'stop_all_fntv_user_sessions', 'remove_privileged_integration', 'purge', 'setup', 'fix_runtime_ownership', 'ensure_live_native', 'ensure_tv_assets', 'sync_icons_now', 'ensure_media_tv', '_write_media_tv_user_config', 'ensure_music_tv', '_write_music_tv_user_config', 'migrate_music_tv_cmd', 'media_tv_state', 'media_tv_login', 'media_tv_login_via_helper', 'record_ship_paths', 'start_vosk_ensure_async', 'cmd_voice_vosk_ensure']
+__all__ = ['_path_exists', 'bundle_manifest_entries', 'verify_bundle_debs', 'de_runtime_missing', '_owner_pkg_of', 'precheck_de_install', 'repair_de_runtime', 'de_session_ready', 'de_session_id', 'session_runtime_ok', 'bundle_debs', '_deb_name_version', 'installed_versions', 'bundle_pending', 'install_bundle_debs', 'tail_log', 'apt_update', '_explain_apt_failure', 'apt_install', 'dpkg_state_installed', 'pkg_files_intact', 'dpkg_status_abbrev', 'pkg_unconfigured', 'pkg_installed', '_pkg_foreign_dependents', 'purge_legacy_optional', '_legacy_unit_is_ours', 'purge_legacy_remote_units', '_path_owner', 'find_file_conflicts', 'hold_conflicts', 'release_stale_holds', 'ensure_default_locale', 'ensure_locale', 'user_home_writable', 'ensure_user_home', 'ensure_user_xdg_dirs', 'ensure_xdg_env', 'ensure_user_files', 'ensure_root_audio_quiet', '_pid_alive', '_read_ops_raw', 'get_ops', '_spawn_priv_task', 'desktop_action_async', 'cmd_desktop_op', '_hw_idle', 'get_hw_state', 'hw_action_async', 'cmd_hw_op', 'ensure_hw_drivers', 'start_install_async', '_proc_cmdline', 'desktop_running', 'wait_desktop_up', 'lightdm_last_words', 'install_now', 'cmd_splash', 'cmd_purge_plan', 'stop_all_fntv_user_sessions', 'remove_privileged_integration', 'purge', 'setup', 'fix_runtime_ownership', 'ensure_live_native', 'ensure_tv_assets', 'sync_icons_now', 'ensure_media_tv', '_write_media_tv_user_config', 'ensure_music_tv', '_write_music_tv_user_config', 'migrate_music_tv_cmd', 'media_tv_state', 'media_tv_login', 'media_tv_login_via_helper', 'record_ship_paths', 'start_vosk_ensure_async', 'start_sense_ensure_async', 'cmd_voice_vosk_ensure']
 
 def _path_exists(pattern):
     """支持 glob 的存在性判断（部分组件装在私有目录，如 xfconfd）。
@@ -749,113 +749,6 @@ def purge_legacy_remote_units():
     return True
 
 
-def _gateway_upstream_state():
-    """从网关自己的日志读这条上游的当前状态：registered / missing / unknown。"""
-    rc, out = _P.run(["journalctl", "-u", _P.GATEWAY_UNIT, "--no-pager", "-n", "300", "-o", "cat"],
-                  timeout=30)
-    if rc != 0 or not out:
-        return "unknown"
-    state = "unknown"
-    for line in out.splitlines():
-        if "[" + _P.GATEWAY_PREFIX + "]" not in line:
-            continue
-        if "upstream register" in line:
-            state = "registered"
-        elif "upstream remove" in line:
-            state = "missing"
-    return state
-
-
-def _schedule_app_rekick(cooldown=900):
-    """安排一次「先停后起」本应用，让 sac 重新推一次 upstream register。
-
-    为什么不是重启网关：实测 kankan 2026-12-09 上重启 trim_http_cgi 不产生
-    register 事件（日志里最后一条还是 remove，网关里依旧没有这条路由）；
-    对一个 running 的应用只发 start 也是 no-op（"is already started"）；
-    只有 stop + start 会真的注册回来（20:33:18 那条 register 就是这么来的）。
-
-    动作本身写死在随包单元 fntv-gwfix.service（sleep 20 → stop → sleep 2 →
-    start，多条顺序 ExecStart），这里只 `systemctl start` 它：不拼命令串、
-    不走 shell。原实现是 `systemd-run /bin/sh -c "sleep %d; ..."`，虽然 delay
-    只有 20 一个取值、无用户输入，但拼串这条路本身违反 helper 的设计约束
-    （文件头第 3 条），面板侧不该留第二套写法。单元不在本应用 cgroup 里，
-    面板被停掉不会把它一起带走。
-    """
-    try:
-        now = _P.time.time()
-        last = None
-        try:
-            with open(_P.APP_REKICK_STAMP, encoding="utf-8") as fh:
-                last = float(fh.read().strip())
-        except (OSError, ValueError):
-            pass
-        if last is not None and now - last < cooldown:
-            _P.log("网关路由仍缺，但 %d 秒内刚重拉过应用，先等 sac 自己补"
-                % cooldown)
-            return False
-        _P.os.makedirs(_P.os.path.dirname(_P.APP_REKICK_STAMP), exist_ok=True)
-        with open(_P.APP_REKICK_STAMP, "w", encoding="utf-8") as fh:
-            fh.write("%.0f" % now)
-        if _P.am_root():
-            # root（安装回调）直接 start 固定单元；面板侧 helper() 拒绝 root
-            # 调用，所以这里不绕 privd，但同样只发固定参数、不经 shell。
-            rc, out = _P.run(["systemctl", "start", "--no-block",
-                              _P.APP_REKICK_UNIT], timeout=30)
-        else:
-            rc, out = _P.helper("rekick", timeout=30)
-        _P.log("网关路由缺失：已安排 20 秒后停/起本应用让 sac 重新注册"
-               "（rc=%s %s）" % (rc, (out or "").strip()[:80]))
-        return rc == 0
-    except Exception as exc:                   # noqa: BLE001
-        _P.log("安排应用重拉失败：%r" % (exc,))
-        return False
-
-
-def _gateway_restart():
-    """重启网关让它按数据库里的 entry 重新读一遍，返回是否读到注册。"""
-    _P.log("统一网关里没有 %s（应用中心停应用时摘掉了），重启网关让它重新注册" % _P.GATEWAY_PREFIX)
-    _P.run(["systemctl", "restart", _P.GATEWAY_UNIT], timeout=90)
-    for _ in range(20):
-        _P.time.sleep(1.5)
-        if _P._gateway_upstream_state() == "registered":
-            return True
-    return False
-
-
-def ensure_gateway_upstream(settle=12, tries=2):
-    """装完之后确认统一网关里确实有这条上游，缺了就重启网关重新注册。
-
-    只看一眼不够。摘上游的动作是异步的：真机实测 20:04:32 装完已经
-    upstream register，20:04:42 才补来一条 upstream remove（卸载那一侧的
-    队列晚到十秒），于是当次核对读到 registered 就放过去了，两分钟后手机
-    App 点开只有一句 Not Found。所以这里留一个沉降窗口（settle 秒，每 2 秒
-    复核一次），窗口内最后一条是 remove 就重启，最多重试 tries 次。
-    """
-    state = _P._gateway_upstream_state()
-    if state == "unknown":
-        _P.log("网关注册状态读不到（journalctl 无输出），跳过核对")
-        return True
-    rounds = max(1, int(settle // 2))
-    restarted = 0
-    for i in range(rounds):
-        if state == "missing" and tries > 0:
-            tries -= 1
-            state = "registered" if _P._gateway_restart() else "missing"
-            if state == "missing":
-                break
-            restarted += 1
-            _P.log("统一网关已重新注册 %s（第 %d 次重启）" % (_P.GATEWAY_PREFIX, restarted))
-        if i + 1 < rounds:
-            _P.time.sleep(2)
-            state = _P._gateway_upstream_state()
-    if state == "registered":
-        _P.log("统一网关已注册 %s" % _P.GATEWAY_PREFIX)
-        return True
-    _P.log("统一网关仍未注册 %s，手机 App 里点开会是 Not Found；"
-        "局域网 http://<NAS>:%d/ 仍可用" % (_P.GATEWAY_PREFIX, _P.C_PORTS.PANEL))
-    _P._schedule_app_rekick()
-    return True
-
 
 def _path_owner(path):
     """某个文件路径现在归哪个包所有（dpkg -S），不属于任何包返回空。"""
@@ -1356,8 +1249,14 @@ def _spawn_priv_task(root_args, helper_args, raw_log_path):
     """
     _P._rotate_if_big(raw_log_path, 16 * 1024 * 1024, 1)
     raw = open(raw_log_path, "a", encoding="utf-8", buffering=1)
-    if _P.am_root():
-        cmd = [_P._python_exe(), _P.os.path.abspath(__file__)] + list(root_args)
+    if _P.am_root() or _P.PACKAGE_MODE:
+        # panel.py 拆分后本函数住在 panel_install.py 里，__file__ 指向的是
+        # 拆分模块；直接拿它当脚本执行只会定义一堆函数然后退出，后台任务
+        # 永远不干活（驱动操作状态立刻变成「后台进程已退出」）。CLI 入口
+        # 始终是 panel.py。
+        panel_py = _P.os.path.join(
+            _P.os.path.dirname(_P.os.path.abspath(__file__)), "panel.py")
+        cmd = [_P._python_exe(), panel_py] + list(root_args)
     else:
         cmd = [_P.HELPER] + list(helper_args)
     return _P.subprocess.Popen(cmd, stdout=raw, stderr=_P.subprocess.STDOUT,
@@ -1510,14 +1409,15 @@ def ensure_hw_drivers():
 
 
 def start_vosk_ensure_async():
-    """缺 Vosk 模型时起一个后台任务下载（唤醒词用，安装后自动/面板启动兜底）。
-
-    模型 42MB + libvosk 7MB，下载要几十秒到几分钟，绝不能堵住安装主流程或
-    HTTP。安装和面板都通过特权 helper 的瞬时单元跑（voice-vosk），
-    避免安装队列这个 Type=oneshot 单元退出时把子进程一起收走。
-    """
+    """缺 Vosk 模型时起一个后台任务下载（唤醒词用，安装后自动/面板启动兜底）。"""
     if _P.vosk_assets_ready():
         return False, "Vosk 已就绪"
+    if _P.PACKAGE_MODE:
+        try:
+            _P._spawn_priv_task(["voice-vosk-ensure"], ["vosk_ensure"], _P.RAW_LOG_PATH)
+            return True, ""
+        except Exception as exc:                   # noqa: BLE001
+            return False, "启动 Vosk 下载失败：%r" % (exc,)
     _P._rotate_if_big(_P.RAW_LOG_PATH, 16 * 1024 * 1024, 1)
     raw = open(_P.RAW_LOG_PATH, "a", encoding="utf-8", buffering=1)
     # 一律走特权 helper 的瞬时单元：安装主任务本身可能是一个 Type=oneshot
@@ -1530,12 +1430,44 @@ def start_vosk_ensure_async():
     return True, ""
 
 
+def start_sense_ensure_async():
+    """SenseVoice 缺失时在后台自动下载（遥控器语音指令默认引擎）。
+
+    Vosk 只在首装/启动时自动补；SenseVoice（约 239MB 模型 + 推理库）此前
+    只有用户手动点「下载」才会装，全新机器直接按遥控器语音键只会拿到
+    ``sensevoice_missing``（2.7.163 momo 真机踩到）。这里沿用面板下载任务
+    的同一套进度/校验/断点续传逻辑，但由 serve 启动时自动触发；用户显式
+    配置了 HTTP/命令/模拟引擎时不下载，避免白占 240MB。
+    """
+    try:
+        if _P.sense_model_ready():
+            return False, "SenseVoice 已就绪"
+        cfg = _P.read_voice_config()
+        if not cfg.get("enabled", True):
+            return False, "语音功能已关闭"
+        engine = str(cfg.get("engine") or "auto").strip().lower()
+        if engine not in ("auto", "sensevoice"):
+            return False, "已配置外部语音引擎"
+        if engine == "auto" and any(str(cfg.get(k) or "").strip()
+                                    for k in ("http_url", "command", "mock_text")):
+            return False, "已配置外部语音引擎"
+        _P._voice_start("download")
+        return True, ""
+    except ValueError as exc:
+        return False, str(exc)
+    except Exception as exc:                       # noqa: BLE001
+        return False, "启动 SenseVoice 下载失败：%r" % (exc,)
+
+
 def start_install_async():
     if _P.get_state().get("state") == "running":
         return False, "已有安装任务在运行"
     _P.os.makedirs(_P.PKGVAR, exist_ok=True)
     # 子进程自己会把 log() 写进 LOG_PATH，这里只兜住未捕获异常，故单独一个文件
     _P.set_state("running", "已排队", 1)
+    if _P.PACKAGE_MODE:
+        _P._spawn_priv_task(["install-now"], ["install"], _P.RAW_LOG_PATH)
+        return True, ""
     if _P.am_root():
         # 不能在这里直接 Popen：安装回调由应用中心执行，任务跑在应用中心的
         # cgroup 里，命令一结束整个 cgroup 被收走，install-now 会被一起杀掉
@@ -1569,6 +1501,12 @@ def desktop_running(user):
     所以这里认的是「谁在执行它」：argv[0] 是 python 解释器且某个参数指向
     fnos-tv-launcher，或者 argv[0] 本身就是那个路径。
     """
+    if _P.PACKAGE_MODE:
+        try:
+            import fnos_tv_bundle as _bundle
+            return _bundle.desktop_running(_bundle.runtime_root(_P.PKGVAR))
+        except Exception:                          # noqa: BLE001
+            return False
     if not user:
         return False
     for pid in _P.user_pids_snapshot(user):
@@ -1607,6 +1545,20 @@ def lightdm_last_words(n=6):
 
 
 def install_now():
+    if _P.PACKAGE_MODE:
+        try:
+            _P.set_state("running", "初始化包用户运行时 ...", 20)
+            import fnos_tv_bundle as _bundle
+            _bundle.bootstrap_inside()
+            _P.set_state("done", "全部完成", 100)
+            conf = _P.read_conf()
+            if str(conf.get("autostart") or "1") == "1":
+                _bundle.request_control("start", timeout=10)
+            return 0
+        except Exception as exc:                   # noqa: BLE001
+            _P.set_state("failed", "包用户初始化失败：%s" % exc, 100)
+            _P.log("包用户初始化失败：%r" % (exc,))
+            return 1
     conf = _P.read_conf()
     _P.os.makedirs(_P.PKGVAR, exist_ok=True)
     _P.atomic_write(_P.LOCK_PATH, str(_P.os.getpid()))
@@ -1670,18 +1622,14 @@ def install_now():
         else:
             _P.log("已关闭开机自启：不启动图形界面，登录管理器保持停止")
             _P.run(["systemctl", "stop", "lightdm"], timeout=120)
-        # 装完把入口写成飞牛统一网关 socket 式（/app/fnos-desktop/ +
-        # app.sock），再核对网关里确实有这条上游。裸端口入口会让手机 App
-        # 走虚拟主机代理并拼出 fnos-desktop. 这个坏主机名。
+        # 统一网关入口由应用中心按 app/ui/config 的 gatewaySocket /
+        # gatewayPrefix 自动注册；这里只记录本地 socket 状态，便于排障。
         try:
-            if _P._apply_gateway_entry():
-                _P.log("入口已设为统一网关 %s（socket=%s）"
-                       % (_P.GATEWAY_PREFIX, _P.GATEWAY_SOCKET))
-                _P.ensure_gateway_upstream()
-            else:
-                _P.log("入口改写失败：应用中心里的地址可能仍是端口式")
+            _P.log("统一网关口 %s 本地 socket：%s"
+                   % (_P.GATEWAY_PREFIX,
+                      "就绪" if _P.os.path.exists(_P.GATEWAY_SOCKET) else "未就绪"))
         except Exception as exc:                   # noqa: BLE001
-            _P.log("入口改写异常：%r" % (exc,))
+            _P.log("记录网关状态异常：%r" % (exc,))
     else:
         _P.set_state("failed", "安装失败", 0, err)
     try:
@@ -1720,7 +1668,7 @@ def cmd_purge_plan():
     """输出彻底卸载要清理的软件包列表，每行一个。
 
     供 uninstall_init 在应用文件被删除前读取并固化到独立执行器中。
-    名单唯一来源是 fntv_contracts.deps.PURGE_PKGS（经 panel.PURGE_PKGS）。
+    名单唯一来源是旧架构兼容的 fntv_contracts.legacy_apt.PURGE_PKGS（经 panel.PURGE_PKGS）。
     """
     for pkg in _P.PURGE_PKGS:
         print(pkg)
@@ -1788,13 +1736,6 @@ def remove_privileged_integration():
                 _P.os.unlink(path)
             except OSError:
                 pass
-    # 数据库专用角色：口令文件一并删掉
-    try:
-        _P.run(["su", "-", "postgres", "-c",
-             'psql -d postgres -q -c "DROP ROLE IF EXISTS fntv_gw;"'],
-            timeout=30)
-    except Exception as exc:                       # noqa: BLE001
-        _P.log("删除数据库角色失败：%r" % (exc,))
     _P.systemctl("daemon-reload", timeout=60)
     _P.log("特权 helper / sudoers / 单元 / 目录 已清理")
 
@@ -2010,8 +1951,8 @@ def fix_runtime_ownership():
                 except OSError:
                     pass
 
-    # 本机口令 / 数据库口令：内容敏感，保持 0600
-    for rel in ("local.token", "db.pass"):
+    # 本机口令：内容敏感，保持 0600
+    for rel in ("local.token",):
         fp = _P.os.path.join("/var/lib/fnos-tv", rel)
         if _P.os.path.isfile(fp):
             try:
@@ -2169,14 +2110,16 @@ def ensure_media_tv():
         return False
 
 
-def _write_media_tv_user_config():
+def _write_media_tv_user_config(force=False):
     """给桌面用户写影视TV 的每机配置（0600、属主为本人）。
 
     审计 2026-11-24：默认配置里不允许再带任何凭据/服务器地址。
     影视TV 运行在本机，影视后端（trim.media）默认监听 127.0.0.1:8005，
     所以这里按「本机地址 + 面板已保存的 NAS 账号」生成用户级配置：
-      - 已有配置里的非空字段一律保留（用户在影视TV 里改过服务器不会被覆盖）；
-      - 只有缺失/空值才补；
+      - 默认只补缺失/空字段（用户在影视TV 里改过服务器不会被覆盖）；
+      - force=True 用于面板「NAS 账号」明确保存时，同步覆盖账号口令并
+        清掉旧 token（2.7.163 momo：首次部署早于填账号，影视配置里
+        username/password 一直是空串，面板保存只写了相册凭据）；
       - 文件放 ~/.config/fn-media-tv/config.json，0700 目录 + 0600 文件。
     """
     conf = _P.read_conf()
@@ -2204,10 +2147,18 @@ def _write_media_tv_user_config():
         _P.log("影视TV 服务器地址从旧的 8005 直连改为 fnOS 网关：%s -> %s"
             % (cur_server, gw))
         data["server"] = gw
-    if not str(data.get("username") or "").strip():
-        data["username"] = conf.get("nas_user", "")
-    if not str(data.get("password") or "").strip():
-        data["password"] = conf.get("nas_pass", "")
+    old_user = str(data.get("username") or "").strip()
+    old_pass = str(data.get("password") or "")
+    new_user = str(conf.get("nas_user") or "").strip()
+    new_pass = str(conf.get("nas_pass") or "")
+    if force or not old_user:
+        data["username"] = new_user or old_user
+    if force or not old_pass:
+        data["password"] = new_pass or old_pass
+    if (old_user != str(data.get("username") or "").strip()
+            or old_pass != str(data.get("password") or "")):
+        # 凭据变了，旧 token 必然失效；留空让影视TV 用新口令重新登录。
+        data["token"] = ""
     data.setdefault("device_name", "fnos-tv-native")
     data.setdefault("quality", "auto")
     data.setdefault("subtitle_language", "zh-CN")
@@ -2346,7 +2297,7 @@ def migrate_music_tv_cmd():
 
 def media_tv_state():
     """面板侧读影视TV 配置（脱敏后的公开字段）。非 root 经 helper。"""
-    if not _P.am_root():
+    if (not _P.am_root()) and (not _P.PACKAGE_MODE):
         got = _P.helper_json("mediatv-state", timeout=60, default=None)
         if isinstance(got, dict):
             return got

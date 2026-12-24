@@ -83,10 +83,27 @@ def user_home(user=None):
     user = user or session_user()
     if not user:
         return os.path.expanduser("~")
+    # 应用中心包用户的 passwd home 仍是 /home/<pkguser>（通常不存在），真实 HOME
+    # 由应用中心通过 TRIM_PKGHOME/HOME 指向 /vol1/@apphome/<app>。相册、文件、
+    # 云盘服务都走这里取凭据/cookie，不能只信 pwd.pw_dir。
     try:
-        return pwd.getpwnam(user).pw_dir
+        cur = pwd.getpwuid(os.getuid()).pw_name
+    except (KeyError, AttributeError):
+        cur = ""
+    if user in (cur, os.environ.get("TRIM_RUN_USERNAME", ""),
+                os.environ.get("TRIM_USERNAME", "")):
+        env_home = (os.environ.get("TRIM_PKGHOME")
+                    or os.environ.get("HOME"))
+        if env_home:
+            return env_home
+    try:
+        home = pwd.getpwnam(user).pw_dir
     except KeyError:
         return os.path.join("/home", user)
+    if (not home or home == "/nonexistent"
+            or (not os.path.isdir(home) and os.environ.get("HOME"))):
+        return os.environ.get("HOME") or home
+    return home
 
 
 def album_cache_dir(user=None):

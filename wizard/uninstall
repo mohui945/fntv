@@ -9,11 +9,11 @@
             {
                 "type": "radio",
                 "field": "wizard_purge",
-                "label": "是否一并卸载桌面环境 / 输入法 / 声音软件包？",
+                "label": "是否一并卸载桌面环境 / 声音软件包？",
                 "initValue": "keep",
                 "options": [
                     { "label": "保留（推荐）：只移除面板，已装的桌面仍可开机进入", "value": "keep" },
-                    { "label": "彻底卸载：关闭并禁用桌面，卸载桌面/输入法/声音相关包", "value": "purge" }
+                    { "label": "彻底卸载：关闭并禁用桌面，卸载桌面/声音相关包", "value": "purge" }
                 ],
                 "rules": [
                     { "required": true, "message": "请选择卸载方式" }

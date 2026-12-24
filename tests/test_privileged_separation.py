@@ -8,7 +8,7 @@
   3. helper 里没有 shell=True / os.system / eval，提权不再经 sudo；
   4. 面板拒绝以 root 启动；
   5. 面板非 root 时，特权动作走特权服务（socket）而不是自己动手；
-  6. 数据库读写用专用角色 fntv_gw，不用 su postgres；
+  6. 应用不直连应用中心内部数据库；
   7. systemd 单元渲染后不留占位符、面板单元是 User=fnos-desktop。
 
 跑法：
@@ -143,28 +143,6 @@ def test_helper_has_no_shell_sink():
     assert '"-c"' not in code, "helper 出现 -c 拼串参数"
 
 
-def test_rekick_uses_fixed_unit_not_shell():
-    """rekick 动词 = start 随包固定单元，三步写在单元的顺序 ExecStart 里。"""
-    unit = os.path.join(PKG_DIR, "fntv-gwfix.service")
-    text = open(unit, encoding="utf-8").read()
-    execs = [line.split("=", 1)[1].strip() for line in text.splitlines()
-             if line.startswith("ExecStart=")]
-    assert execs == [
-        "/bin/sleep 20",
-        "/usr/trim/bin/appcenter-cli stop fnos-desktop",
-        "/bin/sleep 2",
-        "/usr/trim/bin/appcenter-cli start fnos-desktop",
-    ], execs
-    src = open(HELPER_PATH, encoding="utf-8").read()
-    body = src.split("def act_rekick", 1)[1].split("\ndef ", 1)[0]
-    assert 'unit_start(conf, "fntv-gwfix.service")' in body
-    # 可执行部分（去掉 docstring）里不能再有 systemd-run / run([...])：
-    # 动作只有「start 固定单元」一条路，不自己拼命令。
-    parts = body.split('"""')
-    code = parts[0] + (parts[2] if len(parts) > 2 else "")
-    assert "systemd-run" not in code
-    assert "run(" not in code
-
 
 def test_panel_user_gets_dri_groups_and_traversable_parent():
     """面板用户必须进 render/video 组，且能穿越到自己的 HOME。"""
@@ -193,6 +171,8 @@ def test_no_sudoers_whitelist_remains():
 
 def _render(text):
     repl = {"@@PY@@": "/usr/bin/python3",
+            "@@PANEL_USER@@": "fnos-desktop",
+            "@@PANEL_GROUP@@": "fnos-desktop",
             "@@PANEL@@": "/var/apps/fnos-desktop/target/server/panel.py",
             "@@HOME@@": "/var/lib/fnos-desktop/home",
             "@@USERTOKDIR@@": "/home/u/.config/fnos-tv",
@@ -280,36 +260,13 @@ def test_display_write_uses_spool(panel_mod, monkeypatch):
     assert seen["name"] == "display.mode" and got.get("ok")
 
 
-# ---------------------------------------------------------------- 6. 数据库角色
+# ---------------------------------------------------------------- 6. 合规（无内部数据库）
 
-def test_db_uses_dedicated_role(panel_mod, monkeypatch, tmp_path):
-    pass_file = tmp_path / "db.pass"
-    pass_file.write_text("a" * 40, encoding="utf-8")
-    monkeypatch.setattr(panel_mod, "DB_PASS_FILE", str(pass_file))
-    seen = {}
+def test_no_internal_database_access(panel_mod):
+    for name in ("DB_PASS_FILE", "DB_ROLE", "_psql", "_entry_rows",
+                 "_apply_gateway_entry", "_gateway_selfheal"):
+        assert not hasattr(panel_mod, name), name
 
-    class R:
-        returncode = 0
-        stdout = b"1\n"
-
-    def fake_run(argv, **kw):
-        seen["argv"] = argv
-        seen["env"] = kw.get("env") or {}
-        return R()
-
-    monkeypatch.setattr(panel_mod.subprocess, "run", fake_run)
-    rc, out = panel_mod._psql("appcenter", "SELECT 1", read=True)
-    assert rc == 0
-    assert "-U" in seen["argv"] and "fntv_gw" in seen["argv"]
-    assert seen["env"].get("PGPASSWORD") == "a" * 40
-    assert "postgres" not in " ".join(seen["argv"])
-
-
-def test_db_falls_back_to_postgres_only_as_root(panel_mod, monkeypatch, tmp_path):
-    monkeypatch.setattr(panel_mod, "DB_PASS_FILE", str(tmp_path / "missing"))
-    monkeypatch.setattr(panel_mod, "am_root", lambda: False)
-    rc, out = panel_mod._psql("appcenter", "SELECT 1", read=True)
-    assert rc == 1 and "不是 root" in out
 
 
 def test_spool_file_is_0600(panel_mod, tmp_path):

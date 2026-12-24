@@ -2,9 +2,9 @@
 """全项目唯一的固定路径表（配置、状态、口令、共享目录）。"""
 
 # 应用自身安装位置（飞牛应用中心）
-APP_DIR = "/usr/local/apps/@appcenter/fnos-desktop"
-CONF_DIR = "/usr/local/apps/@appconf/fnos-desktop"       # 面板配置（root 0600）
-VAR_DIR = "/usr/local/apps/@appdata/fnos-desktop"        # 日志、安装状态
+APP_DIR = "/var/apps/fnos-desktop/target"
+CONF_DIR = "/var/apps/fnos-desktop/etc"       # 面板配置（包用户 fnos-desktop 0600）
+VAR_DIR = "/var/apps/fnos-desktop/var"        # 日志、安装状态
 SHARE_DIR = "/usr/local/share/fnos-tv"                   # 随包资源/旧镜像位置
 VOICE_DIR = "/usr/local/share/fnos-tv-voice"             # 语音模型（升级不清）
 BIN_DIR = "/usr/local/bin"

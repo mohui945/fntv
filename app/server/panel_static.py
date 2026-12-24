@@ -70,6 +70,9 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 .au-tags{color:#777;font-size:12px;white-space:nowrap}
 .au-item button{flex:none}
 
+/* 包用户模式（run-as=package）隐藏旧 root/X11 时代的配置项 */
+.pkg .legacy-only{display:none!important}
+
 /* 首页 5×4 网格（拖动摆放）：比例跟电视一样，拖完松手即存 */
 .ly-grid{position:relative;width:100%;max-width:720px;aspect-ratio:5/4;margin:10px 0 4px;
   background:#0d1520;border:1px solid #2a3242;border-radius:14px;padding:8px;
@@ -87,7 +90,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 .ly-in span{color:#8aa0b6;font-size:11px}
 </style></head><body>
 <h1>老米TV桌面</h1>
-<div class="sub">安装 / 卸载图形桌面，配置中文输入法与桌面声音，控制桌面启停与开机自启</div>
+<div class="sub">控制电视桌面启停与开机自启，配置显示、音频、应用与插件</div>
 
 <div class="tabs" id="tabs">
   <button class="tab on" data-tab="basic">基础与桌面</button>
@@ -251,10 +254,10 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="card" data-tab="basic">
   <h2>安装配置</h2>
-  <div class="row"><label>登录用户名</label><input type="text" id="user" placeholder="留空=自动"></div>
-  <div class="row"><label>桌面声音</label><input type="checkbox" id="audio"><span class="hint">PulseAudio + 音量控制面板</span></div>
-  <div class="row"><label>允许 root 登录</label><input type="checkbox" id="rootlogin"><span class="hint">不建议，仅排障时开启</span></div>
-  <div class="row"><label>开机自启</label><input type="checkbox" id="autostart"></div>
+  <div class="row legacy-only"><label>登录用户名</label><input type="text" id="user" placeholder="留空=自动"></div>
+  <div class="row legacy-only"><label>桌面声音</label><input type="checkbox" id="audio"><span class="hint">PulseAudio + 音量控制面板</span></div>
+  <div class="row legacy-only"><label>允许 root 登录</label><input type="checkbox" id="rootlogin"><span class="hint">不建议，仅排障时开启</span></div>
+  <div class="row"><label>开机自启</label><input type="checkbox" id="autostart"><span class="hint">包用户模式下由桌面 supervisor 控制应用启动</span></div>
   <div class="row">
     <label>桌面息屏</label>
     <select id="idleSec">
@@ -269,7 +272,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <span class="hint">遥控器闲置这么久、并且没有视频在播才关屏（真关 DPMS，显示器进待机，不是画一层黑窗）；
       按任意键、手机遥控、说话都能唤醒。改完 10 秒内生效，不用重启桌面。</span>
   </div>
-  <div class="row"><label>依赖服务</label><input type="checkbox" id="stopdeps"><span class="hint">关闭桌面时一并停用「会把桌面拉起来」的服务（如 x11vnc 远程桌面）</span></div>
+  <div class="row legacy-only"><label>依赖服务</label><input type="checkbox" id="stopdeps"><span class="hint">关闭桌面时一并停用「会把桌面拉起来」的服务（如 x11vnc 远程桌面）</span></div>
   <div class="row"><label>NAS 账号</label><input type="text" id="nasUser" placeholder="飞牛 NAS 登录用户名（所有应用共用）"></div>
   <div class="row"><label>NAS 密码</label><input type="password" id="nasPass" placeholder="留空=保持原密码"></div>
   <div class="row" id="nasStateRow" style="display:none">
@@ -278,8 +281,8 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div class="row"><label>告警 Webhook</label><input type="text" id="opsWebhook" placeholder="https://…（留空=仅本地告警）"><span class="hint">可选：发生告警/恢复时 POST JSON，地址不回显明文</span></div>
   <div class="row"><label></label><input type="checkbox" id="opsWebhookClear" style="width:auto"><span class="hint">清除已保存的 Webhook</span></div>
-  <div class="row"><label>自动回滚</label><input type="checkbox" id="opsAutoRb" style="width:auto"><span class="hint">默认关闭；仅在 P0 告警时尝试恢复最近升级前配置快照</span></div>
-  <div class="row"><label></label><input type="checkbox" id="opsAutoRbConfirm" style="width:auto"><span class="hint">二次确认：开启自动回滚（旧版 fpk 仍需在应用中心手动重装）</span></div>
+  <div class="row legacy-only"><label>自动回滚</label><input type="checkbox" id="opsAutoRb" style="width:auto"><span class="hint">默认关闭；仅在 P0 告警时尝试恢复最近升级前配置快照</span></div>
+  <div class="row legacy-only"><label></label><input type="checkbox" id="opsAutoRbConfirm" style="width:auto"><span class="hint">二次确认：开启自动回滚（旧版 fpk 仍需在应用中心手动重装）</span></div>
   <div class="row" style="align-items:flex-start">
     <label></label>
     <span class="hint" style="max-width:620px;line-height:1.6">这是电视桌面<b>所有应用共用的通行令牌</b>：启动器用它在本机后台登录 NAS、把会话 cookie 注入电视浏览器。
@@ -308,7 +311,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 </div>
 
 <div class="card" data-tab="basic">
-  <h2>环境状态</h2>
+  <h2>运行状态</h2>
   <table id="tbl"></table>
 </div>
 
@@ -687,7 +690,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 <div class="card" data-tab="diag">
   <h2>诊断日志</h2>
   <div id="warn"></div>
-  <div class="row">
+  <div class="row legacy-only">
     <label>登录诊断</label>
     <button id="btnDiag" class="ghost">重新检测登录问题</button>
     <span class="hint">登录失败时点此，抓取会话报错与依赖自检</span>
@@ -698,6 +701,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 </div>
 
 <script>
+var PM=false;
 var DES=[["xfce","XFCE（轻量均衡，推荐）"],["gnome","GNOME（现代桌面，功能完整）"],
 ["tv","fnos TV 电视桌面（遥控器操作）"],
 ["none","暂不安装桌面"]];
@@ -763,40 +767,54 @@ function refresh(){
     // 成功都在这里抛 TypeError，被末尾的 catch 当成「连不上面板」，于是面板
     // 明明好好的，页面却每一轮都闪回「面板重启中」——真机截图就是这么来的。
     try{
+    PM=!!s.package_mode;
+    document.body.classList.toggle('pkg',PM);
     var st=$('st');
     var LST={'active':'桌面运行中','inactive':'桌面已关闭',
              'deactivating':'正在关闭（卡住）','activating':'正在开启',
              'failed':'启动失败','unknown':'状态未知'};
-    st.textContent=LST[s.lightdm_state]||(s.lightdm_active?'桌面运行中':'桌面已关闭');
-    st.className='badge '+(s.lightdm_active?'b-on':(s.lightdm_state==='deactivating'?'b-busy':'b-off'));
-    var a=$('auto');
-    a.textContent=s.lightdm_enabled?'开机自启：开':'开机自启：关';
-    a.className='badge '+(s.lightdm_enabled?'b-on':'b-off');
-    $('tgt').textContent='默认启动目标：'+(s.default_target||'-');
-    $('sess').textContent=(s.sessions&&s.sessions.length)?
-      s.sessions.map(function(x){return x.user+' (uid '+x.uid+')';}).join('、'):'无图形会话';
+    if(PM){
+      st.textContent=s.desktop_running?'桌面运行中':'桌面已关闭';
+      st.className='badge '+(s.desktop_running?'b-on':'b-off');
+      $('auto').textContent=s.autostart_enabled?'开机自启：开':'开机自启：关';
+      $('auto').className='badge '+(s.autostart_enabled?'b-on':'b-off');
+      $('tgt').textContent='运行方式：包用户 '+(s.desktop_user||'fnos-desktop')+
+        '（uid '+(s.desktop_uid||'-')+'）· cage + XWayland';
+      $('sess').textContent=s.desktop_running?
+        ((s.desktop_user||'fnos-desktop')+'（包用户沙箱）'):'桌面未运行';
+    }else{
+      st.textContent=LST[s.lightdm_state]||(s.lightdm_active?'桌面运行中':'桌面已关闭');
+      st.className='badge '+(s.lightdm_active?'b-on':(s.lightdm_state==='deactivating'?'b-busy':'b-off'));
+      var a=$('auto');
+      a.textContent=s.lightdm_enabled?'开机自启：开':'开机自启：关';
+      a.className='badge '+(s.lightdm_enabled?'b-on':'b-off');
+      $('tgt').textContent='默认启动目标：'+(s.default_target||'-');
+      $('sess').textContent=(s.sessions&&s.sessions.length)?
+        s.sessions.map(function(x){return x.user+' (uid '+x.uid+')';}).join('、'):'无图形会话';
+    }
     var w=[];
     if(s.panel_must_change===true) w.push('面板仍在用安装时的默认密码（admin / 123456789），打开面板首页会要求先改密码');
-    if(s.systemd_ok===false) w.push('系统管理接口(systemd)无响应，无法执行启停操作，请重启 NAS 恢复');
+    if(!PM && s.systemd_ok===false) w.push('系统管理接口(systemd)无响应，无法执行启停操作，请重启 NAS 恢复');
     if(s.stop_issue) w.push(s.stop_issue);
-    if(!s.de_ready) w.push('所选桌面环境（'+s.de_label+'）尚未装齐');
-    if(s.tv_launcher_ready===false) w.push('fnos TV 启动器未部署：请点「开始安装 / 补装」，部署 '+
-      '/usr/local/bin/fnos-tv-launcher 与会话入口');
-    if(s.de_mismatch){var curName=s.running_de;
+    if(!PM && !s.de_ready) w.push('所选桌面环境（'+s.de_label+'）尚未装齐');
+    if(s.tv_launcher_ready===false) w.push(PM?
+      '桌面运行文件未部署：请点「开始安装 / 补装」重新部署当前应用包':
+      'fnos TV 启动器未部署：请点「开始安装 / 补装」，部署 /usr/local/bin/fnos-tv-launcher 与会话入口');
+    if(!PM && s.de_mismatch){var curName=s.running_de;
       SW.forEach(function(x){if(x[0]===s.running_de)curName=x[1];});
       w.push('当前登录的是「'+curName+'」，但面板配置是「'+s.de_label+'」。注销后在登录界面选择对应会话，或点一键切换对齐');}
-    if(s.de_session===false) w.push('桌面环境（'+s.de_label+'）缺少登录会话入口（'+
+    if(!PM && s.de_session===false) w.push('桌面环境（'+s.de_label+'）缺少登录会话入口（'+
       (s.de_session_file||'未知')+
       '），现在登录会报「未能载入安全会话 / 未能确定安全会话名称」。请点「开始安装 / 补装」修复');
-    if(s.de_files_missing&&s.de_files_missing.length)
+    if(!PM && s.de_files_missing&&s.de_files_missing.length)
       w.push('桌面关键文件在磁盘上缺失（'+s.de_files_missing.join('、')+
       '）。系统虽记录为已安装，但文件已不存在，此时登录必定失败。'+
       '请点「开始安装 / 补装」自动重装修复');
-    if(s.session_runtime_missing&&s.session_runtime_missing.length)
+    if(!PM && s.session_runtime_missing&&s.session_runtime_missing.length)
       w.push('桌面会话缺少运行依赖：'+s.session_runtime_missing.join('、')+
       '，会导致 xfce4-session 启动失败并最终「未能载入安全会话」。'+
       '请点「开始安装 / 补装」修复');
-    if(s.lightdm_pullers&&s.lightdm_pullers.length)
+    if(!PM && s.lightdm_pullers&&s.lightdm_pullers.length)
       w.push('以下服务依赖并会拉起桌面：'+s.lightdm_pullers.join('、')+
              '（桌面关不掉时开启上方「依赖服务」开关）');
     if(!s.audio_ready) w.push('桌面声音组件未就绪');
@@ -812,7 +830,7 @@ function refresh(){
     }
     if(s.deps&&s.deps.ok===false&&s.deps.missing&&s.deps.missing.length)
       w.push('缺少必要依赖：'+s.deps.missing.join('、')+
-        '，对应功能不可用（命令行执行 panel.py deps 可看明细与修复包名）');
+        '，对应功能不可用（请重新安装当前应用包修复）');
     renderAudio(s.audio_state||{});
     // 驱动是「静默坏」的典型：播放器不报错，只是悄悄改用软解。必须在这里
     // 主动提示，否则用户永远只会觉得「这台 NAS 播 1080p 有点卡」。
@@ -821,12 +839,12 @@ function refresh(){
         '。见下方「视频 / 音频驱动」，点「检测并安装驱动」可自动修复');
     if(s.hw_last&&s.hw_last.audio&&s.hw_last.audio.ok===false)
       w.push('音频驱动异常：'+s.hw_last.audio.reason);
-    if(s.conf.root_login==='1'&&!s.root_has_password) w.push('已允许 root 登录但 root 未设置密码，登录会失败');
-    if(!s.locale_ok) w.push('zh_CN.UTF-8 locale 未生成');
-    if(s.home_ok===false) w.push('登录用户「'+(s.conf.user||'未设置')+
+    if(!PM && s.conf.root_login==='1'&&!s.root_has_password) w.push('已允许 root 登录但 root 未设置密码，登录会失败');
+    if(!PM && !s.locale_ok) w.push('zh_CN.UTF-8 locale 未生成');
+    if(!PM && s.home_ok===false) w.push('登录用户「'+(s.conf.user||'未设置')+
       '」的家目录不属于他本人，lightdm 无法写入 ~/.Xauthority，'+
       '会导致「登录后黑屏弹回登录界面」。请点「开始安装 / 补装」自动修复');
-    if(s.apt_issue&&s.apt_issue.length)
+    if(!PM && s.apt_issue&&s.apt_issue.length)
       w.push('上次安装失败原因：'+s.apt_issue.join(' '));
     setIfChanged($('warn'),w.length?('<div class="warn">提示：'+w.map(esc).join('；')+'</div>'):'',false);
     // 运维监控告警条/历史（monitor 以 root 跑，经公开摘要文件提供给面板）
@@ -868,18 +886,32 @@ function refresh(){
       setIfChanged($('diag'),s.login_diag.join('\\n'),true);
     else setIfChanged($('diag'),'-',true);
 
-    var deTxt=s.de_label+(s.de_ready?'（已就绪）':'（未装齐）');
-    if(s.de_files_missing&&s.de_files_missing.length)
-      deTxt=s.de_label+'（文件缺失 '+s.de_files_missing.length+' 项，无法登录）';
-    var t=[['桌面环境',deTxt],
-      ['X 与 LightDM',s.base_ready?'已就绪':'未安装'],
-      ['开机自启',s.lightdm_enabled?'已开启':'已关闭'],
-      ['桌面声音',(s.audio_ready?'PulseAudio 已就绪':'未就绪（缺 PulseAudio 或未配置完成）')+(s.audio_sinks&&s.audio_sinks.length?('，输出设备 '+s.audio_sinks.length+' 个'):'')],
-      ['运行时依赖',!s.deps?'未检测':(s.deps.ok?(s.deps.soft&&s.deps.soft.length?('硬依赖已就绪（软依赖缺 '+s.deps.soft.length+' 项，有降级路径）'):'硬依赖已就绪'):('缺少 '+s.deps.missing.join('、')))],
-      ['依赖服务的服务',(s.lightdm_pullers&&s.lightdm_pullers.length)?s.lightdm_pullers.join('、'):'无'],
-      ['默认启动目标',s.default_target||'-'],
-      ['图形会话',(s.sessions&&s.sessions.length)?s.sessions.map(function(x){return x.user;}).join('、'):'无'],
-      ['应用版本',s.version]];
+    var t;
+    var audioTxt=(s.audio_ready?'PulseAudio 已就绪':'未就绪（缺 PulseAudio 或未配置完成）')+
+      (s.audio_sinks&&s.audio_sinks.length?('，输出设备 '+s.audio_sinks.length+' 个'):'');
+    var depsTxt=!s.deps?'未检测':(s.deps.ok?(s.deps.soft&&s.deps.soft.length?('硬依赖已就绪（软依赖缺 '+s.deps.soft.length+' 项，有降级路径）'):'硬依赖已就绪'):('缺少 '+s.deps.missing.join('、')));
+    if(PM){
+      t=[['运行方式','包用户 '+(s.desktop_user||'fnos-desktop')+'（uid '+(s.desktop_uid||'-')+
+          '）· cage + XWayland'],
+        ['桌面状态',s.desktop_running?'运行中':'已关闭'],
+        ['开机自启',s.autostart_enabled?'已开启':'已关闭'],
+        ['桌面声音',audioTxt],
+        ['运行时依赖',depsTxt],
+        ['应用版本',s.version]];
+    }else{
+      var deTxt=s.de_label+(s.de_ready?'（已就绪）':'（未装齐）');
+      if(s.de_files_missing&&s.de_files_missing.length)
+        deTxt=s.de_label+'（文件缺失 '+s.de_files_missing.length+' 项，无法登录）';
+      t=[['桌面环境',deTxt],
+        ['X 与 LightDM',s.base_ready?'已就绪':'未安装'],
+        ['开机自启',s.lightdm_enabled?'已开启':'已关闭'],
+        ['桌面声音',audioTxt],
+        ['运行时依赖',depsTxt],
+        ['依赖服务的服务',(s.lightdm_pullers&&s.lightdm_pullers.length)?s.lightdm_pullers.join('、'):'无'],
+        ['默认启动目标',s.default_target||'-'],
+        ['图形会话',(s.sessions&&s.sessions.length)?s.sessions.map(function(x){return x.user;}).join('、'):'无'],
+        ['应用版本',s.version]];
+    }
     setIfChanged($('tbl'),t.map(function(r){return '<tr><td>'+esc(r[0])+'</td><td>'+esc(r[1])+'</td></tr>';}).join(''),false);
 
     var ops=s.ops||{};
@@ -1724,7 +1756,7 @@ $('btnSave').onclick=function(){
   // 顶部「保存配置」也把电视首页设置一起存：很多人只会按这个按钮
   try{ tvSave(true); }catch(e){}
   post('/api/config',collect(),function(r){
-  msg('msg2',r.ok?('配置已保存。'+(r.changed?' 桌面环境有变化，请点「开始安装 / 补装」。':'')):r.error,r.ok);
+  msg('msg2',r.ok?'配置已保存。':r.error,r.ok);
   // 存完立刻回读一次：让「已保存账号」那行马上变成新值，而不是等用户自己
   // 刷新页面去猜有没有生效。密码框也顺手清空（值是留空=不修改的语义）。
   if(r.ok){ if($('nasPass')) $('nasPass').value=''; loadConf(); }

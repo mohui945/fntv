@@ -1,13 +1,9 @@
 #!/bin/bash
-# install_init —— 安装前检查电视桌面运行依赖（按实际技术栈删改）
+# install_init —— 安装前检查（包用户；app.tgz 尚未解压）
+# 只检查宿主基础项；不要检查 $APPDEST/vendor（解压前不存在），也不要 apt 安装依赖。
 set -u
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "缺少 python3：本应用需要 fnOS TV 桌面环境。" > "$TRIM_TEMP_LOGFILE"
-  exit 1
-fi
-# 只有 PyQt6 应用才需要这一段；纯 mpv/其他栈请删掉
-if ! python3 -c "import PyQt6.QtWidgets" >/dev/null 2>&1; then
-  echo "缺少 PyQt6：本应用需要 fnOS TV 桌面环境（PyQt6）。" > "$TRIM_TEMP_LOGFILE"
-  exit 1
-fi
+fail() { echo "$1" > "${TRIM_TEMP_LOGFILE:-/tmp/install.err}" 2>/dev/null; echo "$1" >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || fail "系统缺少 python3"
+[ -d /dev/dri ] || echo "提示：未发现 /dev/dri，电视桌面需要在带显示设备的目标机上运行" >&2
+# PyQt6/mpv/ffmpeg 等运行依赖随 app/vendor 提供；解压后在 install_callback 或启动时校验。
 exit 0

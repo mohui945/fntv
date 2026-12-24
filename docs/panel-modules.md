@@ -6,15 +6,15 @@
 
 | 文件 | 职责 | 主要内容 |
 | --- | --- | --- |
-| `panel.py` | 粘合层 | 路径/配置读写、默认值、状态文件、通用 `run/log/atomic_write`、CLI、装配 |
+| `panel.py` | 粘合层 | 路径/配置读写、默认值、状态文件、包用户状态采集、通用 `run/log/atomic_write`、CLI、装配 |
 | `panel_routes.py` | 路由入口 | `Handler`（鉴权/CSRF/解析/路由分发）、登录与改密、TLS/Unix HTTP server、路由相关 helper |
 | `panel_routes_system.py` | 系统路由 | `SystemRoutesMixin`：状态、配置、显示、直播源、硬件驱动、桌面启停/自启、安装 |
 | `panel_routes_media.py` | 媒体路由 | `MediaRoutesMixin`：影视TV、音乐TV、遥控、音频输出 |
 | `panel_routes_ai.py` | AI/语音路由 | `AiVoiceRoutesMixin`：AI 助手、TTS、语音配置与模型下载 |
 | `panel_routes_tv.py` | TV 路由 | `TVRoutesMixin`：TV 应用清单、插件安装/开关、首页布局、语音能力登记 |
-| `panel_install.py` | 安装 | apt/dpkg、离线包、会话依赖、旧组件清理、`install_now`、升级/卸载收尾 |
+| `panel_install.py` | 安装 | 包用户运行时部署、旧配置迁移、依赖自检、`install_now`、升级/卸载收尾（不再执行 apt/dpkg） |
 | `panel_audio.py` | 音频 | 麦克风增益、声卡/用户组检查、音频状态、电视音量、息屏计时 |
-| `panel_display.py` | 显示 | GPU/Xorg、xrandr、lightdm/自动登录、plymouth 启动画面、桌面启停、硬件驱动 |
+| `panel_display.py` | 显示 | cage/XWayland 桌面启停、显示模式（xrandr 兼容层）、包用户运行时映射、硬件驱动 |
 | `panel_voice.py` | 语音 | 语音配置、Vosk/SenseVoice 模型下载/校验/切换、语音补丁 |
 | `panel_static.py` | 前端静态 | 面板 `PAGE`、登录页、强制改密页、页面前缀注入与渲染 |
 | `panel_musicweb.py` | 音乐TV 设置 | 加载随包的 `app/native/music-tv/webconfig.py` 逻辑层，提供 `/api/music/*` 六条接口与设置卡片所需状态（2.7.107 起） |

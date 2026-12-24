@@ -1636,14 +1636,14 @@ evdev:input:b0003v1915p1025*
   不跨线程直调 Qt）；
 - 设备拔插/重连时 fd 报错自动关闭重扫，不会卡在死句柄上。
 
-权限走随包安装的 `/etc/udev/rules.d/60-fnos-tv-remote.rules`：
+旧 root 架构下权限走随包安装的 `/etc/udev/rules.d/60-fnos-tv-remote.rules`：
 
 ```
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*Consumer Control", MODE="0640", GROUP="Users"
 ```
 
-只把该接口放大到同组可读，不引入 root，也不碰 USB 绑定。安装和升级两条回调
-都会 `install` 这条规则并 reload，升级不会丢。
+**2.7.144 起包用户模式不再安装这条 udev 规则**：桌面进程通过 `server/config/privilege` 的
+`join-groups: ["video","render","audio","input"]` 获得 `input` 组读权限；该规则文件仅作为旧架构历史遗留保留。
 
 ### 又一个坑：部署清单
 

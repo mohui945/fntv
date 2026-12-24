@@ -1,156 +1,56 @@
 #!/bin/bash
-# fnos-desktop 面板服务生命周期：start / stop / status
-#
-# 2.7.76 起面板由 systemd 常驻（fnos-desktop-panel.service，User=fnos-desktop），
-# 不再用 nohup + pid 文件：
-#   - 进程归 systemd 管，异常退出自动拉起（Restart=on-failure）；
-#   - 用户身份固定在 unit 里，应用中心怎么调都改不回 root；
-#   - 同时监听 ${TRIM_APPDEST}/app.sock，供飞牛统一网关 /app/fnos-desktop/
-#     反代；局域网仍直接访问 http://<host>:${PORT}/。
-# 为了兼容旧机器，stop 仍保留「按端口找本包面板」的兜底：手工以 root 起过
-# 的旧进程不会因为换成 systemd 就一直占着端口。
+# 老米TV桌面 包用户模式入口：按 fnOS 应用中心约定实现 start/stop/status。
+# 所有运行依赖均在应用自己的 vendor/runtime 中，不再 apt 安装、不写 /etc、
+# 不依赖 systemd/lightdm、不以 root 运行。
 set -u
+DIR=$(cd "$(dirname "$0")" && pwd)
+[ -f "$DIR/fntv-port.env" ] && . "$DIR/fntv-port.env"
 
-LOG_FILE="${TRIM_PKGVAR}/panel.log"
-. "$(dirname "$0")/fntv-port.env"
-PORT="${TRIM_SERVICE_PORT:-${FNTV_PANEL_PORT:?缺少 cmd/fntv-port.env：打包不完整}}"
-UNIT="fnos-desktop-panel.service"
-GW_ROLE="fntv_gw"
-DB_PASS="/var/lib/fnos-tv/db.pass"
-
-log_msg() {
-    mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
-    echo "$(date '+%F %T') - $1" >> "${LOG_FILE}" 2>/dev/null
-}
-
-# 端口监听者的 pid。ss -p 只在 root 下显示别人的进程。
-port_pid() {
-    command -v ss >/dev/null 2>&1 || return 1
-    ss -ltnp 2>/dev/null \
-      | awk -v p=":${PORT}\$" '$4 ~ p {print}' \
-      | sed -n 's/.*pid=\([0-9]\{1,\}\).*/\1/p' \
-      | head -n1
-}
-
-is_panel_pid() {
-    [ -n "${1:-}" ] && [ -r "/proc/$1/cmdline" ] || return 1
-    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'panel\.py'
-}
-
-unit_active() {
-    systemctl is-active --quiet "${UNIT}" 2>/dev/null
-}
-
-# 入口自愈：点开这条应用必须走「统一网关 socket 式」（/app/fnos-desktop/）。
-# entry.url 是 varchar(1024)，不能带 ::jsonb 强转（2.7.50 的教训）。
-# 优先用数据库专用角色 fntv_gw；角色还没建出来（首次安装）时才用 postgres。
-db_psql() {
-    local db="$1" sql="$2"
-    if [ -s "${DB_PASS}" ]; then
-        PGPASSWORD="$(cat "${DB_PASS}")" psql -X -q -v ON_ERROR_STOP=1 \
-            -U "${GW_ROLE}" -d "${db}" >/dev/null 2>&1 <<< "${sql}"
-    else
-        su - postgres -c "psql -d ${db} -q -v ON_ERROR_STOP=1" \
-            >/dev/null 2>&1 <<< "${sql}"
+if [ "$(id -u)" = "0" ]; then
+    # 兜底：若被 root 调起（旧桌面脚本/人工测试），降权回包用户再执行
+    if id fnos-desktop >/dev/null 2>&1; then
+        exec runuser -u fnos-desktop --preserve-environment -- env \
+            FNOS_TV_PACKAGE_MODE=1 bash "$0" "$@"
     fi
+fi
+
+export FNOS_TV_PACKAGE_MODE=1
+export TRIM_SERVICE_PORT="${TRIM_SERVICE_PORT:-${FNTV_PANEL_PORT:-18620}}"
+APPDEST="${TRIM_APPDEST:-/var/apps/fnos-desktop/target}"
+if [ ! -f "$APPDEST/server/fnos_tv_bundle.py" ]; then
+    APPDEST="$APPDEST/target"
+fi
+export TRIM_APPDEST="$APPDEST"
+BUNDLE="$APPDEST/server/fnos_tv_bundle.py"
+PY=/usr/bin/python3
+LOGFILE="${TRIM_TEMP_LOGFILE:-${TRIM_PKGVAR:-/tmp}/panel-service.log}"
+
+fail() {
+    echo "$1" >&2
+    printf '%s\n' "$1" > "$LOGFILE" 2>/dev/null || true
+    exit 1
 }
 
-ensure_gateway_entry() {
-    local rc1 rc2
-    db_psql appcenter "UPDATE app_service SET
-  type = 'iframe',
-  url = '://\${host}/app/fnos-desktop/',
-  default_url = '://\${host}/app/fnos-desktop/',
-  gateway_socket = '/var/apps/fnos-desktop/target/app.sock',
-  gateway_prefix = '/app/fnos-desktop'
-WHERE service_name = 'fnos-desktop.Application';"
-    rc1=$?
-    db_psql trim_sac "UPDATE entry SET
-  state = 'running',
-  open_type = 'iframe',
-  gateway_socket = '/var/apps/fnos-desktop/target/app.sock',
-  gateway_prefix = '/app/fnos-desktop',
-  url = '{\"path\":\"/app/fnos-desktop/\"}'
-WHERE service_name = 'fnos-desktop.Application';"
-    rc2=$?
-    if [ "${rc1}" -eq 0 ] && [ "${rc2}" -eq 0 ]; then
-        log_msg "入口校验完成：统一网关 /app/fnos-desktop/"
-    else
-        log_msg "入口校验失败（appcenter rc=${rc1} / trim_sac rc=${rc2}）"
-    fi
-}
-
-status_process() {
-    if unit_active; then
-        return 0
-    fi
-    # 兜底：unit 没跑但端口上确实是本包 panel.py（手工起的旧进程）
-    local lpid
-    lpid=$(port_pid)
-    if is_panel_pid "${lpid}"; then
-        log_msg "端口 ${PORT} 上有非 systemd 管理的面板进程（PID ${lpid}）"
-        return 0
-    fi
-    return 1
-}
-
-start_process() {
-    if status_process; then
-        return 0
-    fi
-    local opid
-    opid=$(port_pid)
-    if [ -n "${opid}" ] && ! is_panel_pid "${opid}"; then
-        echo "端口 ${PORT} 已被其它程序占用（PID ${opid}），请先释放端口再启动面板。" \
-            > "${TRIM_TEMP_LOGFILE}"
-        log_msg "拒绝启动：端口 ${PORT} 被 PID ${opid} 占用"
-        return 1
-    fi
-    systemctl start "${UNIT}" >> "${LOG_FILE}" 2>&1
-    for _ in $(seq 1 15); do
-        sleep 1
-        unit_active && break
-    done
-    if ! status_process; then
-        echo "面板启动失败，请查看 ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE}"
-        systemctl status "${UNIT}" --no-pager -n 5 >> "${LOG_FILE}" 2>&1
-        return 1
-    fi
-    log_msg "面板已启动（${UNIT}，端口 ${PORT}）"
-    return 0
-}
-
-stop_process() {
-    systemctl stop "${UNIT}" >> "${LOG_FILE}" 2>&1
-    # 兜底收掉手工起的旧面板（不碰别的程序）
-    local lpid
-    lpid=$(port_pid)
-    if is_panel_pid "${lpid}"; then
-        kill -TERM "${lpid}" 2>/dev/null
-        for _ in $(seq 1 10); do
-            kill -0 "${lpid}" 2>/dev/null || break
-            sleep 1
-        done
-        kill -0 "${lpid}" 2>/dev/null && kill -KILL "${lpid}" 2>/dev/null
-        log_msg "已收掉非 systemd 管理的面板进程（PID ${lpid}）"
-    fi
-    log_msg "面板已停止"
-    return 0
-}
+[ -f "$BUNDLE" ] || fail "找不到应用运行时入口：$BUNDLE"
+[ -x "$PY" ] || fail "缺少系统 Python3：$PY"
 
 case "${1:-}" in
     start)
-        start_process || exit 1
-        ensure_gateway_entry
+        "$PY" "$BUNDLE" start || fail "启动失败，请查看 ${TRIM_PKGVAR:-/var}/panel-service.log"
         ;;
     stop)
-        stop_process || exit 1
+        "$PY" "$BUNDLE" stop || fail "停止失败"
         ;;
     status)
-        if status_process; then exit 0; else exit 3; fi
+        "$PY" "$BUNDLE" status
+        ;;
+    restart)
+        "$PY" "$BUNDLE" stop >/dev/null 2>&1 || true
+        "$PY" "$BUNDLE" start || fail "重启失败"
         ;;
     *)
-        exit 1
+        echo "用法：$0 start|stop|status|restart" >&2
+        exit 2
         ;;
 esac
-exit 0
+exit $?

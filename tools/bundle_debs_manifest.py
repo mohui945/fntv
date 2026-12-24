@@ -15,15 +15,15 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.join(ROOT, "app", "lib") not in sys.path:
     sys.path.insert(0, os.path.join(ROOT, "app", "lib"))
-from fntv_contracts import deps as C_DEPS  # noqa: E402
+from fntv_contracts import legacy_apt as C_LEGACY  # noqa: E402
 
 OK = 0
 FAIL = 1
 
 
 def paths(root=ROOT):
-    base = os.path.join(root, "app", C_DEPS.BUNDLE_DEBS_DIRNAME)
-    manifest = os.path.join(os.path.dirname(base), C_DEPS.BUNDLE_DEBS_MANIFEST_NAME)
+    base = os.path.join(root, "app", C_LEGACY.BUNDLE_DEBS_DIRNAME)
+    manifest = os.path.join(os.path.dirname(base), C_LEGACY.BUNDLE_DEBS_MANIFEST_NAME)
     return base, manifest
 
 

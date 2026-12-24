@@ -101,9 +101,9 @@ def intel_decoder():
         return None
     if not os.path.isfile(IHD_DRIVER):
         return None
-    return {"hwdec": "vaapi", "device": gpu["render"],
+    return {"hwdec": "vaapi-copy", "device": gpu["render"],
             "env": {"LIBVA_DRIVER_NAME": "iHD"},
-            "label": "Intel 核显（VAAPI 零拷贝）", "pci": gpu["pci"]}
+            "label": "Intel 核显（VAAPI 硬解 copy）", "pci": gpu["pci"]}
 
 
 def present_args():
@@ -128,7 +128,7 @@ def select_decoder():
     """mpv 解码配置：严格使用显示器所在 GPU，不跨卡。
 
     - AMD 显示器：`vaapi`/auto-safe 零拷贝；
-    - Intel 显示器：iHD 在 X11 下没有 VA display，只能 `vaapi-copy`；
+    - Intel 显示器：iHD 在 X11 下走零拷贝 vaapi 会段错误，使用 `vaapi-copy`；
       有 iHD 驱动就显式 `LIBVA_DRIVER_NAME=iHD`，没有就交给 auto-safe；
     - 其它厂商：auto-safe + 该卡 render 节点。
     显示器卡不支持当前编码时，mpv 会软解；这是预期行为，不再偷换另一张卡。
@@ -141,10 +141,11 @@ def select_decoder():
     ports = "、".join(gpu.get("connected") or []) or "未知接口"
     if vendor == "intel":
         env = {"LIBVA_DRIVER_NAME": "iHD"} if os.path.isfile(IHD_DRIVER) else {}
-        # Xorg 已按显示卡单卡启动时，iHD 的 X11 VA display 可用，直接零拷贝；
-        # 不再走 vaapi-copy 把每帧拷回内存（1 核满载的根源）。
-        return {"hwdec": "vaapi", "device": gpu["render"], "env": env,
-                "label": "%s 显示输出（%s，Intel VAAPI 零拷贝）"
+        # iHD 在 X11(EGL) 下走零拷贝 vaapi 会在新建机（momo）上让 mpv/vo
+        # 直接段错误（exit 139，页面报“mpv 启动失败”）；vaapi-copy 用同一张
+        # Intel 卡解码再拷回显存，实测 4K H264 正常硬解且不崩。统一走 copy。
+        return {"hwdec": "vaapi-copy", "device": gpu["render"], "env": env,
+                "label": "%s 显示输出（%s，Intel VAAPI 硬解 copy）"
                          % (gpu.get("card"), ports),
                 "pci": gpu.get("pci"), "vendor": vendor}
     return {"hwdec": "auto-safe", "device": gpu["render"], "env": {},
