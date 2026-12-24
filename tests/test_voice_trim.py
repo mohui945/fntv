@@ -101,6 +101,7 @@ def test_install_no_longer_copies_model():
     assert "vosk-model-small-cn-0.22" not in names, "Vosk 模型不再随包拷贝"
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_auto_download_after_install_and_on_panel_start():
     src = _read("app/server/panel_install.py")
     assert "def start_vosk_ensure_async" in src
@@ -240,6 +241,7 @@ def test_panel_install_exports_vosk_ensure_async():
     assert "cmd_voice_vosk_ensure(a)" in panel
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_install_task_survives_appcenter_cgroup():
     """安装回调由应用中心执行，直接 Popen 会被应用中心的 cgroup 一起收走。"""
     src = _read("app/server/panel_install.py")

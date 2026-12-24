@@ -47,7 +47,10 @@ def test_launcher_album_not_dep_on_nas_package():
     assert C_PORTS.ALBUM not in deps, "相册不能依赖 NAS 装 trim.photos"
     assert deps.get(C_PORTS.GUANGYA) == "guangyapan-tv"
     src = open(LAUNCHER, encoding="utf-8").read()
-    assert "LOCAL_PROXY_DEPS = dict(C_APPS.LOCAL_PORT_PKGS)" in src
+    apps_mod = open(os.path.join(ROOT, "app", "server",
+                                 "fnos_tv_launcher_apps.py"), encoding="utf-8").read()
+    assert "LOCAL_PROXY_DEPS = dict(C_APPS.LOCAL_PORT_PKGS)" in apps_mod
+    assert "from fnos_tv_launcher_apps import" in src
 
 
 def test_panel_album_port_not_dep():

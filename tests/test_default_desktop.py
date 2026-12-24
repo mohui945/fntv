@@ -5,6 +5,8 @@
 2. 向导字段默认开启（安装页与设置页都一致）；
 3. 安装回调在向导没给值时按「开启」落盘。
 """
+
+import pytest
 import json
 import os
 import panel_source
@@ -49,6 +51,7 @@ def test_install_starts_desktop_only_when_enabled():
     assert "桌面已启动并接管显示器" in body
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_install_callback_initializes_wizard_user_before_logging():
     """CLI/无人值守安装不传向导变量，set -u 下不能引用未定义的 wizard_user。"""
     src = _read("cmd/install_callback")

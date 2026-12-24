@@ -58,6 +58,22 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
     timeout = 30
     MAX_BODY = 64 * 1024
 
+    @property
+    def services(self):
+        """当前请求使用的显式依赖包。
+
+        production：由 server.services 注入；单测直接起 stdlib server 时退回
+        composition root 的默认装配。测试也可用 `_panel_services` 显式注入 fake。
+        """
+        svc = getattr(self, "_panel_services", None)
+        if svc is not None:
+            return svc
+        server = getattr(self, "server", None)
+        svc = getattr(server, "services", None) if server is not None else None
+        if svc is None:
+            svc = _P.get_services()
+        return svc
+
     def log_message(self, fmt, *args):
         pass
 
@@ -70,24 +86,15 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
 
     def _password(self):
         # 返回配置里存的凭据域键：正常是 PBKDF2 哈希；老配置可能是明文/空。
-        # 只作为 TOKENS 的分域键，不参与密码明文比较（比较走
-        # _P.panel_pwd_matches）。空值按默认口令语义处理。
-        return _P.read_conf().get("panel_pwd") or _P.DEFAULT_PANEL_PWD_HASH
+        # 只作为 token 的分域键，不参与密码明文比较（比较走 AuthService）。
+        return self.services.auth.password_domain()
 
     def _panel_user(self):
-        return str(_P.read_conf().get("panel_user") or _P.DEFAULT_PANEL_USER).strip() \
-            or _P.DEFAULT_PANEL_USER
+        return self.services.auth.panel_user()
 
     def _must_change_pwd(self):
-        """是否处于「必须改密」状态（默认口令未换，或配置显式标了）。
-
-        空口令也算：老版本「留空 = 局域网免密」的配置升级上来后，实际生效的
-        是默认口令（见 _password），所以同样必须先改。
-        """
-        conf = _P.read_conf()
-        if _P.norm_bool(conf.get("panel_must_change"), "0") == "1":
-            return True
-        return _P.panel_pwd_stored_is_default(conf.get("panel_pwd"))
+        """是否处于「必须改密」状态（默认口令未换，或配置显式标了）。"""
+        return self.services.auth.must_change_password()
 
     def _strip_prefix(self, path):
         """剥掉飞牛统一网关留下的 /app/<app> 前缀。
@@ -195,17 +202,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         # 审计 2026-11-24：只认 Cookie，不再接受 ?p=<token>。
         # 旧入口会让 token 出现在 URL/历史/Referer 里；panel 页面固定 "/"，
         # 没有任何必须走 query 的链路。
-        got = self._cookie()
-        if not got:
-            return False
-        entry = _P.TOKENS.get(want)
-        if not entry:
-            return False
-        tok, issued = entry
-        if _P.time.time() - float(issued) > _P.TOKEN_TTL:
-            _P.TOKENS.pop(want, None)
-            return False
-        return _P._const_eq(got, tok)
+        return self.services.auth.authenticate_cookie(want, self._cookie())
 
     def _route_gate(self, method, path):
         """接口权限表的第一道闸（架构第 6 项）。
@@ -272,14 +269,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
 
     def _issue_token(self):
         """为当前密码签发（或复用）会话 token；密码改变则旧 token 失效。"""
-        want = self._password()
-        entry = _P.TOKENS.get(want)
-        now = _P.time.time()
-        if entry and now - float(entry[1]) <= _P.TOKEN_TTL:
-            return entry[0]
-        tok = _P.secrets.token_urlsafe(32)
-        _P.TOKENS[want] = (tok, now)
-        return tok
+        return self.services.auth.issue_token(self._password())
 
     def _send(self, code, body, ctype="application/json; charset=utf-8"):
         if isinstance(body, str):
@@ -625,12 +615,12 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
             return
         form = self._form_body()
         supplied = form.get("p", "")
-        supplied_u = (form.get("u") or "").strip() or _P.DEFAULT_PANEL_USER
+        supplied_u = (form.get("u") or "").strip() or self.services.auth.default_user()
         want = self._password()
         # 账号 + 密码都对才发 token。账号只是登录标识（不做权限分级），
         # 但仍然要校验——否则登录页上的「账号」就是摆设。
-        if (supplied and _P.panel_pwd_matches(supplied, want)
-                and _P._const_eq(supplied_u, self._panel_user())):
+        if self.services.auth.authenticate_credentials(
+                supplied_u, supplied, password_domain=want):
             _P._login_note(ip, True)
             tok = self._issue_token()
             # 默认口令没换：直接送到强制改密页，不进主界面。
@@ -638,7 +628,8 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
             self.send_response(302)
             self.send_header("Set-Cookie",
                              "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
-                             % (self.TOKEN_COOKIE, tok, _P.TOKEN_TTL))
+                             % (self.TOKEN_COOKIE, tok,
+                                self.services.auth.token_ttl_seconds()))
             self.send_header("Location", (self._pfx or "") + target)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -655,7 +646,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         data = data if isinstance(data, dict) else {}
         old = str(data.get("old") or "")
         new = str(data.get("new") or "")
-        if not _P.panel_pwd_matches(old, self._password()):
+        if not self.services.auth.password_matches(old, self._password()):
             _P._login_note(self.client_address[0], False)
             self._json({"ok": False, "error": "当前密码不正确"}, 403)
             return
@@ -665,10 +656,10 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         if why:
             self._json({"ok": False, "error": why}, 400)
             return
-        conf = _P.read_conf()
-        conf["panel_pwd"] = _P.hash_panel_pwd(new)
+        conf = self.services.config.read()
+        conf["panel_pwd"] = self.services.auth.hash_password(new)
         conf["panel_must_change"] = "0"
-        _P.write_conf(conf)      # 写盘顺手清空全部旧 token
+        self.services.config.write(conf)      # 写盘顺手清空全部旧 token
         _P.log("面板密码已修改（账号 %s，来源 %s）"
             % (self._panel_user(), self.client_address[0]))
         # 改密成功后不换发新 token：所有已登录页面（包括当前页）都应立即
@@ -686,7 +677,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
 
     def _post_logout(self, path=None, query=None, data=None):
         # 退出即吊销当前密码对应的全部 token（面板只有单用户，够用）。
-        _P.TOKENS.pop(self._password(), None)
+        self.services.auth.revoke_password(self._password())
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Set-Cookie",
@@ -1489,6 +1480,7 @@ class _PanelHTTPServer(_P.ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
     tls_context = None
+    services = None
 
     def get_request(self):
         sock, addr = super().get_request()
@@ -1535,6 +1527,7 @@ class _UnixHTTPServer(_P.ThreadingMixIn, _P.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 128
+    services = None
 
     # Linux: SO_PEERCRED = 17，struct ucred {pid, uid, gid}
     _SO_PEERCRED = 17
@@ -1561,7 +1554,7 @@ def _gateway_socket_path():
     return path
 
 
-def _serve_gateway_socket(sock_path=None):
+def _serve_gateway_socket(sock_path=None, services=None):
     """在 unix socket 上监听飞牛统一网关（trim_http_cgi）转发的请求。
 
     app.sock 由面板用户创建、权限 0600（只有 root 的网关进程连得进来）；
@@ -1569,6 +1562,7 @@ def _serve_gateway_socket(sock_path=None):
     Web UI 走 /app/fnos-desktop/ 网关路径。
     """
     path = sock_path or _gateway_socket_path()
+    services = services or _P.get_services()
 
     def _run():
         while True:
@@ -1580,6 +1574,7 @@ def _serve_gateway_socket(sock_path=None):
                 except FileNotFoundError:
                     pass
                 srv = _UnixHTTPServer(path, _P.Handler)
+                srv.services = services
                 try:
                     _P.os.chmod(path, 0o600)
                 except OSError:
@@ -1702,9 +1697,11 @@ def cmd_serve(args):
 
     # 统一网关 socket 与 TCP 面板双栈监听：手机 App/Web UI 经 /app/fnos-desktop/
     # 网关路径进来，局域网仍可直接访问 18620。
-    _serve_gateway_socket()
+    services = _P.get_services()
+    _serve_gateway_socket(services=services)
 
     server = _P._PanelHTTPServer(("0.0.0.0", args.port), _P.Handler)
+    server.services = services
     server.daemon_threads = True
     server.tls_context = _P._panel_tls_context()
     _P.log("面板服务已启动，端口 %s（tls=%s）"

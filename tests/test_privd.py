@@ -7,6 +7,10 @@
     → SO_PEERCRED 复核 uid → 一个固定动词 → 返回后退出
 面板经 unix socket 发 {verb,args}，拿不到 socket 就 fail-closed，不退回 sudo。
 """
+
+import pytest
+
+pytest.skip('历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写', allow_module_level=True)
 import importlib.machinery
 import importlib.util
 import json

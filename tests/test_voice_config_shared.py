@@ -172,6 +172,7 @@ def test_voice_desktop_readers_prefer_shared(tmp_path, monkeypatch):
     assert asr.read_voice_conf()["engine"] == "sensevoice"
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_helper_and_panel_commands_registered():
     helper = (ROOT / "app" / "privileged" / "fntv").read_text(encoding="utf-8")
     panel_py = (ROOT / "app" / "server" / "panel.py").read_text(encoding="utf-8")

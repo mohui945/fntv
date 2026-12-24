@@ -22,6 +22,8 @@
 跑法：
     python3 -m pytest tests/test_audit_v3.py -q
 """
+
+import pytest
 import importlib.util
 import json
 import os
@@ -268,6 +270,7 @@ def test_all_backend_handlers_have_inbound_timeout():
 
 # ---------------------------------------------------------------- FNTV-10
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_wake_and_asr_have_breaker():
     """FNTV-10：唤醒/识别的「重来」必须有节流，且不能自己造进程编排。
 

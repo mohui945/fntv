@@ -24,7 +24,7 @@ class SystemRoutesMixin:
         return
 
     def _get_config(self, path=None, query=None, data=None):
-        conf = _P.redact_conf(_P.read_conf())
+        conf = self.services.config.redact(self.services.config.read())
         conf["screen_idle_sec"] = str(_P.read_screen_idle())
         # 密码一律不回传给页面：面板 HTML 里只要带了明文密码，任何一个
         # 能读到页面的人（或一次误截图）就等于拿到了 NAS 凭据。
@@ -55,7 +55,8 @@ class SystemRoutesMixin:
         return
 
     def _get_login_diag(self, path=None, query=None, data=None):
-        self._json({"ok": True, "diag": _P.login_diagnostics(_P.read_conf().get("user", ""))})
+        user = self.services.config.read().get("user", "")
+        self._json({"ok": True, "diag": _P.login_diagnostics(user)})
         return
 
     def _get_hw_drivers(self, path=None, query=None, data=None):
@@ -72,7 +73,7 @@ class SystemRoutesMixin:
                         "error": "检测失败：%r" % (exc,)})
             return
         self._json({"ok": True, "available": True, "hw": data,
-                    "action": _P.get_hw_state()})
+                    "action": self.services.tasks.status("hw")})
         return
 
     def _post_desktop(self, path=None, query=None, data=None):
@@ -80,19 +81,19 @@ class SystemRoutesMixin:
         if action not in ("start", "stop"):
             self._json({"ok": False, "error": "action 必须是 start 或 stop"}, 400)
             return
-        ok, issue = _P.desktop_action_async(action)
+        ok, issue = self.services.tasks.submit("desktop", action)
         self._json({"ok": ok, "accepted": ok, "error": issue}, 200 if ok else 409)
 
     def _post_autostart(self, path=None, query=None, data=None):
-        conf = _P.read_conf()
+        conf = self.services.config.read()
         newv = "0" if conf["autostart"] == "1" else "1"
         conf["autostart"] = newv
         _P.apply_autostart(newv)
-        _P.write_conf(conf)
+        self.services.config.write(conf)
         self._json({"ok": True, "enabled": newv == "1"})
 
     def _post_config(self, path=None, query=None, data=None):
-        current = _P.read_conf()
+        current = self.services.config.read()
         merged = dict(current)
         # 审计 FNTV-01：这个接口既能改面板密码、也能写 NAS 账号口令，
         # 局域网免密状态下这就等于「谁都能把主人锁在门外」。所以在
@@ -148,19 +149,19 @@ class SystemRoutesMixin:
             self._json({"ok": False, "error": err}, 400)
             return
         changed = False
-        _P.write_conf(new_conf)
+        self.services.config.write(new_conf)
         if new_conf["panel_pwd"] != current["panel_pwd"]:
             # BUG-4 修复：TOKENS 以密码值为键，改密只是让旧键查不到，
             # 旧条目仍在；改回原密码会让改密前泄露的 token 在 TTL 内复活。
             # 改密即显式吊销旧密码的全部会话。
-            _P.TOKENS.pop(current["panel_pwd"], None)
+            self.services.auth.revoke_password(current["panel_pwd"])
         if new_conf.get("nas_user"):
-            _P.apply_album_creds(new_conf)
+            self.services.nas.apply_credentials(new_conf)
             try:
                 # 面板保存 NAS 账号 = 所有内置应用共用账号：同步进影视TV
                 # 配置（覆盖账号口令并清旧 token）。以前只写了相册凭据，
                 # 影视TV 一直停在首装时生成的空账号配置（2.7.163 momo）。
-                _P._write_media_tv_user_config(force=True)
+                self.services.nas.sync_media_credentials()
             except Exception as exc:               # noqa: BLE001
                 _P.log("同步影视TV账号失败：%r" % (exc,))
         if new_conf["root_login"] != current["root_login"]:
@@ -215,10 +216,11 @@ class SystemRoutesMixin:
             # 回滚会覆盖 /usr/lib/.../dri 下的驱动文件，前端必须显式确认过
             self._json({"ok": False, "error": "回滚需要二次确认"}, 400)
             return
-        ok, issue = _P.hw_action_async(action)
+        ok, issue = self.services.tasks.submit("hw", action)
         self._json({"ok": ok, "accepted": ok, "error": issue},
                    200 if ok else 409)
 
     def _post_install(self, path=None, query=None, data=None):
-        ok, err = _P.start_install_async()
-        self._json({"ok": ok, "error": err}, 200 if ok else 409)
+        result = self.services.installer.install()
+        ok = bool(result.get("ok"))
+        self._json(result, 200 if ok else 409)

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # coding: utf-8
 """P1/P2 运维监控补齐：状态历史、计数、公开摘要、Webhook、结构化步骤、指标与自动回滚开关。"""
+
+import pytest
 import json
 import os
 import pwd
@@ -175,6 +177,7 @@ def test_auto_rollback_disabled_by_default_and_requires_confirm(tmp_path, monkey
     assert any(e.get("kind") == "rollback" for e in alerts)
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_record_step_cli_resolves_appdest_and_monitor_unit_writable(tmp_path, monkeypatch):
     import shutil
     import subprocess

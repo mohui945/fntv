@@ -41,5 +41,9 @@
 - **vosk**：`voice-py/vosk-0.3.45.dist-info/` 只是元数据残留，**vosk 包代码与模型
   不随包**；安装后由面板下载（带 sha256 校验），其许可证与源码见上游
   https://github.com/alphacep/vosk-api 。
-- 运行时自行安装的 Debian 系统包（qt6、mpv、pulseaudio 等）许可证由各自
-  软件包随附，不在本目录重复分发。
+- 桌面运行环境（Qt6 / QtWebEngine / PyQt6、mpv、FFmpeg、PulseAudio、cage、Xwayland、
+  bubblewrap、X11 工具、ALSA 等）随 FPK 放在包内 `vendor/`，不是运行时安装的系统包；
+  其组件清单、许可证与源码来源见包内根目录 `THIRD_PARTY_NOTICES.md`、
+  `vendor/VENDOR_MANIFEST.json`、`vendor/SBOM.cdx.json`，许可原文在 `vendor-licenses/`。
+  本目录只列语音资源自身的第三方组件，不重复分发 vendor 许可。
+- 根 `LICENSE` 的 MIT 只覆盖本项目原创源码，不覆盖上述随包第三方组件。

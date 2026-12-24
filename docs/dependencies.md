@@ -55,7 +55,7 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
 | `espeak-ng` | espeak-ng | 随包 `server/voice-assets/tts/espeak-ng`（1.51） | 唤醒回应语、机械音朗读 | 机械音朗读跳过，不影响识别与指令 |
 | `voice-py` | voice-py | 随包 `server/voice-assets/voice-py`（cffi/srt/tqdm 等） | 面板下载的 vosk 运行时依赖 | 本地语音识别/唤醒不可用（可改 HTTP 识别） |
 | `websockets` | websockets | 随包 `vendor/python/websockets`（10.4，纯 Python） | fnOS 登录与 CDP 取 cookie 的 WSS 客户端 | 面板/相册/launcher 登录 NAS 静默失败 |
-| `ffmpeg` | ffmpeg / ffprobe | 随包 `vendor/bin/{ffmpeg,ffprobe}` | TTS 转码、WebP 封面兜底（视频解码由 mpv 负责） | TTS/封面兜底失效，视频播放不受影响 |
+| `ffmpeg` | ffmpeg / ffprobe | 随包 `vendor/bin/{ffmpeg,ffprobe}`（Debian 12 官方 `7:5.1.9-0+deb12u1`，从锁定 sha256 的 .deb 提取） | TTS 转码、WebP 封面兜底（视频解码由 mpv 负责） | TTS/封面兜底失效，视频播放不受影响 |
 | `python3-xlib` | python3-xlib | 宿主可选模块（momo 未装） | 查找 mpv/原生窗口位置、设置 EWMH 窗口标志 | 退化为 xdotool/ctypes 路径，个别窗口状态可能不准 |
 | `python3-cryptography` | python3-cryptography | 宿主自带（momo 实测 38.0.4） | fnOS 登录 RSA/AES 加解密 | fnOS 账号自动登录链路不可用 |
 | `python3-numpy` | python3-numpy | 宿主可选模块（momo 未装） | 语音 VAD/推理加速 | 语音后端退回纯 Python，速度变慢 |
@@ -115,9 +115,67 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
 - **fnOS 系统接口**：应用中心安装/启停、DRM/KMS、音频驱动、fnOS 登录接口随系统版本走。
 - **模型/wheel 下载源**：属于外部可用性风险，断网时退化为无本地语音识别，不在台账内探测。
 
-## 六、开发与测试依赖（不进装机包，单列）
+## 六、随包 vendor 供应链与许可证合规
 
-机器可读清单在 `deps.py` 的 `DEV_DEPS`，与运行期 `DEPS` 分开，不参与装机自检。
+随包 `app/vendor` 不是从构建机任意拷贝，而是由源码仓锁定的基线可复现地生成并在打包时强校验：
+
+| 项目 | 位置 | 作用 |
+|---|---|---|
+| 固定基线 | `tools/vendor_baseline.json`（包内副本 `vendor-baseline.json`） | 固定宿主 `debian 12 (bookworm) / amd64 / glibc 2.36 / CPython 3.11`；锁定约 323 个 Debian 组件版本、1466 个随包文件 sha256、342 份许可证文本 sha256、离线 .deb sha256 及项目自建组件元数据 |
+| vendor 生成器 | `tools/prepare_vendor.py` | 正常构建必须与基线逐项一致（宿主指纹、包版本、每个文件/链接哈希、许可证文本哈希）；`--unlocked` 仅用于升级依赖时生成候选清单 |
+| 基线工具 | `tools/vendor_lock.py` | `sync`：按候选清单刷新基线/许可证原文/`THIRD_PARTY_NOTICES.md`；`verify`：独立复核 `vendor` 文件、清单自摘要、SBOM、许可证与声明 |
+| 文件清单 | `app/vendor/VENDOR_MANIFEST.json` | 本次随包文件路径、类型、来源（宿主路径或 `deb:<sha256>:<成员>`）、sha256；带 `baseline_sha256`、`manifest_sha256`、宿主指纹 |
+| SBOM | `app/vendor/SBOM.cdx.json` | CycloneDX 1.5，逐组件列出 purl、版本、SPDX 许可证表达式、源码链接、许可证文本路径与组件文件聚合摘要 |
+| 第三方声明 | `THIRD_PARTY_NOTICES.md`（根目录，包内 `app/THIRD_PARTY_NOTICES.md`） | 逐项列组件、版本、许可证、源码/上游、许可证原文位置；明确 MIT 仅覆盖项目原创源码 |
+| 许可证全文 | `app/vendor-licenses/` | `debian/<包名>.txt`（各 Debian 包 `debian/copyright` 原文）、`common/`（Debian `/usr/share/common-licenses`）、`custom/`（cage MIT） |
+| 统一依赖锁 | `deps.lock.json` | 绑定 vendor 基线、语音资源许可、开发依赖 wheel 哈希、构建工具版本（fnpack 1.3.3 / Python 3.11 / OpenSSL 3.x Ed25519）；`tools/deps_lock.py verify` 强校验，输出无时间戳 |
+| 开发依赖锁 | `requirements-dev.lock` | 固定 pytest / PyQt6 / requests 及其传递依赖版本与 Linux x86_64 CPython 3.11 wheel sha256；CI 以 `--require-hashes --only-binary=:all:` 安装 |
+| 发布级 SBOM | `<fpk>.cdx.json` + `<fpk>.files.json` | 构建产物旁生成：完整组件（vendor + voice-assets）与全量文件清单摘要，绑定最终 FPK 哈希与 `deps.lock.json`；详见 `docs/supply-chain.md` |
+| Release 签名 | `<fpk>.sig` + `tools/release-signing-public.pem` | 独立于 fnpack 的 Ed25519 分离签名（私钥在仓库外，权限 0600）；`release_artifact.py verify --require-signature` 离线验签 |
+
+### 固定来源与替换
+
+- **FFmpeg / ffprobe**：使用 Debian 12 官方 `ffmpeg_7:5.1.9-0+deb12u1_amd64.deb`
+  （sha256 `2ba8ead87657c123ce6de2de5ecdbc1fb4ead9a4b317b85b8ec41e16c890fe01`）内的
+  `usr/bin/ffmpeg`、`usr/bin/ffprobe`，不再取 fnOS `trim` 包 mediasrv 的 ffmpeg 8.1.1
+  （其 `--enable-gpl --enable-version3 --enable-nonfree` 组合不适合随本 MIT 项目再分发）；
+  该 Debian 包二进制启用 `--enable-gpl`，SPDX 记为 `GPL-2.0-or-later`。
+- **Xwayland**：使用 Debian 12 官方 `xwayland_2:22.1.9-1_amd64.deb`
+  （sha256 `ab9234a54433c69593983ffdcd92bfe4882ff0a6302fcc1e64607da35682c631`）内的
+  `usr/bin/Xwayland`，固定版本与哈希，不再运行时 `apt-get download` 或取宿主文件。
+- **libstdc++ / libzmq**：fnOS `trim` 替换过系统同名库；vendor 通过 `lib_redirects`
+  固定到 Debian 包文件 `/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.30`（libstdc++6，
+  `GPL-3.0-or-later WITH GCC-exception-3.1`）与 `/usr/lib/x86_64-linux-gnu/libzmq.so.5.2.4`
+  （libzmq5，`LGPL-3.0-or-later WITH LicenseRef-ZMQ-exception`），不再指向 trim。
+- **libva**：系统 `libva2` 2.17 与目标机 iHD 驱动入口点不匹配，受控保留 fnOS
+  `trim 1.2.1202` 的 2.25.0 副本（`/usr/trim/lib/mediasrv/lib/libva.so.2.2500.0` 等），
+  作为独立组件 `libva` 在基线与声明中明确标注二进制来源、上游 `intel/libva` 与 MIT/Expat
+  许可证原文（`app/vendor-licenses/debian/libva.txt`，取自 Debian `libva2` copyright）。
+- **cage**：仓内 `tools/cage-src/cage-0.1.4/` 修改版源码（MIT，增加息屏控制 socket）由
+  `tools/build_cage.sh` 构建，许可证原文 `app/vendor-licenses/custom/fnos-tv-cage-LICENSE.txt`。
+
+### 升级依赖流程（必须走基线）
+
+1. 改 `tools/prepare_vendor.py` / 基线 seed / 离线 deb 后，运行
+   `python3 tools/prepare_vendor.py /tmp/vendor-new --unlocked`；
+2. `python3 tools/vendor_lock.py sync --vendor /tmp/vendor-new` 刷新
+   `tools/vendor_baseline.json`、`app/vendor-licenses/`、`THIRD_PARTY_NOTICES.md`；
+3. 正常构建 `tools/build_fpk.sh`：`prepare_vendor.py`（不带 `--unlocked`）与
+   `vendor_lock.py verify` 都会强校验宿主指纹、组件版本、逐文件哈希、许可证文本哈希与
+   SBOM；最终还会把 `app.tgz` 解流后逐项核对包内清单/SBOM/基线/许可证全文与文件哈希。
+
+许可证范围：根 `LICENSE` 的 MIT 仅覆盖本项目原创源码与资源，不覆盖 Qt6 / QtWebEngine /
+PyQt6 / Chromium、mpv、FFmpeg、PulseAudio、cage、Xwayland、bubblewrap、ALSA、X11 工具、
+espeak-ng 等第三方组件（受 LGPL-3.0、GPL-2.0/3.0、BSD、MIT、Apache-2.0 等各自约束）。
+
+完整供应链流程（`SOURCE_DATE_EPOCH` 可复现构建、两次构建对比脚本、发布 SBOM 字段、
+Ed25519 密钥管理/轮换、离线验签与 CI 覆盖）见 `docs/supply-chain.md`。
+
+## 七、开发与测试依赖（不进装机包，单列）
+
+机器可读清单在 `deps.py` 的 `DEV_DEPS`；精确版本与 sha256 锁在 `requirements-dev.lock`
+并由 `deps.lock.json` 绑定，与运行期 `DEPS` 分开，不参与装机自检。安装：
+`python3 -m pip install --require-hashes --only-binary=:all: -r requirements-dev.lock`。
 
 | 依赖 | 用途 |
 |---|---|
@@ -133,3 +191,6 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
 2. 真机升级验证后更新 `VERIFIED_AT` / `VERIFIED_ON` / `VERIFIED_DATE` 与各条 `baseline`。
 3. 发版前在包用户运行环境里跑 `python3 app/server/panel.py deps --strict`，确认硬依赖齐全。
 4. 旧 root/apt 包表只允许在 `legacy_apt.py` 里维护，不得再混入 `deps.py` 或运行自检。
+5. 严禁手改 `tools/vendor_baseline.json` 里的文件哈希或跳过 `vendor_lock.py verify`；
+   随包组件升级必须按上面「升级依赖流程」重锁基线并同步 `THIRD_PARTY_NOTICES.md` 与
+   `app/vendor-licenses/`，新增组件须补齐 SPDX 许可证、源码链接和许可证原文。

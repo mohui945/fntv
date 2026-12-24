@@ -3,12 +3,16 @@
 复现：阿桑《寂寞在唱歌》的服务器 LRC，每句挂 6~10 个逐字时间戳，
 展开后同句连排 7~10 行，当前行每 0.3 秒跳一次导致歌词不停闪。
 """
-import os
-import sys
+import importlib.util
+from pathlib import Path
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app", "native", "music-tv"))
-
-from ui.lrc import current_index, parse_lrc
+# 按文件路径加载，避免把 music-tv 的顶层 ui 包写进 sys.modules 与 media-tv 冲突。
+_LRC_PATH = Path(__file__).resolve().parents[1] / "app" / "native" / "music-tv" / "ui" / "lrc.py"
+_spec = importlib.util.spec_from_file_location("music_tv_lrc_under_test", _LRC_PATH)
+_lrc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_lrc)
+current_index = _lrc.current_index
+parse_lrc = _lrc.parse_lrc
 
 KARAOKE_LRC = """
 [ti:测试]

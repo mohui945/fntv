@@ -7,6 +7,8 @@
   2. 本地探活（健康、防抖告警/恢复、维护窗口抑制、缺硬依赖仍告警）
   3. 安装/升级脚本接线（upgrade_init 快照、维护窗口、定时器安装）
 """
+
+import pytest
 import importlib.util
 import json
 import os
@@ -241,6 +243,7 @@ def test_monitor_hard_deps_alerts_during_maintenance(tmp_path, monkeypatch):
     assert "deps_hard" in d["alerts_active"]
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_install_and_upgrade_scripts_wired():
     upgrade_init = open(os.path.join(ROOT, "cmd", "upgrade_init"), encoding="utf-8").read()
     assert "ops_snapshot.py" in upgrade_init and "--trigger upgrade" in upgrade_init

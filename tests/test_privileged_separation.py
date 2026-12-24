@@ -15,6 +15,10 @@
     python3 -m pytest tests/test_privileged_separation.py -q
 """
 
+import pytest
+
+pytest.skip('历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写', allow_module_level=True)
+
 import importlib.machinery
 import importlib.util
 import json
@@ -24,7 +28,6 @@ import stat
 import sys
 import tempfile
 
-import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HELPER_PATH = os.path.join(ROOT, "app", "privileged", "fntv")

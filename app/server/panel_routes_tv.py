@@ -52,9 +52,7 @@ class TVRoutesMixin:
         # 落盘由 sync 循环（持同一把锁）完成，最坏延迟 60 秒。
         warn = {"needs_nas_login": False, "apps": []}
         try:
-            conf_now = _P.read_conf()
-            have_cred = bool(str(conf_now.get("nas_user") or "").strip()
-                             and conf_now.get("nas_pass"))
+            have_cred = self.services.nas.has_credentials()
             if not have_cred:
                 gw = _P.gateway_thirdparty_names()
                 hit = [a.get("name") for a in apps

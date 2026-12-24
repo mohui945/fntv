@@ -36,6 +36,25 @@ VERIFIED_AT = "2.7.172"
 VERIFIED_ON = "momo / laomi（fnOS x86_64，run-as=package）"
 VERIFIED_DATE = "2026-12-22"
 
+# 随包 vendor 依赖的固定构建/供应链基线（数据副本；权威锁定文件为
+# tools/vendor_baseline.json，构建时由 tools/prepare_vendor.py 与
+# tools/vendor_lock.py 强制校验，不一致直接失败）。
+VENDOR_BASELINE = {
+    "schema": 1,
+    "source": "tools/vendor_baseline.json",
+    "package_copy": "vendor-baseline.json",
+    "host": {
+        "os": "debian", "release": "12", "codename": "bookworm",
+        "arch": "amd64", "libc": "2.36", "python": "3.11",
+    },
+    "manifest": "vendor/VENDOR_MANIFEST.json",
+    "sbom": "vendor/SBOM.cdx.json",
+    "notices": "THIRD_PARTY_NOTICES.md",
+    "license_dir": "vendor-licenses",
+    "sbom_format": "CycloneDX 1.5",
+    "note": "根 LICENSE 的 MIT 仅覆盖项目原创源码，不覆盖随包第三方组件",
+}
+
 DEPS = (
     # ---------------------------------------------------------- 硬依赖
     {
@@ -197,7 +216,7 @@ DEPS = (
         "paths": ["vendor/bin/ffmpeg", "vendor/bin/ffprobe"],
         "executable": True,
         "what": "TTS 音频转码、WebP 封面兜底；视频解码由随包 mpv 自带库负责",
-        "baseline": "随包（与 mpv 同一套 libav 库）",
+        "baseline": "Debian 12 官方 ffmpeg 7:5.1.9-0+deb12u1（随包，固定 hash 的 .deb 提取）",
         "missing": "TTS 机械音转码与 WebP 封面兜底失效，视频播放不受影响",
     },
     {

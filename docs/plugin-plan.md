@@ -387,7 +387,7 @@ weather.fntvp
 | `app/server/fnos-tv-plugin` | CLI：`list / install / enable / disable / uninstall / logs / validate` |
 | `plugins/examples/{weather,dashboard,pet}/` | 三个可跑示例，同时当契约测试 |
 | `docs/plugin-api.md` | 给第三方看的执行版文档 |
-| `tests/test_plugin_manifest.py`、`tests/test_plugin_blocks.py`、`test/tv/unit/test_tile_span.py` | 清单校验、block 渲染坐标、宽卡布局 |
+| `tests/test_plugin_manifest.py`、`tests/test_plugin_blocks.py`、`tests/tv/unit/test_tile_span.py` | 清单校验、block 渲染坐标、宽卡布局 |
 
 修改：
 

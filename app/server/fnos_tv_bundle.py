@@ -27,6 +27,12 @@ import sys
 import time
 import uuid
 
+# 端口唯一来源：app/lib/fntv_contracts/ports.py（默认面板端口只在契约里写一次）。
+_LIB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+from fntv_contracts import ports as _PORTS
+
 APP = "fnos-desktop"
 
 
@@ -180,6 +186,8 @@ def package_env(appdest, pkgvar, pkgconf, uid=None, user=None, extra=None):
         "DISPLAY": ":0",
         "PATH": "%s:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" % os.path.join(vendor, "bin"),
         "PYTHONPATH": ":".join(py_paths),
+        # 供应链校验锁定 vendor 目录：禁止子进程在包内写 __pycache__/*.pyc
+        "PYTHONDONTWRITEBYTECODE": "1",
         "LD_LIBRARY_PATH": ":".join(libdirs),
         "QT_PLUGIN_PATH": os.path.join(vendor, "qt6", "plugins"),
         "QT_QPA_PLATFORM_PLUGIN_PATH": os.path.join(vendor, "qt6", "plugins", "platforms"),
@@ -827,7 +835,7 @@ class Supervisor:
     def _panel_cmd(self):
         env = package_env(self.appdest, self.pkgvar, self.pkgconf,
                           uid=self.uid, user=self.pw.pw_name)
-        port = os.environ.get("TRIM_SERVICE_PORT") or "18620"
+        port = os.environ.get("TRIM_SERVICE_PORT") or str(_PORTS.PANEL)
         env["TRIM_SERVICE_PORT"] = port
         # 飞牛统一网关（trim_http_cgi → app.sock）不会裁掉 /app/fnos-desktop
         # 前缀；面板必须知道挂载前缀才能在路由前剥掉，并用它生成登录表单
@@ -972,7 +980,7 @@ class Supervisor:
         self.log("desktop 已停止")
 
     def _panel_reachable(self):
-        port = int(os.environ.get("TRIM_SERVICE_PORT") or "18620")
+        port = int(os.environ.get("TRIM_SERVICE_PORT") or str(_PORTS.PANEL))
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.4):
                 return True
@@ -1139,7 +1147,7 @@ def status():
     if not pid:
         return 3, "not running"
     # 面板端口也探一下，避免守护僵死时误报正常
-    port = int(os.environ.get("TRIM_SERVICE_PORT") or 18620)
+    port = int(os.environ.get("TRIM_SERVICE_PORT") or _PORTS.PANEL)
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
             pass
@@ -1177,7 +1185,7 @@ def start_daemon(wait_panel=True):
         except Exception: pass
     if not wait_panel:
         return 0
-    port = int(os.environ.get("TRIM_SERVICE_PORT") or 18620)
+    port = int(os.environ.get("TRIM_SERVICE_PORT") or _PORTS.PANEL)
     deadline = time.time() + 90.0
     while time.time() < deadline:
         if proc.poll() is not None:

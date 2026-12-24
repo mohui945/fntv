@@ -7,7 +7,7 @@
 4. 没配置时给的是人话，不是 Traceback。
 
 注意：这里按文件路径加载 ai_bridge，不往 sys.path 里插 app/server。那个目录
-和 test/tv/unit 里的模块同名（voice_input、panel 都有两份），插进去会污染别的
+和 tests/tv/unit 里的模块同名（voice_input、panel 都有两份），插进去会污染别的
 用例的导入结果，症状是别处的用例偶发失败。
 """
 import importlib.util

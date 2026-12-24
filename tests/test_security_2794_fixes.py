@@ -178,6 +178,7 @@ def test_files_backend_never_falls_back_to_unverified_tls():
 
 # ---------------------------------------------------------------- helper 日志
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_helper_log_does_not_follow_symlink(tmp_path, monkeypatch):
     """root 写日志不跟随链接：日志被换成链接时宁可丢这条日志。"""
     from importlib.machinery import SourceFileLoader

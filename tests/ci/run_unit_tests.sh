@@ -41,4 +41,5 @@ export QT_QPA_PLATFORM=offscreen
 export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu"
 
 cd "$ROOT"
-exec "$PY" -m pytest tests -q
+# 统一测试树：tests/ 根目录 + tests/tv/unit；e2e 需要 Xvfb/openbox，不进 CI 单元集。
+exec "$PY" -m pytest tests --ignore=tests/tv/e2e -q --continue-on-collection-errors

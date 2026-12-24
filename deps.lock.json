@@ -1,0 +1,297 @@
+{
+  "app": "fnos-desktop",
+  "build_toolchain": {
+    "fnpack": {
+      "required": true,
+      "version": "1.3.3"
+    },
+    "included": false,
+    "openssl": {
+      "min_version": "3.0",
+      "signature_algorithm": "Ed25519"
+    },
+    "python": {
+      "version": "3.11"
+    },
+    "reproducible": {
+      "fpk": "未签名构建由 tools/release_artifact.py canonicalize 规范化 tar/gzip 元数据",
+      "source_date_epoch": "env 指定；默认 git HEAD 提交时间"
+    }
+  },
+  "dev_dependencies": {
+    "file": "requirements-dev.lock",
+    "packages": [
+      {
+        "hashes": [
+          "90c1a32f1d68f940488354e36370f6cca89f0f106db09518524c88d6ed83f382"
+        ],
+        "name": "certifi",
+        "version": "2022.9.24"
+      },
+      {
+        "hashes": [
+          "79909e27e8e4fcc9db4addea88aa63f6423ebb171db091fb4373e3312cb6d603"
+        ],
+        "name": "charset-normalizer",
+        "version": "3.0.1"
+      },
+      {
+        "hashes": [
+          "84d9dd047ffa80596e0f246e2eab0b391788b0503584e8945f2368256d2735ff"
+        ],
+        "name": "idna",
+        "version": "3.3"
+      },
+      {
+        "hashes": [
+          "f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12"
+        ],
+        "name": "iniconfig",
+        "version": "2.3.0"
+      },
+      {
+        "hashes": [
+          "5fc45236b9446107ff2415ce77c807cee2862cb6fac22b8a73826d0693b0980e"
+        ],
+        "name": "packaging",
+        "version": "26.2"
+      },
+      {
+        "hashes": [
+          "e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746"
+        ],
+        "name": "pluggy",
+        "version": "1.6.0"
+      },
+      {
+        "hashes": [
+          "fa7bd7bd2771287c0de303af8bfdfc731f51bd2c6a47ab69d117138893b82717"
+        ],
+        "name": "Pygments",
+        "version": "2.14.0"
+      },
+      {
+        "hashes": [
+          "18d1daf98d9236d55102cdadafd1056f5802f3c9288fcf7238569937b71a89f0"
+        ],
+        "name": "PyQt6",
+        "version": "6.4.2"
+      },
+      {
+        "hashes": [
+          "c0e91d0275d428496cacff717a9b719c52bfa52b21f124d638b79cc2217bc81e"
+        ],
+        "name": "PyQt6-Qt6",
+        "version": "6.4.2"
+      },
+      {
+        "hashes": [
+          "5731f22618435654352ef07684549a17be82b75254227fc80b4b5b0b59fc6656"
+        ],
+        "name": "PyQt6-sip",
+        "version": "13.4.1"
+      },
+      {
+        "hashes": [
+          "3f17c7b41cceaf7bdeec69121b4ff211b43f62e4a7e89c7143124a4eb3fc9da2"
+        ],
+        "name": "PyQt6-WebEngine",
+        "version": "6.4.0"
+      },
+      {
+        "hashes": [
+          "971aedd051c77c17c59e724692636a4a0883c70dff3dbd172ae7cfb2fe7ddcc4"
+        ],
+        "name": "PyQt6-WebEngine-Qt6",
+        "version": "6.4.0"
+      },
+      {
+        "hashes": [
+          "37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c"
+        ],
+        "name": "pytest",
+        "version": "9.1.1"
+      },
+      {
+        "hashes": [
+          "8fefa2a1a1365bf5520aac41836fbee479da67864514bdb821f31ce07ce65349"
+        ],
+        "name": "requests",
+        "version": "2.28.1"
+      },
+      {
+        "hashes": [
+          "b930dd878d5a8afb066a637fbb35144fe7901e3b209d1cd4f524bd0e9deee997"
+        ],
+        "name": "urllib3",
+        "version": "1.26.12"
+      }
+    ],
+    "sha256": "904fe8954efe504672642b02fe7472a418445c13b0dd5c1689b668108303143d",
+    "target": "Linux x86_64, CPython 3.11, hash-checked"
+  },
+  "project": {
+    "license_scope": "MIT 仅覆盖项目原创源码；随包第三方组件按各自许可证分发，见 THIRD_PARTY_NOTICES.md 与 SBOM",
+    "root_license": {
+      "path": "LICENSE",
+      "sha256": "f837a046cbd20a9860e3b6fd15be7a62602cca918a03f2949f562bd8fc2b98fe"
+    }
+  },
+  "schema": 1,
+  "vendor": {
+    "baseline_path": "tools/vendor_baseline.json",
+    "baseline_sha256": "19247dd7e9a27cf7c1d6c9edea032f8d306dfdcfa23587884efcc27ce9ba8550",
+    "components_count": 325,
+    "deb_blobs": {
+      "ffmpeg": {
+        "arch": "amd64",
+        "filename": "ffmpeg_7%3a5.1.9-0+deb12u1_amd64.deb",
+        "note": "Debian 12 官方 ffmpeg/ffprobe 二进制；替代 fnOS trim 包内启用 --enable-nonfree 的 mediasrv ffmpeg 8.1.1",
+        "package": "ffmpeg",
+        "sha256": "2ba8ead87657c123ce6de2de5ecdbc1fb4ead9a4b317b85b8ec41e16c890fe01",
+        "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_5.1.9-0+deb12u1_amd64.deb",
+        "version": "7:5.1.9-0+deb12u1"
+      },
+      "xwayland": {
+        "arch": "amd64",
+        "filename": "xwayland_2%3a22.1.9-1_amd64.deb",
+        "note": "Debian 12 官方 Xwayland 二进制，固定版本与哈希，不再运行时 apt-get download",
+        "package": "xwayland",
+        "sha256": "ab9234a54433c69593983ffdcd92bfe4882ff0a6302fcc1e64607da35682c631",
+        "url": "https://deb.debian.org/debian/pool/main/x/xwayland/xwayland_22.1.9-1_amd64.deb",
+        "version": "2:22.1.9-1"
+      }
+    },
+    "files_count": 1466,
+    "files_digest": "50dade3f7e28829cdada588ffd09dc1b7cbe693a33187c003249aaadc0130ea5",
+    "host": {
+      "arch": "amd64",
+      "codename": "bookworm",
+      "libc": "2.36",
+      "os": "debian",
+      "python": "3.11",
+      "release": "12"
+    },
+    "license_files_count": 342,
+    "license_files_digest": "1a74f8db0c1472b797ed746ed841954e45cc253667a25863c22260084656e72e",
+    "lock_version": 2,
+    "notices": {
+      "path": "THIRD_PARTY_NOTICES.md",
+      "sha256": "3553946f80489be31bce3a5974f55a7e3ff683024352bd2e8e2f63fb65e1412e"
+    }
+  },
+  "version": "2.7.218",
+  "voice_assets": {
+    "components": [
+      {
+        "files": "server/voice-assets/voice-py/cffi",
+        "id": "cffi",
+        "license": "MIT-0",
+        "license_files": {
+          "server/voice-assets/licenses/cffi-MIT-0.txt": "5ba24ddc57067f9249add644c3afc41a5d6dc37e23433ef759d95df370b0af63"
+        },
+        "name": "cffi",
+        "source": "https://github.com/python-cffi/cffi",
+        "version": "2.1.1"
+      },
+      {
+        "files": "server/voice-assets/tts",
+        "id": "espeak-ng",
+        "license": "GPL-3.0-or-later",
+        "license_files": {
+          "server/voice-assets/licenses/espeak-ng-GPL-3.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+          "server/voice-assets/licenses/espeak-ng-copyright.txt": "bf721eede49d50f84bd2c50f96888629ced572b66ad4087c7a224c4a5e1193bb"
+        },
+        "name": "espeak-ng",
+        "source": "https://github.com/espeak-ng/espeak-ng",
+        "version": "1.51+dfsg-10+deb12u2"
+      },
+      {
+        "files": "server/voice-assets/tts/lib/libsonic.so.0*",
+        "id": "libsonic",
+        "license": "Apache-2.0",
+        "license_files": {
+          "server/voice-assets/licenses/sonic-Apache-2.0.txt": "2d8a4886b1dd9d4b4357657a4774aacd91399126549169a85a88d476d5fef2c8"
+        },
+        "name": "sonic（libsonic）",
+        "source": "https://github.com/waywardgeek/sonic",
+        "version": "0.2.0-12"
+      },
+      {
+        "files": "server/voice-assets/tts/lib/libpcaudio.so.0*",
+        "id": "pcaudiolib",
+        "license": "GPL-3.0-or-later（部分 BSD-3-Clause）",
+        "license_files": {
+          "server/voice-assets/licenses/pcaudiolib-GPL-3.txt": "dd55c0891c5d63e2c0b1f417b471071e299153bc1c7cdcfa66edc0a56f548c7d"
+        },
+        "name": "pcaudiolib（libpcaudio）",
+        "source": "https://github.com/espeak-ng/pcaudiolib",
+        "version": "1.2-2"
+      },
+      {
+        "files": "server/voice-assets/voice-py/pycparser",
+        "id": "pycparser",
+        "license": "BSD-3-Clause",
+        "license_files": {
+          "server/voice-assets/licenses/pycparser-BSD-3-Clause.txt": "0a9e78156ae8b96caf1b4f11ac2df424b83de29736f9e757630548a6272fdf90"
+        },
+        "name": "pycparser",
+        "source": "https://github.com/eliben/pycparser",
+        "version": "3.12"
+      },
+      {
+        "files": "server/voice-assets/pinyin",
+        "id": "pypinyin",
+        "license": "MIT",
+        "license_files": {
+          "server/voice-assets/licenses/pypinyin-MIT.txt": "7480d8b1da15cfa11e35c3371ac19ab8a7d14c408c53a816355d75aa519eb7a6"
+        },
+        "name": "pypinyin",
+        "source": "https://github.com/mozillazg/python-pinyin",
+        "version": "0.55.0"
+      },
+      {
+        "files": "server/voice-assets/voice-py/srt.py",
+        "id": "srt",
+        "license": "MIT",
+        "license_files": {
+          "server/voice-assets/licenses/srt-MIT.txt": "23fc2fec09b621a22699a1fa8685b5b21c64fde7f9385ca6e5f2f29d0a4bc776"
+        },
+        "name": "srt",
+        "source": "https://github.com/cdown/srt",
+        "version": "3.5.3"
+      },
+      {
+        "files": "server/voice-assets/voice-py/tqdm",
+        "id": "tqdm",
+        "license": "MPL-2.0 AND MIT",
+        "license_files": {
+          "server/voice-assets/licenses/tqdm-MPL-2.0.txt": "fcff87c3a47ce8028a8512aa182d4fcf0ad1c90544ee75cf9b343684cac194de"
+        },
+        "name": "tqdm",
+        "source": "https://github.com/tqdm/tqdm",
+        "version": "4.70.1"
+      }
+    ],
+    "deps_module": {
+      "path": "app/lib/fntv_contracts/deps.py",
+      "sha256": "f5d6bd94c0ae585cb7e3188b428372c3efc44d017093f1a387b17f0555b3127c"
+    },
+    "license_files": {
+      "server/voice-assets/licenses/cffi-MIT-0.txt": "5ba24ddc57067f9249add644c3afc41a5d6dc37e23433ef759d95df370b0af63",
+      "server/voice-assets/licenses/espeak-ng-GPL-3.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "server/voice-assets/licenses/espeak-ng-copyright.txt": "bf721eede49d50f84bd2c50f96888629ced572b66ad4087c7a224c4a5e1193bb",
+      "server/voice-assets/licenses/pcaudiolib-GPL-3.txt": "dd55c0891c5d63e2c0b1f417b471071e299153bc1c7cdcfa66edc0a56f548c7d",
+      "server/voice-assets/licenses/pycparser-BSD-3-Clause.txt": "0a9e78156ae8b96caf1b4f11ac2df424b83de29736f9e757630548a6272fdf90",
+      "server/voice-assets/licenses/pypinyin-MIT.txt": "7480d8b1da15cfa11e35c3371ac19ab8a7d14c408c53a816355d75aa519eb7a6",
+      "server/voice-assets/licenses/sonic-Apache-2.0.txt": "2d8a4886b1dd9d4b4357657a4774aacd91399126549169a85a88d476d5fef2c8",
+      "server/voice-assets/licenses/srt-MIT.txt": "23fc2fec09b621a22699a1fa8685b5b21c64fde7f9385ca6e5f2f29d0a4bc776",
+      "server/voice-assets/licenses/tqdm-MPL-2.0.txt": "fcff87c3a47ce8028a8512aa182d4fcf0ad1c90544ee75cf9b343684cac194de"
+    },
+    "license_files_digest": "7a85f8d34c4ac7b0be52938125e0aa82c13bef7df77f67aa5afc0876a1265894",
+    "notices": {
+      "path": "app/server/voice-assets/THIRD_PARTY_NOTICES.md",
+      "sha256": "07bc440a047055e210f1d1a1698f1fa8c134166cee02a74b4aba57572e219619"
+    }
+  }
+}

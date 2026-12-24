@@ -56,6 +56,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import UnixStreamServer, ThreadingMixIn
 from urllib.parse import urlparse, parse_qs, urlsplit
 
+from panel_services import (
+    PanelAuthService, PanelConfigStore, PanelInstaller, PanelNasClient,
+    PanelServices, PanelTaskManager,
+)
+
 
 # 视频/音频驱动体检模块（同目录 hw_driver.py）。这里用 try 包住是刻意的：
 # 驱动模块缺失或导入失败时，面板必须照常启动——否则用户连「修驱动」的入口
@@ -148,7 +153,7 @@ else:
 # 起不来，也不能悄悄退回「跟随链接 chown」的老路径。
 #
 # 按文件路径加载而不是 import：单测里有按路径 exec panel.py 的写法（那个
-# 目录和 test/tv/unit 里的同名模块会打架），插 sys.path 会污染别的用例。
+# 目录和 tests/tv/unit 里的同名模块会打架），插 sys.path 会污染别的用例。
 def _load_safe_paths():
     import importlib.util as _ilu
     _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "safe_paths.py")
@@ -775,6 +780,16 @@ AUDIO_HELPER = "/usr/local/bin/fnos-desktop-audio-fix.sh"
 # /usr/local/bin——会话运行期不依赖应用目录，应用升级/卸载都不会弄断已登录的会话。
 # 会话入口 fnos-tv.desktop 由 ensure_tv_session() 现场写入 /usr/share/xsessions。
 TV_LAUNCHER = "/usr/local/bin/fnos-tv-launcher"
+# 启动器进程监督纯模块：放在同目录，启动器启动时导入
+TV_LAUNCHER_PROCESSES = "/usr/local/bin/fnos_tv_launcher_processes.py"
+# 启动器显示辅助模块：与启动器同目录显式导入
+TV_LAUNCHER_DISPLAY = "/usr/local/bin/fnos_tv_launcher_display.py"
+# 启动器音频辅助模块：与启动器同目录显式导入
+TV_LAUNCHER_AUDIO = "/usr/local/bin/fnos_tv_launcher_audio.py"
+# 启动器输入/遥控路由模块：与启动器同目录显式导入
+TV_LAUNCHER_INPUT = "/usr/local/bin/fnos_tv_launcher_input.py"
+# 启动器应用可用性与原生启动校验模块：与启动器同目录显式导入
+TV_LAUNCHER_APPS = "/usr/local/bin/fnos_tv_launcher_apps.py"
 # TV 素材（背景图 + 各入口图标）部署目录；启动器从这里读 bg.jpg / media.png 等
 TV_ASSETS_DIR = "/usr/local/share/fnos-tv/assets"
 # tv_apps.json 的只读镜像：@appconf 目录在某些机器上带 ACL，桌面用户读不到，
@@ -2624,6 +2639,11 @@ SHIP_MANIFEST = SHIP_STATE_DIR + "/ship_files.txt"
 SHIP_PATHS = [
     # /usr/local/bin 下的可执行与模块：会话运行期只认这里（升级会删掉 /var/apps 重来）
     TV_LAUNCHER,
+    TV_LAUNCHER_PROCESSES,
+    TV_LAUNCHER_DISPLAY,
+    TV_LAUNCHER_AUDIO,
+    TV_LAUNCHER_INPUT,
+    TV_LAUNCHER_APPS,
     "/usr/local/bin/tv_display.py",
     TV_SESSION,
     "/usr/local/bin/fnos-tv-openbox-rc.xml",
@@ -4459,6 +4479,7 @@ def root_status(max_age=30):
 
 def collect_status():
     conf = read_conf()
+    services = get_services()
     if PACKAGE_MODE:
         user = BUNDLE_USER
         try:
@@ -4509,13 +4530,13 @@ def collect_status():
             "locale_ok": True,
             "home_ok": True,
             "audio_state": _audio,
-            "install": get_state(),
+            "install": services.installer.state(),
             "deps": deps_summary(),
             "apt_issue": "",
-            "ops": get_ops(),
+            "ops": services.tasks.status("desktop"),
             "ops_monitor": read_public_snapshot(),
             "install_steps": read_install_steps(limit=20),
-            "hw": get_hw_state(),
+            "hw": services.tasks.status("hw"),
             "hw_last": (hw_driver.cached() if hw_driver is not None else None),
             "hw_available": hw_driver is not None,
             "log": tail_log(30),
@@ -4606,17 +4627,17 @@ def collect_status():
         # 要看到结果，缓存会把界面卡在旧设备上最多半分钟，用户以为按钮没生效。
         # audio_state 自己带 3 秒短缓存，成本可控。
         "audio_state": audio_state(conf["user"]),
-        "install": get_state(),
+        "install": services.installer.state(),
         # 依赖台账自检摘要：只做 which/exists/find_spec，不起子进程
         #（台账在 fntv_contracts.deps，明细用 `panel.py deps` 看）。
         "deps": deps_summary(),
         "apt_issue": tail_apt_issue(),
-        "ops": get_ops(),
+        "ops": services.tasks.status("desktop"),
         "ops_monitor": read_public_snapshot(),
         "install_steps": read_install_steps(limit=20),
         # 驱动体检结果很贵（子进程 + dpkg -V 约 1 秒），绝不放进这个每 2 秒
         # 轮询一次的接口；这里只回「上一次体检的缓存」和后台动作的状态。
-        "hw": get_hw_state(),
+        "hw": services.tasks.status("hw"),
         "hw_last": (hw_driver.cached() if hw_driver is not None else None),
         "hw_available": hw_driver is not None,
         "log": tail_log(30),
@@ -5391,6 +5412,69 @@ for _stem in ("panel_static", "panel_voice", "panel_install", "panel_audio",
 
 
 Handler.server_version = "fnos-desktop/" + _detect_version()
+
+
+# ---------------------------------------------------------------- 服务装配
+# composition root：具体实现只在这里构造一次，再显式交给 HTTP server。
+# 路由/Handler 通过 services 接口访问配置与认证，不再直接摸模块 globals。
+_SERVICES = None
+
+
+def build_services():
+    """按当前模块配置构造一套独立服务（测试可显式调用得到干净实例）。"""
+    config = PanelConfigStore(
+        read_fn=lambda: read_conf(),
+        write_fn=lambda values: write_conf(values),
+        redact_fn=lambda conf: redact_conf(conf),
+    )
+    auth = PanelAuthService(
+        config,
+        password_matches=lambda supplied, stored: panel_pwd_matches(supplied, stored),
+        stored_is_default=lambda stored: panel_pwd_stored_is_default(stored),
+        hash_password=lambda password: hash_panel_pwd(password),
+        norm_bool=lambda value, default="0": norm_bool(value, default),
+        default_user=DEFAULT_PANEL_USER,
+        default_pwd_hash=DEFAULT_PANEL_PWD_HASH,
+        token_store=TOKENS,
+        token_ttl=TOKEN_TTL,
+        clock=lambda: time.time(),
+        token_factory=lambda: secrets.token_urlsafe(32),
+        const_eq=lambda a, b: _const_eq(a, b),
+    )
+    tasks = PanelTaskManager(
+        starters={
+            "install": lambda: start_install_async(),
+            "desktop": lambda action: desktop_action_async(action),
+            "hw": lambda action: hw_action_async(action),
+        },
+        statuses={
+            "install": lambda: get_state(),
+            "desktop": lambda: get_ops(),
+            "hw": lambda: get_hw_state(),
+        },
+    )
+    installer = PanelInstaller(
+        start_fn=lambda: start_install_async(),
+        state_fn=lambda: get_state(),
+    )
+    nas = PanelNasClient(
+        config,
+        apply_album_creds=lambda conf: apply_album_creds(conf),
+        sync_media_config=lambda: _write_media_tv_user_config(force=True),
+        login_media=lambda server, username, password: media_tv_login(
+            server, username, password),
+        login_media_via_helper=lambda server, username, password: media_tv_login_via_helper(
+            server, username, password),
+    )
+    return PanelServices(config=config, auth=auth,
+                         tasks=tasks, installer=installer, nas=nas)
+
+
+def get_services():
+    global _SERVICES
+    if _SERVICES is None:
+        _SERVICES = build_services()
+    return _SERVICES
 
 
 if __name__ == "__main__":

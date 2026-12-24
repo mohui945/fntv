@@ -205,15 +205,19 @@ def test_audio_conf_is_shared_readable():
 
 
 def test_launcher_manual_wins_over_auto_rules():
+    audio_path = os.path.join(ROOT, "app", "server", "fnos_tv_launcher_audio.py")
     with open(LAUNCHER, encoding="utf-8") as fh:
-        src = fh.read()
-    assert "def _manual_sink_conf()" in src
-    assert "manual_ok = bool(manual) and manual in sinks" in src
+        launcher_src = fh.read()
+    with open(audio_path, encoding="utf-8") as fh:
+        audio_src = fh.read()
+    assert "from fnos_tv_launcher_audio import" in launcher_src
+    assert "def _manual_sink_conf()" in audio_src
+    assert "manual_ok = bool(manual) and manual in sinks" in audio_src
     # 手动必须在 3.5mm(jack_wins) 和「保持上次默认」之前生效，否则点了按钮
     # 插上 HDMI 还是会被抢走
-    i_manual = src.index("if manual_ok:")
-    i_jack = src.index("elif jack_wins:")
-    i_keep = src.index("and cur != last_manual")
+    i_manual = audio_src.index("if manual_ok:")
+    i_jack = audio_src.index("elif jack_wins:")
+    i_keep = audio_src.index("and cur != last_manual")
     assert i_manual < i_jack < i_keep
 
 

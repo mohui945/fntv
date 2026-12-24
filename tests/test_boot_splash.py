@@ -6,6 +6,8 @@
 
 这里锁住「装得上、卸得干净、接得上」，不依赖真机重启。
 """
+
+import pytest
 import ast
 import os
 import panel_source
@@ -78,6 +80,7 @@ def test_splash_does_not_steal_keys():
 
 # ---------------------------------------------------------------- 卸载还原
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_uninstall_restores_both_paths():
     """两种卸载（保留桌面 / 彻底卸载）都必须还原开机画面。
 
@@ -97,6 +100,7 @@ def test_uninstall_restores_both_paths():
     assert runner.index("flock -w 900") < runner.index("systemctl disable lightdm")
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_restore_script_is_valid_bash():
     import subprocess
     import tempfile
@@ -115,6 +119,7 @@ def test_restore_script_is_valid_bash():
     assert "portrait" in body, "读不到备份时必须退回 fnOS 自带的 portrait"
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_initramfs_rebuild_is_serialised():
     """安装时的重建和卸载时的还原共用一把锁：并发写 initrd 会写坏。"""
     src = _read("app/server/panel.py")

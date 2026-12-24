@@ -52,6 +52,21 @@ def _webconfig_path():
     return _P.os.path.join(_music_dir(), "webconfig.py")
 
 
+def _drop_new_top_packages(before_modules):
+    """摘掉本次加载 webconfig 新引入的顶层 core/ui/player 包。
+
+    webconfig 自己把音乐TV 目录插到 sys.path[0] 后 `from core import ...`；
+    影视TV 也有一份顶层 core。只摘 sys.path 不够——sys.modules 里的 core 会
+    留给后续任何按路径加载 media-tv 的代码，导致导入到错误的包。
+    """
+    for name in list(_P.sys.modules):
+        if name in before_modules:
+            continue
+        if name in ("core", "ui", "player") or name.startswith(
+                ("core.", "ui.", "player.")):
+            _P.sys.modules.pop(name, None)
+
+
 def music_web_available():
     """部署在位（webconfig.py + 设置页都在）才有设置页可言。"""
     d = _music_dir()
@@ -76,6 +91,7 @@ def _load_root():
         return None
     with _lock:
         if _mod is None:
+            before_modules = set(_P.sys.modules)
             spec = importlib.util.spec_from_file_location("fnmt_webconfig", path)
             mod = importlib.util.module_from_spec(spec)
             try:
@@ -83,13 +99,14 @@ def _load_root():
                 _mod = mod
                 _cfg = mod.config_mod.Config(None)
             finally:
-                # 摘掉 webconfig 插的路径，别让 panel 之后 import 的 `core`
-                # （影视TV 也有一份）撞到音乐TV 的包。
+                # 摘掉 webconfig 插的路径与它引入的顶层 core/ui 包，别让
+                # panel 之后 import 的 `core`（影视TV 也有一份）撞到音乐TV 的包。
                 try:
                     while _music_dir() in _P.sys.path:
                         _P.sys.path.remove(_music_dir())
                 except Exception:
                     pass
+                _drop_new_top_packages(before_modules)
     return _mod
 
 
@@ -174,6 +191,7 @@ def music_web_root_execute(op, payload, config_path):
     if not _P.os.path.isfile(path):
         return 503, {"ok": False,
                      "error": "音乐TV 未部署（/usr/local/bin/fnos-tv-music 缺失）"}
+    before_modules = set(_P.sys.modules)
     spec = importlib.util.spec_from_file_location("fnmt_webconfig_root", path)
     mod = importlib.util.module_from_spec(spec)
     try:
@@ -192,6 +210,7 @@ def music_web_root_execute(op, payload, config_path):
                 _P.sys.path.remove(_music_dir())
         except Exception:
             pass
+        _drop_new_top_packages(before_modules)
 
 
 def music_web_invoke(op, payload=None):

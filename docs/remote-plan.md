@@ -228,8 +228,8 @@ laomi 构建 APK → scp 到 kankan → adb install -r → adb screencap 回传�
 
 ### 5.4 服务端测试
 
-- `test/tv/test_remote_protocol.py`：命令解析、非法参数、超长 hold。
-- `test/tv/test_remote_auth.py`：token、错码限流、图标路径穿越。
+- `tests/tv/test_remote_protocol.py`：命令解析、非法参数、超长 hold。
+- `tests/tv/test_remote_auth.py`：token、错码限流、图标路径穿越。
 - 端到端沿用 Xvfb + openbox，启动器起来后发命令断言 `route_key` 结果。
 
 ---
@@ -989,7 +989,7 @@ fnOS 会话 7 天到期。以前到期之后遥控直接死，用户得自己发
 
 ### 验证
 
-- 单测从 6 个用例扩到 35 个（`test/tv/unit/test_voice_intent.py`），全过；
+- 单测从 6 个用例扩到 35 个（`tests/tv/unit/test_voice_intent.py`），全过；
 - 真机：`音量调到三十` 实测 35% → 30%，`声音大点` 回到 35%，
   `静音` 后 `pactl get-sink-mute` 为「是」；
 - `现在几点` 浮层显示 `00:45 / 12月02日 二`；

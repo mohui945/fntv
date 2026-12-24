@@ -8,6 +8,7 @@ loading failed。这里锁住三件事：
 3. mpv 运行时通过 IPC 改写 http-header-fields，而不是只改 Python 字典。
 """
 import ast
+import importlib.util
 import io
 import json
 import sys
@@ -21,10 +22,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MUSIC_DIR = ROOT / "app" / "native" / "music-tv"
-sys.path.insert(0, str(MUSIC_DIR))
 
-from core import api as api_mod
-from player.mpv import MpvAudio
+
+def _load_isolated(name, rel):
+    """按文件路径加载，不把 music-tv 的顶层 core/player 包写进 sys.modules。
+
+    music-tv 与 media-tv 都有顶层 core/ui 包；统一测试树后若在收集阶段把其中一个
+    塞进 sys.modules，另一个套件就会导入到错误的包。两个实现本身都不依赖包内
+    相对导入，直接按文件加载即可彻底隔离。
+    """
+    spec = importlib.util.spec_from_file_location(name, MUSIC_DIR / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+api_mod = _load_isolated("music_tv_api_under_test", "core/api.py")
+MpvAudio = _load_isolated("music_tv_mpv_under_test", "player/mpv.py").MpvAudio
 
 
 class _Resp:

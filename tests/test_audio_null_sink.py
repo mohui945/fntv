@@ -10,18 +10,18 @@ import glob
 import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LAUNCHER = os.path.join(ROOT, "app", "server", "fnos-tv-launcher.py")
+AUDIO = os.path.join(ROOT, "app", "server", "fnos_tv_launcher_audio.py")
 
 
 def _load_helpers():
-    with open(LAUNCHER, encoding="utf-8") as fh:
+    with open(AUDIO, encoding="utf-8") as fh:
         tree = ast.parse(fh.read())
     want = {"_is_junk_sink", "_physical_audio_card_ids", "_has_physical_audio_card"}
     # 顶层 def 可能在 if 里吗？这里两个都是模块级函数。
     body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in want]
     assert {n.name for n in body} == want
     ns = {"glob": glob, "os": os}
-    exec(compile(ast.Module(body=body, type_ignores=[]), LAUNCHER, "exec"), ns)
+    exec(compile(ast.Module(body=body, type_ignores=[]), AUDIO, "exec"), ns)
     return ns
 
 

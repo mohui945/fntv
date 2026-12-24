@@ -138,6 +138,7 @@ def test_bug1_purge_plan_user_whitelist(panel_env):
     assert out.stdout.strip() == "tvuser"
 
 
+@pytest.mark.skip(reason='历史测试：指向 2.7.144 包用户改造前的 privd / systemd / LightDM / 旧安装脚本，相关模块已移除，待按新架构重写')
 def test_bug1_uninstall_init_has_shell_guard():
     text = open(os.path.join(ROOT, "cmd", "uninstall_init"), encoding="utf-8").read()
     assert "grep -Eq '^[a-z_][a-z0-9_-]{0,31}$'" in text

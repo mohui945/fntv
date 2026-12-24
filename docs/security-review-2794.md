@@ -59,7 +59,7 @@
 
 ## 五、验证
 
-- `test/tv/unit` + `tests` 全量（python3.11）：**1182 passed / 15 failed**，与改动前基线**同一批失败**（均为本机环境引起的 fixture 问题：`basetemp` 属主校验、缺 PyQt6），无新增回归。
+- `tests/tv/unit` + `tests` 全量（python3.11）：**1182 passed / 15 failed**，与改动前基线**同一批失败**（均为本机环境引起的 fixture 问题：`basetemp` 属主校验、缺 PyQt6），无新增回归。
 - 新增 `tests/test_security_2794_fixes.py`（9 例）：预置 tmp 链接、shared 目录为链接、祖先不 chown、新建目录仍修、`atomic_write` 在 fd 上 chown 且先于 replace、口令策略、`/api/config` 拒绝 1 位口令、files 不再回退未验证 TLS、helper 日志不跟随链接。
 - 安装级验证（打包 → Web UI 手动安装 → 真机看 `/var/lib/fnos-tv/logs` 属主、本机口令、改密）**后续已完成**，见第 7 节（2.7.95/2.7.96，kankan）。
 

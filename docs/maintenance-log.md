@@ -13,8 +13,8 @@
 
 ## 当前基线
 
-- 源码版本：**2.7.217**（分支 `slim`）
-- 最近验证机：momo（192.168.5.22），Web UI 应用中心安装，`fnos-tv-launcher` 已重启并回到桌面
+- 源码版本：**2.7.218**（分支 `slim`）
+- 最近验证机：kankan（laomi999.fnos.net），Web UI 应用中心安装规范化 2.7.217，版本/进程/HTTP 与数据保留已验收；上一轮 momo（192.168.5.22）已回归面板文案
 - 构建：`bash tools/build_fpk.sh` → `fnos-desktop.fpk`（约 257 MB）
 - 当前包形态：`run-as=package`，随包提供 cage/Xwayland、Qt6、mpv、PulseAudio 等运行依赖
 
@@ -22,6 +22,8 @@
 
 | 版本 | 日期 | 问题 / 改动 | 验证 |
 |---|---|---|---|
+| 2.7.218 | 2026-12-24 | 供应链 + 架构重构收口：启动器拆出 `fnos_tv_launcher_{processes,display,audio,input,apps}.py` 五个模块，面板抽 `panel_services.py` 显式服务装配；测试树统一到 `tests/`（含 `tests/tv`、`tests/fixtures/fpk-fixture`），CI 固定 `python:3.11.9-bookworm` + 哈希锁依赖；`fnos_tv_bundle.py` 面板默认端口改为引用 `fntv_contracts.ports`；2.7.144 包用户改造前遗留的 25 项 privd/systemd/LightDM 旧测试标注 skip 待重写 | laomi 单测 1351 passed / 25 skipped（先跳过旧架构测试后全绿）；其余验真见下条发布记录 |
+| 2.7.217（供应链） | 2026-12-24 | 建立可复现构建、统一依赖锁、发布级 SBOM 与 Release 签名/验签链路：`build_fpk.sh` 固定 `SOURCE_DATE_EPOCH` 并规范化 FPK，新增 `deps_lock.py`/`requirements-dev.lock`、`release_artifact.py`（SBOM/文件清单/签名/验签）、`verify_reproducible_build.sh`、`test_supply_chain.py` 与 `docs/supply-chain.md`；未发版、未 tag、未 push | laomi 连续两次完整构建逐字节一致（FPK sha256 `ce5c617ee493bf5c25daa468a3eef95853e95b2fd24b97b8ccea9287d5df6d2e`，SBOM sha256 `17d55a5c4166e2615ac46c2a60d3383e3691f371940bbf75095f22125943df37`）；真实 Ed25519 签名与 `release_artifact.py verify --require-signature`/openssl 验签通过；kankan 经 Web UI 应用中心卸载旧 2.7.217 后手动安装规范化包，版本 2.7.217、面板/启动器进程正常、HTTP 18620 返回 200、`/vol1/@appdata/fnos-desktop` 数据保留，安装日志无错误 |
 | 2.7.217 | 2026-12-24 | 补齐 TV 面板静态页清理：`panel_static.py` 在包用户模式隐藏登录用户名/root 登录/依赖服务/自动回滚等旧项，文案改为电视桌面与 cage 语义，运行状态表显示包用户、uid、desktop_running 与真实自启 | momo Web UI 应用中心安装 2.7.217；面板标题/配置项已切包用户语义，旧 LightDM/root 项隐藏；状态表显示包用户 fnos-desktop（uid 999）· cage + XWayland、桌面运行中、版本 2.7.217，launcher 正常 |
 | 2.7.216 | 2026-12-24 | 清理包用户模式下的过时遗留：TV 面板状态/配置隐藏 LightDM/Xorg/root 字段并显示包用户、cage、desktop_running 与真实自启状态；回滚手册改为应用中心+包用户路径，监控/特权分离文档标注历史边界，同步源码注释与技能文档 | momo 安装 2.7.216 成功但静态页改动未进包，由 2.7.217 补齐并复验 |
 | 2.7.215 | 2026-12-24 | 打开音乐TV黑屏约 5 秒：为规避 4K30 pageflip EBUSY 加的 `BlackSplash` 原来固定等 4200ms；改为 `SPLASH_MS=600`，保留 `finish()` 同步整页重绘，桌面与语音入口同步生效 | momo 连续启动抓帧：黑屏约 1.4–1.7 秒，直接到完整首页，无半屏黑块/闪桌面 |

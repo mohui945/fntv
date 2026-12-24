@@ -142,12 +142,13 @@ class MediaRoutesMixin:
                     self._json({"ok": False,
                                 "error": "要填账号和密码（密码留空只能用已保存的那份）"}, 400)
                     return
-                token, base = _P.media_tv_login(server, username, password)
+                token, base = self.services.nas.login_media(server, username, password)
                 _P.write_media_tv_config({"server": base, "username": username,
                                        "password": password, "token": token})
                 got = _P.media_tv_public()
             else:
-                got = _P.media_tv_login_via_helper(server, username, password)
+                got = self.services.nas.login_media_via_helper(
+                    server, username, password)
         except Exception as exc:                       # noqa: BLE001
             self._json({"ok": False, "error": str(exc)}, 502)
             return

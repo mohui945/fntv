@@ -399,6 +399,22 @@ def ensure_tv_session():
         return False
     _P.shutil.copyfile(src, _P.TV_LAUNCHER)
     _P.os.chmod(_P.TV_LAUNCHER, 0o755)
+    # 启动器同目录导入的辅助模块：缺了启动器直接 import 失败，按启动器
+    # 同等级别必部署，不降级。
+    for mod_name, attr_name in (
+            ("fnos_tv_launcher_processes.py", "TV_LAUNCHER_PROCESSES"),
+            ("fnos_tv_launcher_display.py", "TV_LAUNCHER_DISPLAY"),
+            ("fnos_tv_launcher_audio.py", "TV_LAUNCHER_AUDIO"),
+            ("fnos_tv_launcher_input.py", "TV_LAUNCHER_INPUT"),
+            ("fnos_tv_launcher_apps.py", "TV_LAUNCHER_APPS")):
+        pm_src = _P.os.path.join(_P.APPDEST, "server", mod_name)
+        if not _P.os.path.exists(pm_src):
+            _P.log("TV 启动器辅助模块缺失：%s，无法部署" % pm_src)
+            return False
+        pm_dst = getattr(_P, attr_name)
+        _P.shutil.copyfile(pm_src, pm_dst)
+        _P.os.chmod(pm_dst, 0o644)
+        _P.log("TV 启动器辅助模块已部署：%s" % pm_dst)
     # Wayland 语音浮层小窗（真 ARGB 半透明圆角）：随包二进制铺到 /usr/local/bin
     ov_src = _P.os.path.join(_P.APPDEST, "bin", "fnos-voice-overlay")
     ov_dst = "/usr/local/bin/fnos-voice-overlay"
