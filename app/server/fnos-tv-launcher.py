@@ -7344,11 +7344,11 @@ class VoiceControlMixin:
 
     def _ctl_apply(self, req):
         """手机遥控控制口：按动作名分到对应业务域处理函数。"""
-        self._note_activity()
         t = str(req.get("t") or "")
         group = self._CTL_ACTION_GROUPS.get(t)
         if group is None:
             return {"ok": False, "error": "unknown_type", "t": t}
+        if group != "state": self._note_activity()  # 只读 state/pet_state/plugin_state 轮询不算操作，避免息屏被反复清零
         return getattr(self, "_ctl_actions_" + group)(req, t)
 
     def _ctl_actions_state(self, req, t):

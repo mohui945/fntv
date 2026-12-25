@@ -1,0 +1,263 @@
+{
+  "schema_version": 1,
+  "composition_roots": [
+    "app/server/panel.py",
+    "app/server/fnos-tv-launcher.py"
+  ],
+  "legacy_module_limit": 78,
+  "legacy_inventory_sha256": "84ca420b80eeb2e0e7fc340acb0a5ade998aa2d37ddf4fa94ecaa118cc9a4c29",
+  "legacy_modules": [
+    "app/lib/fntv_contracts/__init__.py",
+    "app/lib/fntv_contracts/api.py",
+    "app/lib/fntv_contracts/apps.py",
+    "app/lib/fntv_contracts/boot.py",
+    "app/lib/fntv_contracts/deps.py",
+    "app/lib/fntv_contracts/legacy_apt.py",
+    "app/lib/fntv_contracts/nav.py",
+    "app/lib/fntv_contracts/paths.py",
+    "app/lib/fntv_contracts/ports.py",
+    "app/lib/fntv_contracts/state.py",
+    "app/server/ai_bridge.py",
+    "app/server/album_client.py",
+    "app/server/cdp_cookies.py",
+    "app/server/edge_say.py",
+    "app/server/fnos-tv-launcher.py",
+    "app/server/fnos_login.py",
+    "app/server/fnos_tv_bundle.py",
+    "app/server/fnos_tv_launcher_apps.py",
+    "app/server/fnos_tv_launcher_audio.py",
+    "app/server/fnos_tv_launcher_display.py",
+    "app/server/fnos_tv_launcher_input.py",
+    "app/server/fnos_tv_launcher_processes.py",
+    "app/server/fnos_tv_music_lookup.py",
+    "app/server/fnos_tv_pet.py",
+    "app/server/fnos_tv_pet_rig.py",
+    "app/server/fnos_tv_plugin.py",
+    "app/server/fnos_tv_plugin_host.py",
+    "app/server/fnos_tv_svc.py",
+    "app/server/fnos_tv_tile.py",
+    "app/server/fnos_tv_voice_intent.py",
+    "app/server/fnos_tv_voice_registry.py",
+    "app/server/fntv_plugin.py",
+    "app/server/guangya_proxy.py",
+    "app/server/hw_driver.py",
+    "app/server/live_native.py",
+    "app/server/local_auth.py",
+    "app/server/migrate_legacy.py",
+    "app/server/music_voice.py",
+    "app/server/native_player.py",
+    "app/server/panel.py",
+    "app/server/panel_audio.py",
+    "app/server/panel_deps.py",
+    "app/server/panel_display.py",
+    "app/server/panel_install.py",
+    "app/server/panel_musicweb.py",
+    "app/server/panel_ops.py",
+    "app/server/panel_routes.py",
+    "app/server/panel_routes_ai.py",
+    "app/server/panel_routes_media.py",
+    "app/server/panel_routes_system.py",
+    "app/server/panel_routes_tv.py",
+    "app/server/panel_services.py",
+    "app/server/panel_static.py",
+    "app/server/panel_voice.py",
+    "app/server/pet_rig.py",
+    "app/server/safe_paths.py",
+    "app/server/search_bridge.py",
+    "app/server/tls_pin.py",
+    "app/server/tts_engine.py",
+    "app/server/tv_audio_devices.py",
+    "app/server/tv_audio_sources.py",
+    "app/server/tv_display.py",
+    "app/server/tv_home_grid.py",
+    "app/server/tv_plugin_register.py",
+    "app/server/tv_remote_agent.py",
+    "app/server/tv_remote_keys.py",
+    "app/server/tv_voice_register.py",
+    "app/server/tv_volume.py",
+    "app/server/tv_volume_osd.py",
+    "app/server/tvuser.py",
+    "app/server/vaapi_gpu.py",
+    "app/server/voice_ai.py",
+    "app/server/voice_asr_server.py",
+    "app/server/voice_call.py",
+    "app/server/voice_input.py",
+    "app/server/voice_route.py",
+    "app/server/voice_trigger.py",
+    "app/server/wake_word.py"
+  ],
+  "modules": {},
+  "legacy_dependencies": {
+    "app/lib/fntv_contracts/__init__.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/apps.py",
+      "app/lib/fntv_contracts/deps.py", "app/lib/fntv_contracts/nav.py",
+      "app/lib/fntv_contracts/paths.py", "app/lib/fntv_contracts/ports.py",
+      "app/lib/fntv_contracts/state.py"
+    ],
+    "app/lib/fntv_contracts/apps.py": ["app/lib/fntv_contracts/ports.py"],
+    "app/lib/fntv_contracts/nav.py": ["app/lib/fntv_contracts/ports.py"],
+    "app/server/ai_bridge.py": ["app/server/search_bridge.py"],
+    "app/server/album_client.py": [
+      "app/server/cdp_cookies.py", "app/server/tls_pin.py", "app/server/tvuser.py"
+    ],
+    "app/server/fnos-tv-launcher.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/apps.py",
+      "app/lib/fntv_contracts/nav.py", "app/lib/fntv_contracts/paths.py",
+      "app/lib/fntv_contracts/ports.py", "app/lib/fntv_contracts/state.py",
+      "app/server/cdp_cookies.py", "app/server/fnos_login.py",
+      "app/server/fnos_tv_launcher_apps.py", "app/server/fnos_tv_launcher_audio.py",
+      "app/server/fnos_tv_launcher_display.py", "app/server/fnos_tv_launcher_input.py",
+      "app/server/fnos_tv_launcher_processes.py", "app/server/fnos_tv_music_lookup.py",
+      "app/server/fnos_tv_pet.py", "app/server/fnos_tv_pet_rig.py",
+      "app/server/fnos_tv_plugin.py", "app/server/fnos_tv_plugin_host.py",
+      "app/server/fnos_tv_tile.py", "app/server/fnos_tv_voice_intent.py",
+      "app/server/fnos_tv_voice_registry.py", "app/server/local_auth.py",
+      "app/server/native_player.py", "app/server/tv_audio_devices.py",
+      "app/server/tv_home_grid.py", "app/server/tv_remote_keys.py",
+      "app/server/tv_volume.py", "app/server/tv_volume_osd.py",
+      "app/server/vaapi_gpu.py"
+    ],
+    "app/server/fnos_login.py": ["app/server/tls_pin.py"],
+    "app/server/fnos_tv_bundle.py": [
+      "app/lib/fntv_contracts/ports.py", "app/server/migrate_legacy.py",
+      "app/server/panel.py"
+    ],
+    "app/server/fnos_tv_launcher_apps.py": ["app/lib/fntv_contracts/apps.py"],
+    "app/server/fnos_tv_launcher_audio.py": [
+      "app/lib/fntv_contracts/state.py", "app/server/fnos_tv_launcher_processes.py"
+    ],
+    "app/server/fnos_tv_launcher_display.py": ["app/server/tv_display.py"],
+    "app/server/fnos_tv_pet_rig.py": ["app/server/pet_rig.py"],
+    "app/server/fnos_tv_plugin_host.py": ["app/server/fnos_tv_plugin.py"],
+    "app/server/fnos_tv_svc.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/paths.py",
+      "app/lib/fntv_contracts/ports.py"
+    ],
+    "app/server/fnos_tv_tile.py": ["app/server/fnos_tv_plugin.py"],
+    "app/server/guangya_proxy.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/paths.py",
+      "app/lib/fntv_contracts/ports.py", "app/server/local_auth.py"
+    ],
+    "app/server/live_native.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/paths.py",
+      "app/lib/fntv_contracts/ports.py", "app/server/fnos_tv_voice_intent.py",
+      "app/server/tv_volume.py", "app/server/tv_volume_osd.py",
+      "app/server/vaapi_gpu.py"
+    ],
+    "app/server/native_player.py": [
+      "app/server/cdp_cookies.py", "app/server/vaapi_gpu.py"
+    ],
+    "app/server/panel.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/apps.py",
+      "app/lib/fntv_contracts/legacy_apt.py", "app/lib/fntv_contracts/paths.py",
+      "app/lib/fntv_contracts/ports.py", "app/lib/fntv_contracts/state.py",
+      "app/server/ai_bridge.py", "app/server/fnos_tv_bundle.py",
+      "app/server/fnos_tv_plugin.py", "app/server/fnos_tv_voice_registry.py",
+      "app/server/hw_driver.py", "app/server/local_auth.py",
+      "app/server/panel_services.py", "app/server/tts_engine.py",
+      "app/server/tv_display.py", "app/server/tv_home_grid.py"
+    ],
+    "app/server/panel_deps.py": ["app/lib/fntv_contracts/deps.py"],
+    "app/server/panel_display.py": [
+      "app/server/fnos_tv_bundle.py", "app/server/vaapi_gpu.py"
+    ],
+    "app/server/panel_install.py": ["app/server/fnos_tv_bundle.py"],
+    "app/server/panel_routes.py": ["app/server/fnos_tv_bundle.py"],
+    "app/server/tv_display.py": ["app/lib/fntv_contracts/state.py"],
+    "app/server/tv_plugin_register.py": ["app/server/fnos_tv_plugin.py"],
+    "app/server/tv_remote_agent.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/paths.py",
+      "app/lib/fntv_contracts/ports.py"
+    ],
+    "app/server/tv_voice_register.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/paths.py",
+      "app/lib/fntv_contracts/ports.py", "app/server/local_auth.py"
+    ],
+    "app/server/voice_ai.py": [
+      "app/lib/fntv_contracts/api.py", "app/lib/fntv_contracts/paths.py",
+      "app/lib/fntv_contracts/ports.py", "app/server/local_auth.py"
+    ],
+    "app/server/voice_input.py": ["app/server/tv_audio_sources.py"],
+    "app/server/wake_word.py": [
+      "app/server/tv_audio_devices.py", "app/server/tv_audio_sources.py"
+    ]
+  },
+  "legacy_proxy_budget": {
+    "app/server/panel_audio.py": 119,
+    "app/server/panel_deps.py": 2,
+    "app/server/panel_display.py": 679,
+    "app/server/panel_install.py": 759,
+    "app/server/panel_musicweb.py": 18,
+    "app/server/panel_ops.py": 4,
+    "app/server/panel_routes.py": 337,
+    "app/server/panel_routes_ai.py": 54,
+    "app/server/panel_routes_media.py": 26,
+    "app/server/panel_routes_system.py": 24,
+    "app/server/panel_routes_tv.py": 78,
+    "app/server/panel_static.py": 8,
+    "app/server/panel_voice.py": 424
+  },
+  "legacy_dynamic_budget": {
+    "app/server/fnos-tv-launcher.py": 1,
+    "app/server/panel.py": 4,
+    "app/server/panel_deps.py": 1,
+    "app/server/panel_musicweb.py": 1,
+    "app/server/tts_engine.py": 1,
+    "app/server/wake_word.py": 1
+  },
+  "legacy_private_imports": [
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_apps.py", "name": "_native_argv"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_AUDIO_NULL_RESTART_AT"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_JACK_CACHE"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_JACK_IGNORE"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_LAST_PLAY_AT"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_LAST_PLAY_SINK"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_PROFILE_LOCK_UNTIL"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_SINK_REBUILD"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_analog_jack_plugged"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_analog_jack_state"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_analog_jack_switches"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_audio_playing_sink"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_best_sink_by_priority"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_eld_connected_cards"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_expected_sink"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_has_physical_audio_card"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_is_junk_sink"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_jack_user_wants_analog"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_manual_sink_conf"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_move_sink_inputs"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_pactl_ok"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_parse_cards"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_parse_sinks"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_physical_audio_card_ids"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_port_available"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_profile_target"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_rebuild_sink"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_recently_playing"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_should_restart_for_null_sink"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_sink_index_map"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_audio.py", "name": "_sink_missing"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_display.py", "name": "_cage_ctl_power"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_display.py", "name": "_xrandr_text"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_input.py", "name": "_field_nav_js"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_processes.py", "name": "_pids_with_arg"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_processes.py", "name": "_proc_children_map"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_processes.py", "name": "_proc_cmdline"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_processes.py", "name": "_tool"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_processes.py", "name": "_unit_active"},
+    {"file": "app/server/fnos-tv-launcher.py", "target": "app/server/fnos_tv_launcher_processes.py", "name": "_user_systemctl"},
+    {"file": "app/server/fnos_tv_launcher_audio.py", "target": "app/server/fnos_tv_launcher_processes.py", "name": "_tool"},
+    {"file": "app/server/panel_display.py", "target": "app/server/vaapi_gpu.py", "name": "_gpus"}
+  ],
+  "legacy_private_attributes": [
+    {"file": "app/server/ai_bridge.py", "target": "app/server/search_bridge.py", "name": "_guess_city"},
+    {"file": "app/server/panel.py", "target": "app/server/local_auth.py", "name": "_shared_gid"}
+  ],
+  "max_lines": {
+    "app/server/panel.py": 5481,
+    "app/server/fnos-tv-launcher.py": 11150
+  },
+  "legacy_cycles": [
+    ["app/server/fnos_tv_bundle.py", "app/server/panel.py"]
+  ]
+}

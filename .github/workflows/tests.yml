@@ -35,5 +35,8 @@ jobs:
       - name: Verify dependency lock
         run: python tools/deps_lock.py verify
 
+      - name: Check module architecture
+        run: python tools/check_architecture.py
+
       - name: Run unit tests in clean fnOS fixture
         run: bash tests/ci/run_unit_tests.sh

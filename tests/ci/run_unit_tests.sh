@@ -41,5 +41,8 @@ export QT_QPA_PLATFORM=offscreen
 export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu"
 
 cd "$ROOT"
+# 架构检查只依赖标准库，先阻断隐式全局依赖，再进入系统路径单元测试。
+echo "### 架构边界与存量防退化"
+"$PY" tools/check_architecture.py --root "$ROOT"
 # 统一测试树：tests/ 根目录 + tests/tv/unit；e2e 需要 Xvfb/openbox，不进 CI 单元集。
 exec "$PY" -m pytest tests --ignore=tests/tv/e2e -q --continue-on-collection-errors

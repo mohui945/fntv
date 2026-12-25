@@ -12,7 +12,7 @@
 | `tests/test_*.py` | 面板、契约、安全、依赖治理、插件等单元测试 |
 | `tests/tv/unit/` | 启动器/电视端/原生应用单元测试（离屏 + pytest） |
 | `tests/tv/e2e/` | 启动器端到端测试（Xvfb + openbox + 真实 X 按键） |
-| `tests/tv/l0/` | 启动器 L0 静态检查 |
+| `tests/tv/l0/` | 启动器 L0 静态检查（含一方模块架构门控） |
 | `tests/fixtures/fpk-fixture/` | 从文件管理器直装 FPK 的联调测试包夹具 |
 | `tests/run.sh` | 统一测试入口（l0 / unit / e2e / fuzz / all） |
 | `tests/ci/run_unit_tests.sh` | CI/干净容器单元测试入口（默认跳过 e2e） |
@@ -23,12 +23,17 @@
 
 | 层 | 目录 | 跑法 | 时间 | 能证明什么 |
 | --- | --- | --- | --- | --- |
-| L0 静态 | `tests/tv/l0/check_static.sh` | 纯 grep/编译 | <30s | 四套路由没有被加回来、版本号只有一个来源、清单 URL 白名单还在 |
+| L0 静态 | `tests/tv/l0/check_static.sh` | grep/编译 + AST 架构检查 | <30s | 路由/版本/URL 白名单未退化；新模块显式依赖，旧隐式耦合只减不增 |
 | L1 单元 | `tests/tv/unit/` | 离屏 + pytest | ~2s | 按键路由表逐格正确、键盘状态机边界、配置解析与网关探测 |
 | L2 端到端 | `tests/tv/e2e/` | Xvfb + openbox + xdotool | ~3min | 真实 X 按键 → Qt → Chromium 全链路：崩溃、焦点、键盘、滚动 |
 | L3 真机 | 人工 | 切 tv 会话 | ~10min | Windows/驱动/电视 HDMI 层：开机首帧、遥控器实际键值 |
 
 L0/L1 每次改代码都跑；L2 提交前跑；L3 发版前跑。
+
+架构门控单独运行：`python3 tools/check_architecture.py`。它扫描一方 Python AST，不导入业务模块、
+不需要 Qt 或 NAS。新模块必须在根目录 `architecture.json` 登记公共职责、显式依赖和隔离测试；
+`tests/tv/unit/test_architecture_gates.py` 用临时仓库验证未登记模块、组合根反向依赖、`_P`、
+私有接口、动态加载、依赖环及存量增长都会失败。完整规则见 `docs/architecture-gates-report.md`。
 
 ## 为什么 e2e 必须用 Xvfb + openbox + xdotool
 

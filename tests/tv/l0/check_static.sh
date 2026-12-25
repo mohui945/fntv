@@ -144,6 +144,13 @@ else
   bad "launcher 与 app/server/tv_inject.js 等 4 个注入文件不一致（或又内嵌了副本）"
 fi
 
+echo "== 9. 一方模块架构边界"
+if /usr/bin/python3 "$ROOT/tools/check_architecture.py" --root "$ROOT"; then
+  ok "新模块显式登记/注入，旧 _P、私有依赖和主文件行数只减不增"
+else
+  bad "架构门控失败（详见 architecture.json 与上方违规位置）"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
   printf '\033[32mL0 静态检查全部通过\033[0m\n'

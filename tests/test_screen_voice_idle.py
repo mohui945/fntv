@@ -40,3 +40,26 @@ def test_ctl_home_counts_as_activity():
     src = open(SRC, encoding="utf-8").read()
     fn = src.split("def _ctl_home_now(self):", 1)[1].split("\n    def ", 1)[0]
     assert 'self._screen_wake("回首页")' in fn
+
+
+def test_ctl_readonly_state_poll_does_not_reset_activity():
+    """遥控 App / 面板 ping 轮询 state 不算用户操作：否则会自己亮屏且不再息屏。"""
+    class Dummy:
+        _CTL_ACTION_GROUPS = L.VoiceControlMixin._CTL_ACTION_GROUPS
+        notes = 0
+        def _note_activity(self):
+            self.notes += 1
+        def _ctl_actions_state(self, req, t):
+            return {"ok": True, "page": "home"}
+        def _ctl_actions_ui(self, req, t):
+            return {"ok": True, "t": t}
+
+    d = Dummy()
+    assert L.VoiceControlMixin._ctl_apply(d, {"t": "state"})["ok"] is True
+    assert L.VoiceControlMixin._ctl_apply(d, {"t": "pet_state", "state": "sit"})["ok"] is True
+    assert L.VoiceControlMixin._ctl_apply(d, {"t": "plugin_state"})["ok"] is True
+    assert d.notes == 0
+    assert L.VoiceControlMixin._ctl_apply(d, {"t": "bogus"})["ok"] is False
+    assert d.notes == 0
+    assert L.VoiceControlMixin._ctl_apply(d, {"t": "home"})["ok"] is True
+    assert d.notes == 1

@@ -7,7 +7,7 @@
 
 本项目以 fnOS 应用包（`.fpk`）形式发布，安装后出现在飞牛桌面的应用列表里。
 
-> **版本**：最新 **v0.0.18**（2026-12-24），对应桌面本体内部版本 **2.7.218**（应用显示名「老米TV桌面」，技术包名 `fnos-desktop` 不变）。
+> **版本**：最新 **v0.0.19**（2026-12-25），对应桌面本体内部版本 **2.7.220**（应用显示名「老米TV桌面」，技术包名 `fnos-desktop` 不变）。
 > 仓库里的源码沿用内部版本号，两者是「发布线」与「开发线」的关系：对外发布按 0.0.x 起算，内部迭代照旧 2.x。
 
 ## 功能
@@ -22,6 +22,15 @@
 - **只装一个桌面**：应用包只提供 TV 电视桌面，以 `run-as=package` 包用户（`fnos-desktop`）运行 cage + XWayland + Qt6 WebEngine；不依赖宿主的 Xorg / lightdm / openbox / systemd 服务，也不装输入法、系统浏览器、VNC。运行时依赖随包提供，清单、基线版本与自检方式见 `docs/dependencies.md`（`panel.py deps` 可一键检查）。
 
 ## 更新日志
+
+### v0.0.19（2026-12-25）对比 v0.0.18
+
+本体从 2.7.218 升到 2.7.220（合并 2.7.219 修复）。主线是修掉「屏幕自己亮起且不再息屏」，并把一方模块架构边界纳入自动化门控。
+
+- **息屏轮询修复**：手机遥控 App、面板 `/api/remote/ping` 和健康探活会反复查询 `state` / `pet_state` / `plugin_state`；此前 `_ctl_apply` 对所有控制请求都调用 `_note_activity()`，只读轮询不断把 `ui_idle` 清零，屏幕刚息屏就被下一拍 `_screen_idle_tick` 点亮，持续轮询又永远到不了息屏阈值。现在只有非 `state` 组的实际操作才记活动，只读查询不计入；新增 `tests/test_screen_voice_idle.py` 回归用例。
+- **一方模块架构门控**：新增根目录 `architecture.json`（一方模块清单、层级、显式依赖、隔离测试与存量基线）与标准库 AST 检查器 `tools/check_architecture.py`；新模块必须登记，禁止组合根反依赖、`_P` 全局服务定位、复用私有接口与新增依赖环，旧依赖 / `_P` / 动态加载 / 主文件行数只减不增。已接入 L0 静态检查、`tests/ci/run_unit_tests.sh` 与 GitHub Actions；设计见 `docs/architecture-gates-report.md`，说明见 `tests/README.md`。启动器加入息屏修复后仍保持 11150 行不增长。
+- **测试与构建**：laomi 单测 1381 passed / 25 skipped，L0 与依赖锁校验通过；`tools/release_check.sh` 可复现构建、SBOM、Ed25519 签名与独立 `openssl pkeyutl -verify` 通过；kankan Web UI 应用中心手动安装 2.7.220，版本 / 进程 / 应用清单与面板 HTTP 200 复核正常。
+- **配套附件**：红果短剧 TV 1.4.14、夸克网盘 1.13.32、光鸭云盘 TV 2.9.7 与 v0.0.18 相同，本版重新挂到 v0.0.19 方便一处下载。
 
 ### v0.0.18（2026-12-24）对比 v0.0.17
 
@@ -520,8 +529,8 @@ AI 助手按次花钱、装机链路不再假成功」。
 ## 安装
 
 图形界面：飞牛桌面 → 应用中心 → 设置 → 手动安装应用 → 选择
-[fnos-tv-desktop_2.7.218_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/fnos-tv-desktop_2.7.218_x86.fpk)
-（在 [Releases](https://github.com/mohui945/fntv/releases/tag/v0.0.18) 下载；也可用 `tools/build_fpk.sh` 自行构建）。
+[fnos-tv-desktop_2.7.220_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/fnos-tv-desktop_2.7.220_x86.fpk)
+（在 [Releases](https://github.com/mohui945/fntv/releases/tag/v0.0.19) 下载；也可用 `tools/build_fpk.sh` 自行构建）。
 
 命令行（向导字段必须用 `-e` 传入）：
 
@@ -543,6 +552,7 @@ app/vendor/           随包运行时依赖（cage/Xwayland、ffmpeg、Python �
 app/bin/              随包可执行入口（语音浮层等）
 server/               应用包配置与权限声明（config/privilege、udev 模板等）
 app/lib/fntv_contracts/ 公共契约（端口、路由权限表、包用户路径与依赖契约）
+architecture.json      一方模块清单、显式依赖和存量防退化基线
 app/www/              相册 / 文件管理 / TV 网页资源
 app/ui/               桌面图标与入口配置
 plugins/              插件示例与内置插件素材
@@ -586,11 +596,16 @@ FNOS_TV_HOST=192.168.1.20 FNOS_TV_USER=tvuser tools/tv_deploy.sh
 所有测试统一放在 `tests/`（详见 `tests/README.md`）：
 
 ```bash
+python3 tools/check_architecture.py  # 一方模块架构边界与存量防退化
 ./tests/run.sh unit       # L1 单元测试：tests/ 根目录 + tests/tv/unit（自动跳过 e2e）
-./tests/run.sh l0         # L0 启动器静态检查
+./tests/run.sh l0         # L0 启动器静态检查（含架构门控）
 ./tests/run.sh e2e        # L2 端到端（Xvfb + openbox + 真实 X 按键）
 ./tests/run.sh all        # L0 + L1 + L2
 ```
+
+新增生产模块必须先在 `architecture.json` 登记层级、显式本地依赖和隔离测试；不得导入 panel/launcher、
+使用 `_P`/模块全局服务定位器或复用私有接口。旧模块的 `_P`、依赖边、动态加载与主文件行数只能减少
+不能增加。模块契约和迁移方法见 [docs/architecture-gates-report.md](docs/architecture-gates-report.md)。
 
 CI/干净容器里跑单元测试（自动铺假 `/var/apps` 与 `TRIM_*` 目录）：
 
@@ -639,20 +654,20 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 ## 下载安装包
 
 所有公开安装包都挂在 [Releases](https://github.com/mohui945/fntv/releases) 的附件里：
-最新公开版 [v0.0.18](https://github.com/mohui945/fntv/releases/tag/v0.0.18)（老米TV桌面 2.7.218，可复现构建 + 发布级 SBOM + Ed25519 Release 签名；配套红果短剧TV 1.4.14、夸克网盘 1.13.32、光鸭云盘 TV 2.9.7 同在本版；音乐TV 已并入本体随桌面分发，不再单独发包）。
+最新公开版 [v0.0.19](https://github.com/mohui945/fntv/releases/tag/v0.0.19)（老米TV桌面 2.7.220，修复只读状态轮询导致的自动亮屏/不再息屏 + 一方模块架构门控；可复现构建 + 发布级 SBOM + Ed25519 Release 签名；配套红果短剧TV 1.4.14、夸克网盘 1.13.32、光鸭云盘 TV 2.9.7 同在本版；音乐TV 已并入本体随桌面分发，不再单独发包）。
 仓库本身只放源码，不提交二进制（避免仓库随每次发版无限膨胀）。
 
-> 请只下最新公开 Release。旧版（v0.0.2 2.5.49 / v0.0.3 2.7.17 / v0.0.4 2.7.45 / v0.0.5 2.7.49 / v0.0.6 2.7.75 / v0.0.8 2.7.92 / v0.0.10 2.7.94 / v0.0.11 2.7.105 / v0.0.16 2.7.137 / v0.0.17 2.7.217）
-> 还挂在旧 Release 里，装旧包会遇到已经修掉的入口、连接、语音点歌等问题；桌面本体直接用 v0.0.18。
-> 2.7.106+ 起音乐TV 已并入桌面本体、18631 设置服务退役，不再提供独立音乐TV 包；2.7.137 起应用显示名改为「老米TV桌面」，包名 `fnos-desktop` 不变；2.7.144 起改为应用包用户运行并随包提供运行依赖（约 257 MB）；2.7.218 起发布包附带 SBOM、文件清单与 Ed25519 分离签名（`.sig`），可用 `python3 tools/release_artifact.py verify --fpk <包> --require-signature` 离线验签。
+> 请只下最新公开 Release。旧版（v0.0.2 2.5.49 / v0.0.3 2.7.17 / v0.0.4 2.7.45 / v0.0.5 2.7.49 / v0.0.6 2.7.75 / v0.0.8 2.7.92 / v0.0.10 2.7.94 / v0.0.11 2.7.105 / v0.0.16 2.7.137 / v0.0.17 2.7.217 / v0.0.18 2.7.218）
+> 还挂在旧 Release 里，装旧包会遇到已经修掉的入口、连接、语音点歌等问题；桌面本体直接用 v0.0.19。
+> 2.7.106+ 起音乐TV 已并入桌面本体、18631 设置服务退役，不再提供独立音乐TV 包；2.7.137 起应用显示名改为「老米TV桌面」，包名 `fnos-desktop` 不变；2.7.144 起改为应用包用户运行并随包提供运行依赖（约 257 MB）；2.7.218 起发布包附带 SBOM、文件清单与 Ed25519 分离签名（`.sig`），可用 `python3 tools/release_artifact.py verify --fpk <包> --require-signature` 离线验签；2.7.220 起模块架构边界纳入 L0/CI 门控。
 
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [fnos-tv-desktop_2.7.218_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/fnos-tv-desktop_2.7.218_x86.fpk) | 老米TV桌面（本体） | 2.7.218 | 电视桌面 + 面板 + 内置入口；应用包用户运行、依赖随包（约 231 MB）；可复现构建、发布级 SBOM、Ed25519 Release 签名；启动器/面板模块化拆分 |
+| [fnos-tv-desktop_2.7.220_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/fnos-tv-desktop_2.7.220_x86.fpk) | 老米TV桌面（本体） | 2.7.220 | 电视桌面 + 面板 + 内置入口；应用包用户运行、依赖随包（约 231 MB）；修复状态轮询导致的自动亮屏/不再息屏；一方模块架构门控；可复现构建、发布级 SBOM、Ed25519 Release 签名 |
 | [fn-music-tv_1.1.21_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fn-music-tv_1.1.21_x86.fpk) | 音乐TV（公开版独立包） | 1.1.21 | 音乐播放，对接 fnOS 音乐库；2.7.106+ 已并入桌面本体，仅留作旧版参考 |
-| [fn-hongguo-tv_1.4.14_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/fn-hongguo-tv_1.4.14_x86.fpk) | 红果短剧 TV | 1.4.14 | 短剧浏览与播放，随包 mpv/FFmpeg 支持 VVC（bytevc2）硬解播放；已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
-| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
-| [guangyapan-tv_2.9.7_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.18/guangyapan-tv_2.9.7_x86.fpk) | 光鸭云盘 TV | 2.9.7 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
+| [fn-hongguo-tv_1.4.14_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/fn-hongguo-tv_1.4.14_x86.fpk) | 红果短剧 TV | 1.4.14 | 短剧浏览与播放，随包 mpv/FFmpeg 支持 VVC（bytevc2）硬解播放；已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
+| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
+| [guangyapan-tv_2.9.7_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/guangyapan-tv_2.9.7_x86.fpk) | 光鸭云盘 TV | 2.9.7 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | [fnos-tv-remote_0.3-m12_debug.apk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fnos-tv-remote_0.3-m12_debug.apk) | 安卓遥控器 | 0.3-m12 | 手机当遥控器（debug 签名，安装时需允许未知来源） |
 
 安装方式同上：应用中心「手动安装应用」选对应的 `.fpk`。这些配套应用都依赖本仓库的 TV 桌面提供磁贴与焦点/返回约定，

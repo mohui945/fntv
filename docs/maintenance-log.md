@@ -13,15 +13,18 @@
 
 ## 当前基线
 
-- 源码版本：**2.7.218**（分支 `slim`）
-- 最近验证机：kankan（laomi999.fnos.net），Web UI 应用中心安装规范化 2.7.217，版本/进程/HTTP 与数据保留已验收；上一轮 momo（192.168.5.22）已回归面板文案
-- 构建：`bash tools/build_fpk.sh` → `fnos-desktop.fpk`（约 257 MB）
+- 源码版本：**2.7.220**（分支 `slim`）
+- 最近验证机：kankan（laomi999.fnos.net），本轮 2.7.220 发布门禁构建与真机安装验证结果见 v0.0.19 Release；上一轮 momo 应用中心安装 2.7.219 并完成息屏轮询回归
+- 构建：`bash tools/build_fpk.sh` → `fnos-desktop.fpk`（约 231 MB）
 - 当前包形态：`run-as=package`，随包提供 cage/Xwayland、Qt6、mpv、PulseAudio 等运行依赖
 
 ## 维护记录
 
 | 版本 | 日期 | 问题 / 改动 | 验证 |
 |---|---|---|---|
+| 2.7.220 | 2026-12-25 | 发布 v0.0.19：合并 2.7.219 息屏轮询修复（`_ctl_apply` 只对非 state 组记活动，且保持启动器 11150 行不增）与一方模块架构门控（`architecture.json`、`tools/check_architecture.py`、`test_architecture_gates.py`，接入 L0/CI/GitHub Actions、tests/README 与 README 说明）；deps.lock 版本号同步 | laomi 架构门控 78 模块 0 违规、单测 1381 passed / 25 skipped；门禁打包/验签与 kankan 真机安装见 v0.0.19 Release |
+| 2.7.219 | 2026-12-25 | 修复屏幕「自己亮屏且不再息屏」：手机遥控/面板 `/api/remote/ping` 轮询只读 `state` 时此前也调用 `_note_activity()`，把 `ui_idle` 归零，下一拍 `_screen_idle_tick` 误判有人在用而 `_screen_apply(False)` 点亮屏幕，持续轮询又永远到不了息屏阈值；现在只有实际操作（voice/media/ui）才记活动，只读 state 查询不计入 | momo 应用中心安装 2.7.219；临时 20s 阈值下息屏后连续 4 次 `/api/remote/ping` 仍保持 dpms=Off、ui_idle 正常递增；随后发真实 `home` 操作可正常唤醒，静置 20s 再次自动息屏；已恢复 600s |
+| 2.7.218（架构门控） | 2026-12-24 | 先出 `docs/architecture-gates-report.md`，再落地 `architecture.json` + 标准库 AST 检查器：新模块必须登记层级/显式依赖/`__all__`/隔离测试，禁止组合根反依赖、`_P`、全局服务定位、私有接口与新依赖环；旧依赖、`_P`、私有接口、动态加载、主文件行数和 legacy 清单只减不增；接入 L0、CI 与 GitHub Actions | laomi/kankan 均 29 项正反例通过、78 模块零违规、L0 通过；laomi 全量 1378 passed/25 skipped/1 failed（runtime-dir 单测待修）；FPK 重建成功，kankan 现有 2.7.218 进程、HTTP=200、数据保留复核通过；未升版、未发版 |
 | 2.7.218 | 2026-12-24 | 供应链 + 架构重构收口：启动器拆出 `fnos_tv_launcher_{processes,display,audio,input,apps}.py` 五个模块，面板抽 `panel_services.py` 显式服务装配；测试树统一到 `tests/`（含 `tests/tv`、`tests/fixtures/fpk-fixture`），CI 固定 `python:3.11.9-bookworm` + 哈希锁依赖；`fnos_tv_bundle.py` 面板默认端口改为引用 `fntv_contracts.ports`；2.7.144 包用户改造前遗留的 25 项 privd/systemd/LightDM 旧测试标注 skip 待重写 | laomi 单测 1351 passed / 25 skipped（先跳过旧架构测试后全绿）；其余验真见下条发布记录 |
 | 2.7.217（供应链） | 2026-12-24 | 建立可复现构建、统一依赖锁、发布级 SBOM 与 Release 签名/验签链路：`build_fpk.sh` 固定 `SOURCE_DATE_EPOCH` 并规范化 FPK，新增 `deps_lock.py`/`requirements-dev.lock`、`release_artifact.py`（SBOM/文件清单/签名/验签）、`verify_reproducible_build.sh`、`test_supply_chain.py` 与 `docs/supply-chain.md`；未发版、未 tag、未 push | laomi 连续两次完整构建逐字节一致（FPK sha256 `ce5c617ee493bf5c25daa468a3eef95853e95b2fd24b97b8ccea9287d5df6d2e`，SBOM sha256 `17d55a5c4166e2615ac46c2a60d3383e3691f371940bbf75095f22125943df37`）；真实 Ed25519 签名与 `release_artifact.py verify --require-signature`/openssl 验签通过；kankan 经 Web UI 应用中心卸载旧 2.7.217 后手动安装规范化包，版本 2.7.217、面板/启动器进程正常、HTTP 18620 返回 200、`/vol1/@appdata/fnos-desktop` 数据保留，安装日志无错误 |
 | 2.7.217 | 2026-12-24 | 补齐 TV 面板静态页清理：`panel_static.py` 在包用户模式隐藏登录用户名/root 登录/依赖服务/自动回滚等旧项，文案改为电视桌面与 cage 语义，运行状态表显示包用户、uid、desktop_running 与真实自启 | momo Web UI 应用中心安装 2.7.217；面板标题/配置项已切包用户语义，旧 LightDM/root 项隐藏；状态表显示包用户 fnos-desktop（uid 999）· cage + XWayland、桌面运行中、版本 2.7.217，launcher 正常 |
