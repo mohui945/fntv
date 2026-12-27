@@ -137,7 +137,7 @@ def test_pcspkr_is_not_an_audio_output(tvmod):
     于是 ensure_audio 的「保持上次选择」把它当成用户选择，HDMI 一声都不出。"""
     assert tvmod._is_junk_sink("alsa_output.platform-pcspkr.mono-fallback")
     assert not tvmod._is_junk_sink("alsa_output.pci-0000_00_0e.0.hdmi-stereo")
-    assert not tvmod._is_junk_sink("alsa_output.platform-snd_aloop.0.analog-stereo")
+    assert tvmod._is_junk_sink("alsa_output.platform-snd_aloop.0.analog-stereo")
 
 
 def test_ensure_audio_switches_away_from_pcspkr(monkeypatch, tvmod):

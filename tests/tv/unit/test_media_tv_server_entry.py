@@ -96,13 +96,26 @@ def test_empty_config_gets_gateway(tmp_path, monkeypatch):
 
 def test_legacy_8005_is_upgraded_to_gateway(tmp_path, monkeypatch):
     mod = panelmod()
-    # 旧配置带账号/token；强制升级只改 server，凭据一致时 token 保留。
+    # 旧配置带账号/token；升级只改 server，保留应用自己的账号与 token，
+    # 即使面板相册账号不同也不覆盖。
     data = _run_write(mod, monkeypatch, tmp_path,
                       {"server": "http://127.0.0.1:8005", "username": "u",
                        "password": "p", "token": "tk"},
-                      {"nas_user": "u", "nas_pass": "p"})
+                      {"nas_user": "album_user", "nas_pass": "album_pass"})
     assert data["server"] == "http://127.0.0.1:5666"
+    assert data["username"] == "u"
+    assert data["password"] == "p"
     assert data["token"] == "tk"
+
+
+def test_album_credentials_do_not_populate_media_account(tmp_path, monkeypatch):
+    """相册账号只写相册，不能串写影视TV 的账号/密码/token（2.7.270）。"""
+    mod = panelmod()
+    data = _run_write(mod, monkeypatch, tmp_path, None,
+                      {"nas_user": "album_user", "nas_pass": "album_pass"})
+    assert data["username"] == ""
+    assert data["password"] == ""
+    assert data["token"] == ""
 
 
 def test_user_set_remote_server_is_kept(tmp_path, monkeypatch):

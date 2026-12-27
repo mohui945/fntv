@@ -6,7 +6,7 @@
 ## 许可证范围（重要）
 
 - 仓库根目录 `LICENSE` 的 MIT 许可证**只覆盖本项目原创源码与资源**（`app/` 中除
-  `vendor/`、`vendor-licenses/`、`server/voice-assets/` 之外的项目代码、`tools/`、
+  `vendor/`、`vendor-licenses/`、`server/voice-assets/`、`native/ai-character-engine/` 之外的项目代码、`tools/`、
   `cmd/`、`plugins/` 等），**不覆盖随包第三方组件**，也不表示整个 FPK 都是 MIT。
 - 随包第三方二进制与数据（Qt6 / QtWebEngine / PyQt6 / Chromium、mpv、FFmpeg、
   PulseAudio、cage、Xwayland、bubblewrap、ALSA、X11 工具、espeak-ng 等）仍受
@@ -27,7 +27,7 @@
 ## 固定构建基线
 
 - 宿主系统：debian 12（bookworm）/amd64，glibc 2.36，CPython 3.11
-- 随包 Debian 组件共 323 个二进制包，版本与版权文本 sha256 全部锁定在基线中；
+- 随包 Debian 组件共 317 个二进制包，版本与版权文本 sha256 全部锁定在基线中；
   构建时任一版本、文件哈希或许可证文本不一致即失败。
 - 离线 .deb 来源（不取宿主同名二进制）：
   - `ffmpeg` 7:5.1.9-0+deb12u1（amd64），sha256 `2ba8ead87657c123ce6de2de5ecdbc1fb4ead9a4b317b85b8ec41e16c890fe01`
@@ -73,7 +73,6 @@
 | espeak-ng（语音兜底） | 1.51+dfsg-10+deb12u2 | GPL-3.0-or-later | https://sources.debian.org/src/espeak-ng/1.51+dfsg-10+deb12u2/ |  |
 | espeak-ng-data | 1.51+dfsg-10+deb12u2 | GPL-3.0-or-later | https://sources.debian.org/src/espeak-ng/1.51+dfsg-10+deb12u2/ |  |
 | libespeak-ng1 | 1.51+dfsg-10+deb12u2 | GPL-3.0-or-later | https://sources.debian.org/src/espeak-ng/1.51+dfsg-10+deb12u2/ |  |
-| libva（fnOS mediasrv 2.25.0 副本） | 2.25.0 | MIT | https://github.com/intel/libva/tree/2.25.0 | 取自 fnOS trim 1.2.1202 的 /usr/trim/lib/mediasrv/lib/libva.so.2.2500.0（Intel libva 2.25.0，MIT/Expat）；固定用于匹配 iHD 驱动的 1_20/1_25 入口点，源码对应上游 intel/libva 2.25.0 系列 |
 
 ## 全部随包 Debian 组件
 
@@ -128,7 +127,6 @@
 | `libdc1394-25` | 2.2.6-4 | libdc1394 2.2.6-4 | LGPL-2.0-or-later | `app/vendor-licenses/debian/libdc1394-25.txt` |
 | `libdecor-0-0` | 0.1.1-2 | libdecor-0 0.1.1-2 | MIT | `app/vendor-licenses/debian/libdecor-0-0.txt` |
 | `libdouble-conversion3` | 3.2.1-1 | double-conversion 3.2.1-1 | BSD-3-Clause | `app/vendor-licenses/debian/libdouble-conversion3.txt` |
-| `libdrm2` | 2.4.134-3 | libdrm 2.4.134-3 | MIT | `app/vendor-licenses/debian/libdrm2.txt` |
 | `libdvdnav4` | 6.1.1-1 | libdvdnav 6.1.1-1 | GPL-2.0-or-later | `app/vendor-licenses/debian/libdvdnav4.txt` |
 | `libdvdread8` | 6.1.3-1 | libdvdread 6.1.3-1 | GPL-2.0-or-later | `app/vendor-licenses/debian/libdvdread8.txt` |
 | `libdw1` | 0.188-2.1 | elfutils 0.188-2.1 | GPL-3.0-or-later | `app/vendor-licenses/debian/libdw1.txt` |
@@ -147,7 +145,6 @@
 | `libfontenc1` | 1:1.1.4-1 | libfontenc 1:1.1.4-1 | MIT | `app/vendor-licenses/debian/libfontenc1.txt` |
 | `libfreetype6` | 2.12.1+dfsg-5+deb12u4 | freetype 2.12.1+dfsg-5+deb12u4 | FTL | `app/vendor-licenses/debian/libfreetype6.txt` |
 | `libfribidi0` | 1.0.8-2.1 | fribidi 1.0.8-2.1 | LGPL-2.1-or-later | `app/vendor-licenses/debian/libfribidi0.txt` |
-| `libgbm1` | 26.3.1-1~bpo12u1 | mesa 26.3.1-1~bpo12u1 | MIT | `app/vendor-licenses/debian/libgbm1.txt` |
 | `libgcc-s1` | 12.2.0-14+deb12u1 | gcc-12 12.2.0-14+deb12u1 | GPL-3.0-or-later WITH GCC-exception-3.1 | `app/vendor-licenses/debian/libgcc-s1.txt` |
 | `libgcrypt20` | 1.10.1-3 | libgcrypt20 1.10.1-3 | LGPL-2.1-or-later | `app/vendor-licenses/debian/libgcrypt20.txt` |
 | `libgdk-pixbuf-2.0-0` | 2.42.10+dfsg-1+deb12u4 | gdk-pixbuf 2.42.10+dfsg-1+deb12u4 | LGPL-2.0-or-later AND LGPL-2.1-or-later AND CC0-1.0 | `app/vendor-licenses/debian/libgdk-pixbuf-2.0-0.txt` |
@@ -307,10 +304,6 @@
 | `libunwind8` | 1.6.2-3 | libunwind 1.6.2-3 | MIT | `app/vendor-licenses/debian/libunwind8.txt` |
 | `libusb-1.0-0` | 2:1.0.26-1 | libusb-1.0 2:1.0.26-1 | LGPL-2.1-or-later | `app/vendor-licenses/debian/libusb-1.0-0.txt` |
 | `libuuid1` | 2.38.1-5+deb12u4 | util-linux 2.38.1-5+deb12u4 | GPL-2.0-or-later | `app/vendor-licenses/debian/libuuid1.txt` |
-| `libva-drm2` | 2.17.0-1 | libva 2.17.0-1 | MIT | `app/vendor-licenses/debian/libva-drm2.txt` |
-| `libva-wayland2` | 2.17.0-1 | libva 2.17.0-1 | MIT | `app/vendor-licenses/debian/libva-wayland2.txt` |
-| `libva-x11-2` | 2.17.0-1 | libva 2.17.0-1 | MIT | `app/vendor-licenses/debian/libva-x11-2.txt` |
-| `libva2` | 2.17.0-1 | libva 2.17.0-1 | MIT | `app/vendor-licenses/debian/libva2.txt` |
 | `libvdpau1` | 1.5-2 | libvdpau 1.5-2 | MIT | `app/vendor-licenses/debian/libvdpau1.txt` |
 | `libvidstab1.1` | 1.1.0-2+b1 | libvidstab 1.1.0-2 | GPL-2.0-or-later | `app/vendor-licenses/debian/libvidstab1.1.txt` |
 | `libvorbis0a` | 1.3.7-1 | libvorbis 1.3.7-1 | BSD-3-Clause | `app/vendor-licenses/debian/libvorbis0a.txt` |
@@ -403,11 +396,14 @@
 | `xwayland` | 2:22.1.9-1 | xwayland 2:22.1.9-1 | MIT | `app/vendor-licenses/debian/xwayland.txt` |
 | `zlib1g` | 1:1.2.13.dfsg-1+deb12u1 | zlib 1:1.2.13.dfsg-1+deb12u1 | Zlib | `app/vendor-licenses/debian/zlib1g.txt` |
 
+## 随包开源 Python 组件
+
+- **AI Character Engine（ai-character-engine）**：版本 1.6.0；许可证 Apache-2.0；源码：https://github.com/weryk153/ai-character-engine（PyPI `ai-character-engine==1.6.0`）；说明：按上游 wheel 原样内置在 `app/native/ai-character-engine/`，为老米TV桌面 AI 助手提供角色、记忆、情绪与状态引擎；许可证原文 `app/vendor-licenses/custom/ai-character-engine-LICENSE.txt`，随包副本 `app/native/ai-character-engine/LICENSE`。
+
 ## 项目自建组件
 
 - **cage（fnos-tv 自建版）**：版本 0.1.4+fntv.1；许可证 MIT；源码：tools/cage-src/cage-0.1.4（仓库内源码；上游 https://github.com/Hjdskes/cage tag 0.1.4，本地增加 ctl.c 息屏控制 socket）；说明：按 tools/build_cage.sh 由仓内修改版源码构建；对应源码随仓库提供；许可证原文 `app/vendor-licenses/custom/fnos-tv-cage-LICENSE.txt`
-- **libva（fnOS mediasrv 副本）**：版本 2.25.0；许可证 MIT；源码：上游 https://github.com/intel/libva（2.25.0 系列）；二进制副本来自 fnOS trim 1.2.1202 系统包 /usr/trim/lib/mediasrv/lib/；说明：取自 fnOS trim 1.2.1202 的 /usr/trim/lib/mediasrv/lib/libva.so.2.2500.0（Intel libva 2.25.0，MIT/Expat）；固定用于匹配 iHD 驱动的 1_20/1_25 入口点，源码对应上游 intel/libva 2.25.0 系列；许可证原文 `app/vendor-licenses/debian/libva.txt`
-  - 二进制来源：fnOS trim 1.2.1202 /usr/trim/lib/mediasrv/lib/libva.so.2.2500.0（libva-drm.so.2.2500.0 同包），sha256 见 VENDOR_MANIFEST.json / vendor_baseline.json
+- **fnos-tv VA 显示入口垫片**：版本 1.0.0；许可证 MIT；源码：tools/vendor-prebuilt/va_shim.c（仓内源码，MIT）；说明：仓内自建 libva-x11.so.2 / libva-wayland.so.2，仅用 libva-drm 在所选 render node 打开 VADisplay；真实 libva/libva-drm/驱动由目标机 fnOS 运行时提供，避免跨设备/CPU 版本错配；许可证原文 `app/vendor-licenses/custom/fnos-tv-va-shim-LICENSE.txt`
 
 ## 源码获取
 

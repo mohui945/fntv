@@ -55,14 +55,7 @@ EQ_KEYS = tuple(p["key"] for p in audiofx.PRESETS) + (audiofx.CUSTOM_KEY,)
 # ---------------------------------------------------------------------------
 # 逻辑层（与 HTTP 解耦，便于单测）
 # ---------------------------------------------------------------------------
-def normalize_server(raw: str) -> str:
-    """补 http:// 前缀并去掉尾部 /；局域网地址平时都不带协议。"""
-    s = (raw or "").strip()
-    if not s:
-        return ""
-    if not s.startswith(("http://", "https://")):
-        s = "http://" + s
-    return s.rstrip("/")
+normalize_server = config_mod.normalize_server
 
 
 def probe(server: str, username: str, password: str, device_id: str, timeout: float = 8.0):

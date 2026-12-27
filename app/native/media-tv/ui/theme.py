@@ -1,5 +1,17 @@
-"""视觉令牌与缩放：一切尺寸以 1920x1080 设计稿为准，按实际屏宽缩放。"""
+"""视觉令牌与缩放：1920×1080 设计稿，缩放公式与字号角色来自公共契约。"""
 from __future__ import annotations
+
+import os
+import sys
+
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python",
+              os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "lib"))):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+
+from fntv_contracts import typography as C_TYPO
 
 from PyQt6.QtGui import QColor, QFont, QFontDatabase
 
@@ -18,28 +30,16 @@ PROGRESS_TRACK = QColor(255, 255, 255, 55)
 PROGRESS_FILL = QColor("#f2f3f5")
 SHADOW = QColor(0, 0, 0, 160)
 
-BASE_W = 1920.0
-BASE_H = 1080.0
+BASE_W = float(C_TYPO.BASE_WIDTH)
+BASE_H = float(C_TYPO.BASE_HEIGHT)
 
 _scale = 1.0
 
 
 def set_screen(width: int, height: int):
-    """按屏高计算缩放系数（与直播、网页同一基准）。
-
-    以前按宽算（width/1920）：16:9 屏上和按高完全等价，但接 21:9 / 4:3 屏时
-    会和直播（高/1080）、网页（逻辑高/1080）对不上，一个偏大一个偏小。
-    注意 Qt 报的是逻辑尺寸：这台机器 Xft.dpi=144、dpr=1.5，1080p 下
-    geometry 是 1280x720，height/1080 = 0.667，乘 dpr 后物理像素正好 1.0。
-    """
+    """按公共字号契约的屏高公式计算缩放（1080p=1.0，4K=2.0）。"""
     global _scale
-    try:
-        h = float(height or 0)
-    except (TypeError, ValueError):
-        h = 0.0
-    if h <= 0:
-        h = BASE_H
-    _scale = max(0.6, min(4.0, h / BASE_H))
+    _scale = C_TYPO.scale_for_height(height)
     return _scale
 
 
@@ -48,8 +48,19 @@ def scale() -> float:
 
 
 def S(v: float) -> int:
-    """设计稿 px -> 实际 px（整数）。"""
-    return int(round(v * _scale))
+    """设计稿 px -> 实际 px（整数），统一走公共契约。"""
+    return C_TYPO.px(v, _scale, 0)
+
+
+def role(name: str) -> int:
+    """返回公共契约中角色在 1080p 设计稿下的字号。"""
+    return C_TYPO.role_size(name)
+
+
+def F_role(name: str, weight: int = QFont.Weight.Normal,
+           letter_spacing: float = 0.0) -> QFont:
+    """按标题/正文等统一角色取字体。"""
+    return F(C_TYPO.role_size(name), weight, letter_spacing)
 
 
 def raw(v: float) -> float:

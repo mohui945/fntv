@@ -24,7 +24,7 @@ class _Task(QRunnable):
             result = self.fn(*self.args, **self.kwargs)
         except Exception as e:  # noqa: BLE001
             try:
-                print("[bg] error:", e)
+                print("[bg] error:", e, flush=True)
                 traceback.print_exc()
             except Exception:
                 pass

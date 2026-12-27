@@ -10,8 +10,27 @@ class SystemRoutesMixin:
     """系统、配置、显示、硬件与桌面生命周期路由。"""
 
     def _get_remote_ping(self, path=None, query=None, data=None):
-        st = _P.remote_agent_cmd({"t": "state"})
-        st["pair_left"] = _P.remote_pair_left()
+        P = _P
+        st = P.remote_agent_cmd({"t": "state"}, device_token=(self.headers.get("X-Tv-Token") or "").strip())
+        # 代理 state 里带配对窗口剩余时间和 4 位配对码（含首次装机 10 分钟宽限期）；
+        # 旧代理没有这两个字段时退回读面板窗口文件，保持兼容。
+        if "pair_left" not in st:
+            st["pair_left"] = P.remote_pair_left()
+        try:
+            st["pair_left"] = max(0, int(st.get("pair_left") or 0))
+        except (TypeError, ValueError):
+            st["pair_left"] = 0
+        code = str(st.get("pair_code") or "").strip()
+        if st["pair_left"] <= 0 or len(code) != 4 or not code.isdigit():
+            code = ""
+        st["pair_code"] = code
+        # FN Connect 模式没有局域网 UDP 发现回包，手机端用这里的设备名展示，
+        # 与 tv_remote_agent 的 discovery 回包保持同一来源（hostname）。
+        try:
+            import socket
+            st["device_name"] = socket.gethostname()
+        except OSError:
+            pass
         self._json(st)
         return
 
@@ -57,6 +76,27 @@ class SystemRoutesMixin:
     def _get_login_diag(self, path=None, query=None, data=None):
         user = self.services.config.read().get("user", "")
         self._json({"ok": True, "diag": _P.login_diagnostics(user)})
+        return
+
+    def _get_diag_log(self, path=None, query=None, data=None):
+        """诊断页用：返回最近结构化操作日志 + 当前环境诊断 + 原始面板日志尾部。"""
+        try:
+            n = int((query or {}).get("lines", ["300"])[0])
+        except (TypeError, ValueError):
+            n = 300
+        n = max(20, min(n, 500))
+        P = _P
+        d = P.diag
+        lines = d.tail(n)
+        login = []
+        try:
+            user = self.services.config.read().get("user", "")
+            login = P.login_diagnostics(user)
+        except Exception as exc:                   # noqa: BLE001
+            login = ["环境诊断读取失败：%r" % (exc,)]
+        self._json({"ok": True, "lines": lines, "text": "\n".join(lines),
+                    "path": d.diag_path(), "login_diag": login,
+                    "log": P.tail_log(120)})
         return
 
     def _get_hw_drivers(self, path=None, query=None, data=None):
@@ -156,14 +196,8 @@ class SystemRoutesMixin:
             # 改密即显式吊销旧密码的全部会话。
             self.services.auth.revoke_password(current["panel_pwd"])
         if new_conf.get("nas_user"):
+            # 相册账号只写相册自己的凭据，不联动影视TV / 音乐TV
             self.services.nas.apply_credentials(new_conf)
-            try:
-                # 面板保存 NAS 账号 = 所有内置应用共用账号：同步进影视TV
-                # 配置（覆盖账号口令并清旧 token）。以前只写了相册凭据，
-                # 影视TV 一直停在首装时生成的空账号配置（2.7.163 momo）。
-                self.services.nas.sync_media_credentials()
-            except Exception as exc:               # noqa: BLE001
-                _P.log("同步影视TV账号失败：%r" % (exc,))
         if new_conf["root_login"] != current["root_login"]:
             _P.ensure_lightdm(new_conf["root_login"])
         _P.apply_autostart(new_conf["autostart"])

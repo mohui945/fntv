@@ -19,7 +19,16 @@ body{margin:0;font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-s
 h1{font-size:19px;margin:0 0 4px}
 .sub{color:#777;font-size:12px;margin-bottom:16px}
 .card{background:#fff;border:1px solid #e3e5e8;border-radius:8px;padding:16px;margin-bottom:14px}
-.card h2{font-size:15px;margin:0 0 12px;padding-left:8px;border-left:3px solid #2b7de9}
+.card h2{font-size:15px;margin:0 0 12px;padding-left:8px;border-left:3px solid #2b7de9;cursor:pointer;
+ user-select:none;-webkit-user-select:none;display:flex;align-items:center;gap:6px}
+.card h2::before{content:"";width:0;height:0;flex:none;border-left:6px solid #2b7de9;
+ border-top:4px solid transparent;border-bottom:4px solid transparent;transition:transform .15s}
+.card:not(.collapsed) h2::before{transform:rotate(90deg)}
+.card.collapsed{padding:12px 16px}
+.card.collapsed h2{margin-bottom:0}
+.card.collapsed>*:not(h2){display:none!important}
+.card-tools{display:flex;justify-content:flex-end;gap:8px;margin:-8px 0 12px}
+.card-tools button{padding:4px 12px;font-size:12px}
 .row{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:10px}
 .row:last-child{margin-bottom:0}
 label{min-width:110px;color:#555}
@@ -88,16 +97,44 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 .ly-tile.plugin .ly-in{background:#1e2c3a;border-color:#3c6b86}
 .ly-in b{font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ly-in span{color:#8aa0b6;font-size:11px}
+
+/* 遥控器设备：别名作标题，点开再改权限/时段，不再一长条平铺 */
+.rd-dev{border:1px solid #e5e7eb;border-radius:10px;margin:10px 0;background:#fff;overflow:hidden}
+.rd-head{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:pointer;flex-wrap:wrap;
+  user-select:none;-webkit-user-select:none}
+.rd-head:hover{background:#f8fafc}
+.rd-title{font-size:16px;font-weight:600;color:#222}
+.rd-pencil{background:transparent;border:0;color:#2b7de9;padding:2px 4px;margin-left:-4px;line-height:0;
+  cursor:pointer;flex:none;opacity:.75}
+.rd-pencil:hover{opacity:1}
+.rd-rename{display:none;gap:8px;align-items:center;padding:10px 12px;border-top:1px solid #f0f0f0;
+  background:#f8fafc;flex-wrap:wrap}
+.rd-dev.renaming .rd-rename{display:flex}
+.rd-rename input{flex:1;min-width:130px}
+.rd-rename button{padding:6px 14px;flex:none}
+.rd-head .rd-ip{color:#999;font-size:12px}
+.rd-caret{margin-left:auto;width:0;height:0;border-left:6px solid #999;border-top:4px solid transparent;
+  border-bottom:4px solid transparent;transition:transform .15s}
+.rd-dev.open .rd-caret{transform:rotate(90deg)}
+.rd-body{display:none;padding:12px;border-top:1px solid #f0f0f0}
+.rd-dev.open .rd-body{display:block}
+.rd-group{border:1px solid #e5e7eb;border-radius:8px;padding:8px 10px;margin:8px 0;background:#fff}
+.rd-group>summary{cursor:pointer;font-weight:600;color:#333}
+.rd-group>summary .sub{font-weight:400;margin-left:6px}
+.rd-gbody{margin-top:8px}
 </style></head><body>
 <h1>老米TV桌面</h1>
-<div class="sub">控制电视桌面启停与开机自启，配置显示、音频、应用与插件</div>
 
 <div class="tabs" id="tabs">
   <button class="tab on" data-tab="basic">基础与桌面</button>
-  <button class="tab" data-tab="media">影视 / 音乐TV</button>
+  <button class="tab" data-tab="media">影视 / 相册 / 音乐TV</button>
   <button class="tab" data-tab="apps">应用 / 直播 / 语音</button>
   <button class="tab" data-tab="plugins">插件</button>
   <button class="tab" data-tab="diag">诊断</button>
+</div>
+<div class="card-tools">
+  <button class="ghost" id="cardsExpand">展开本页全部</button>
+  <button class="ghost" id="cardsCollapse">收起本页全部</button>
 </div>
 
 
@@ -110,8 +147,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div class="row">
     <label>立即操作</label>
-    <button id="btnStart">开启桌面</button>
-    <button id="btnStop" class="ghost">关闭桌面</button>
+    <button id="btnDesktop">开启桌面</button>
     <button id="btnAuto" class="ghost">切换开机自启</button>
   </div>
   <div class="row">
@@ -137,8 +173,6 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <button id="dpSave">应用</button>
     <span id="dpMsg" class="sub"></span>
   </div>
-  <p class="hint">默认「自动」：只在 16:9 里选，且刷新率 ≥50Hz 的档位中取面积最大的一个 —— 4K60 的屏自动上 4K，4K 只有 30Hz 的屏自动退回 1080p60（低刷下光标和翻页会明显拖）。
-    切换立即生效，下次开机也照这个走；选「不调整」则谁都不许改当前模式。想回到以前的画面就选 <code>1920x1080 @ 60Hz</code>。</p>
 </div>
 
 <div class="card" data-tab="basic">
@@ -149,10 +183,6 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div id="auList" class="hint">读取中…</div>
   <p id="auMsg" class="sub"></p>
-  <p class="hint">默认按优先级自动选：3.5mm 插着音箱/耳机 &gt; HDMI（接显示器）&gt; 端口优先级最高的可用输出。
-    在这里手动选一个后，就一直用它 —— 插拔 HDMI、插音箱都不会再被抢走；点「恢复自动」回到上面的规则。
-    手动选的设备拔掉后会暂时按自动走，插回来自动回到手动那个。
-    蜂鸣器、回声消除这类虚拟设备别选（点了没声音）。</p>
 </div>
 
 <div class="card" data-tab="apps">
@@ -163,14 +193,22 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div class="row"><label>启用</label>
     <select id="aiEnabled" style="min-width:200px">
-      <option value="1">开（电视上可以说「问一下…」）</option>
-      <option value="0">关（不填接口也能关，插件联网照旧）</option>
+      <option value="1">开</option>
+      <option value="0">关</option>
     </select>
-    <span class="hint">关掉后语音问答直接回「已关闭」，不再请求接口；桌面插件走自己的网络，不受这里影响</span></div>
+    </div>
+  <div class="row"><label>接口</label>
+    <select id="aiMode" style="min-width:200px" onchange="aiModeToggle()">
+      <option value="default">默认（Kilo 网关）</option>
+      <option value="custom">自定义 API</option>
+    </select>
+    <span class="hint" id="aiModeHint"></span>
+  </div>
+  <div id="aiCustom">
   <div class="row"><label>接口地址</label>
     <input type="text" id="aiBase" placeholder="https://api.openai.com/v1"
            style="flex:1;min-width:280px">
-    <span class="hint">OpenAI 兼容即可，填到 /v1 为止</span></div>
+    </div>
   <div class="row"><label>API 密钥</label>
     <input type="password" id="aiKey" placeholder="留空=不改" style="flex:1;min-width:280px">
     <span class="hint" id="aiKeyHint"></span></div>
@@ -185,32 +223,33 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
            style="max-width:180px" oninput="aiFilterModels()">
     <select id="aiModelSel" style="flex:1;min-width:260px"></select>
     <span class="hint" id="aiModelCount"></span></div>
+  </div>
   <div class="row"><label>思考强度</label>
     <select id="aiReasoning" style="min-width:170px">
-      <option value="low">低（默认，最快）</option>
+      <option value="off">关闭（默认）</option>
+      <option value="low">低</option>
       <option value="medium">中</option>
-      <option value="high">高（想得久）</option>
-      <option value="off">关闭思考</option>
-      <option value="auto">交给服务端默认</option>
+      <option value="high">高</option>
+      <option value="auto">服务端默认</option>
     </select>
-    <span class="hint">带思考的模型（deepseek-flash 等）默认只给低档</span></div>
+    </div>
   <div class="row"><label>联网搜索</label>
     <select id="aiSearchMode" style="min-width:220px">
-      <option value="server">服务端搜索（DeepSeek 自带，带引用）</option>
-      <option value="local">本机检索（自己查好再交给模型）</option>
-      <option value="off">关闭（只靠模型自己）</option>
+      <option value="server">服务端搜索</option>
+      <option value="local">本机检索</option>
+      <option value="off">关闭</option>
     </select>
-    <span class="hint" id="aiSearchMsg">服务端搜索在 DeepSeek 那边执行，搜不搜由模型判断；实测问天气 2.7 秒、常识题 1.2 秒</span></div>
+    <span class="hint" id="aiSearchMsg"></span></div>
   <div class="row"><label>本机检索源</label>
     <select id="aiSearchEngine" style="min-width:150px">
-      <option value="auto">自动挑（有 key 优先）</option>
-      <option value="tavily">Tavily（要 key）</option>
-      <option value="bocha">博查（要 key，中文好）</option>
-      <option value="searxng">SearXNG（自建实例）</option>
-      <option value="so">360 搜索（免 key）</option>
-      <option value="baidu">百度（免 key，慢）</option>
+      <option value="auto">自动</option>
+      <option value="tavily">Tavily</option>
+      <option value="bocha">博查</option>
+      <option value="searxng">SearXNG</option>
+      <option value="so">360 搜索</option>
+      <option value="baidu">百度</option>
     </select>
-    <span class="hint">只有「本机检索」用到；免 key 用 360，实测 0.5 秒</span></div>
+    </div>
   <div class="row"><label></label>
     <input type="text" id="aiSearchKey" placeholder="搜索 API 密钥（Tavily / 博查，留空=不改）"
            style="flex:1;min-width:280px">
@@ -219,14 +258,14 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <input type="text" id="aiSearchBase" placeholder="SearXNG 实例地址（自建才填，如 http://127.0.0.1:8080）"
            style="flex:1;min-width:280px">
     <input type="text" id="aiCity" placeholder="问答默认城市（如 成都）" style="max-width:180px">
-    <span class="hint">问天气时本机先查 Open-Meteo 拿实况（免 key），插件用自己的城市配置，两边互不影响</span></div>
+    </div>
   <div class="row"><label>系统提示</label>
     <input type="text" id="aiPrompt" placeholder="留空=默认（回答简短、适合电视一屏读完）"
            style="flex:1;min-width:280px"></div>
   <div class="row"><label></label>
     <button id="aiSave">保存</button>
     <span class="hint" id="aiSaveMsg"></span></div>
-  <div id="aiLog" class="chat"><span class="hint">还没有对话。下面输入问题，或从电视上用语音提问。</span></div>
+  <div id="aiLog" class="chat"></div>
   <div class="row" style="margin-top:10px">
     <label>提问</label>
     <input type="text" id="aiQ" placeholder="例如：帮我列三条本周要注意的备份事项"
@@ -234,7 +273,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <button id="aiSend">发送</button>
     <button id="aiClear" class="ghost">清空</button>
   </div>
-  <div id="aiMsg" class="hint">走你填的外部接口，本机不再装任何 AI 命令行工具。</div>
+  <div id="aiMsg" class="hint"></div>
 </div>
 
 <div class="card" data-tab="apps">
@@ -248,16 +287,14 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <button id="ttSave">保存</button>
     <button id="ttTest" class="ghost">在电视上试听</button>
     <span class="hint" id="ttMsg"></span></div>
-  <p class="hint">回答走微软神经语音（播音腔），一句 1~2 秒出声；断网自动退回本机机械音。
-    换音色只影响之后的回答，不用重启桌面。试听会直接在电视上念一句。</p>
 </div>
 
 <div class="card" data-tab="basic">
   <h2>安装配置</h2>
   <div class="row legacy-only"><label>登录用户名</label><input type="text" id="user" placeholder="留空=自动"></div>
-  <div class="row legacy-only"><label>桌面声音</label><input type="checkbox" id="audio"><span class="hint">PulseAudio + 音量控制面板</span></div>
-  <div class="row legacy-only"><label>允许 root 登录</label><input type="checkbox" id="rootlogin"><span class="hint">不建议，仅排障时开启</span></div>
-  <div class="row"><label>开机自启</label><input type="checkbox" id="autostart"><span class="hint">包用户模式下由桌面 supervisor 控制应用启动</span></div>
+  <div class="row legacy-only"><label>桌面声音</label><input type="checkbox" id="audio"></div>
+  <div class="row legacy-only"><label>允许 root 登录</label><input type="checkbox" id="rootlogin"></div>
+  <div class="row"><label>开机自启</label><input type="checkbox" id="autostart"></div>
   <div class="row">
     <label>桌面息屏</label>
     <select id="idleSec">
@@ -269,26 +306,13 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
       <option value="1800">30 分钟</option>
       <option value="3600">60 分钟</option>
     </select>
-    <span class="hint">遥控器闲置这么久、并且没有视频在播才关屏（真关 DPMS，显示器进待机，不是画一层黑窗）；
-      按任意键、手机遥控、说话都能唤醒。改完 10 秒内生效，不用重启桌面。</span>
+    
   </div>
-  <div class="row legacy-only"><label>依赖服务</label><input type="checkbox" id="stopdeps"><span class="hint">关闭桌面时一并停用「会把桌面拉起来」的服务（如 x11vnc 远程桌面）</span></div>
-  <div class="row"><label>NAS 账号</label><input type="text" id="nasUser" placeholder="飞牛 NAS 登录用户名（所有应用共用）"></div>
-  <div class="row"><label>NAS 密码</label><input type="password" id="nasPass" placeholder="留空=保持原密码"></div>
-  <div class="row" id="nasStateRow" style="display:none">
-    <label></label>
-    <span class="hint" id="nasState" style="max-width:620px;line-height:1.6"></span>
-  </div>
-  <div class="row"><label>告警 Webhook</label><input type="text" id="opsWebhook" placeholder="https://…（留空=仅本地告警）"><span class="hint">可选：发生告警/恢复时 POST JSON，地址不回显明文</span></div>
-  <div class="row"><label></label><input type="checkbox" id="opsWebhookClear" style="width:auto"><span class="hint">清除已保存的 Webhook</span></div>
-  <div class="row legacy-only"><label>自动回滚</label><input type="checkbox" id="opsAutoRb" style="width:auto"><span class="hint">默认关闭；仅在 P0 告警时尝试恢复最近升级前配置快照</span></div>
-  <div class="row legacy-only"><label></label><input type="checkbox" id="opsAutoRbConfirm" style="width:auto"><span class="hint">二次确认：开启自动回滚（旧版 fpk 仍需在应用中心手动重装）</span></div>
-  <div class="row" style="align-items:flex-start">
-    <label></label>
-    <span class="hint" style="max-width:620px;line-height:1.6">这是电视桌面<b>所有应用共用的通行令牌</b>：启动器用它在本机后台登录 NAS、把会话 cookie 注入电视浏览器。
-      影视 / 音乐 / 相册，以及所有走飞牛统一网关的第三方应用（例如节点小宝）都靠它才能打开；会话过期会自动续期，电视上不用再输账号。
-      留空则只有「自建入口」能用，第三方网关应用会显示 invalid token。</span>
-  </div>
+  <div class="row legacy-only"><label><input type="checkbox" id="stopdeps" style="width:auto"> 关闭桌面时停用依赖服务</label></div>
+  <div class="row"><label>告警 Webhook</label><input type="text" id="opsWebhook" placeholder="https://…（留空=仅本地告警）"></div>
+  <div class="row"><label></label><label style="min-width:auto"><input type="checkbox" id="opsWebhookClear" style="width:auto"> 清除已保存的 Webhook</label></div>
+  <div class="row legacy-only"><label>自动回滚</label><input type="checkbox" id="opsAutoRb" style="width:auto"></div>
+  <div class="row legacy-only"><label></label><label style="min-width:auto"><input type="checkbox" id="opsAutoRbConfirm" style="width:auto"> 确认开启自动回滚</label></div>
   <div class="row">
     <label>操作</label>
     <button id="btnSave">保存配置</button>
@@ -305,9 +329,8 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row"><label>新密码</label><input type="password" id="pwdNew" autocomplete="new-password" placeholder="8～64 位"></div>
   <div class="row"><label>确认新密码</label><input type="password" id="pwdNew2" autocomplete="new-password" placeholder="再输入一次新密码"></div>
   <div class="row"><label>操作</label><button id="btnPwdChange">修改密码</button>
-    <span class="hint">修改后其他已登录页面会自动退出，需要用新密码重新登录</span></div>
+    </div>
   <div id="pwdMsg"></div>
-  <p class="hint">登录账号固定 <code>admin</code>；密码只保存加盐哈希，不存明文。首次安装默认密码 <code>123456789</code>，不改成别的就只开放改密页。</p>
 </div>
 
 <div class="card" data-tab="basic">
@@ -332,22 +355,31 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <button id="hwRoll" class="ghost">回滚到上一个正常驱动</button>
     <span id="hwop" class="sub"></span>
   </div>
-  <p class="hint">视频硬解靠 VAAPI 驱动。系统升级、或别的媒体服务（例如飞牛自己的 mediasrv）都可能把这个驱动文件覆盖成与 libva 版本对不上的版本，之后播放器会<b>静默回落软解</b>——画面照常、CPU 却翻几倍。
-    首次安装时这里会自动检测并修好；升级后发现不对，点「检测并安装驱动」即可。「回滚」用的是本地备份的上一份正常驱动，断网也能退回去。</p>
 </div>
 
 
 <div class="card" data-tab="media">
+  <h2>相册</h2>
+  <div class="row"><label>连接方式</label><span class="sub">本机 NAS（仅本地，固定不可改）</span></div>
+  <div class="row"><label>账号</label><input type="text" id="nasUser" placeholder="飞牛 NAS 登录用户名"></div>
+  <div class="row"><label>密码</label><input type="password" id="nasPass" placeholder="留空=保持原密码"></div>
+  <div class="row">
+    <label>操作</label><button id="btnNasSave">保存相册设置</button>
+    <span class="hint" id="nasState" style="max-width:520px;line-height:1.6"></span>
+  </div>
+  <div id="nasMsg"></div>
+</div>
+
+<div class="card" data-tab="media">
   <h2>音乐TV 连接</h2>
-  <p class="hint">电视上的「音乐TV」自己有一份配置（音源账号），这里直接改电视本机的配置文件；密码只存在电视上，不回传到页面。</p>
   <div class="row">
     <label>当前状态</label><span id="muState" class="badge b-off">读取中</span>
     <span id="muWho" class="sub"></span>
   </div>
   <div class="row">
     <label>服务器地址</label>
-    <input type="text" id="muServer" placeholder="http://127.0.0.1:5666/music" style="min-width:320px">
-    <span class="hint">飞牛音乐服务的地址（带 /music 路径）</span>
+    <input type="text" id="muServer" placeholder="填 IP，自动补全" style="min-width:320px">
+    
   </div>
   <div class="row">
     <label>账号</label>
@@ -359,7 +391,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>操作</label>
     <button id="muSave">保存并登录</button>
-    <span class="hint">保存会先验证账号拿到 token 再落盘；电视端重开「音乐TV」生效</span>
+    
   </div>
   <div id="muMsg"></div>
 </div>
@@ -380,12 +412,12 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>音量</label>
     <input type="number" id="muVol" min="0" max="150" style="width:90px">
-    <span class="hint">0～150（电视端遥控器音量独立于这里的默认值）</span>
+    
   </div>
   <div class="row">
     <label>音效预设</label>
     <select id="muEq"></select>
-    <span class="hint">选「自定义」时下面的 10 段增益才生效（dB，-12～12）</span>
+    
   </div>
   <div class="row" id="muEqRow" style="display:none">
     <label>自定义曲线</label>
@@ -394,7 +426,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>操作</label>
     <button id="muSettingsSave">保存播放设置</button>
-    <span class="hint">改动在电视端下次打开「音乐TV」时生效；音乐TV 正在放歌时点「重启音乐TV」立刻生效</span>
+    
   </div>
   <div id="muMsg2"></div>
 </div>
@@ -410,22 +442,21 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <label>电视端应用</label>
     <span id="muApp" class="badge b-off">-</span>
     <button id="muRestartBtn" class="ghost">重启音乐TV</button>
-    <span class="hint">重启会关掉电视上正在放的歌再由桌面拉起</span>
+    
   </div>
   <div id="muMsg3"></div>
 </div>
 
 <div class="card" data-tab="media">
   <h2>影视TV 设置</h2>
-  <p class="hint">电视上的「影视TV」自己有一份配置，这里改了以后到电视上重开一次「影视TV」就生效；保存时会写到桌面用户的家目录（<code id="tvPath">-</code>），密码只存在电视本机，不回传到页面。</p>
   <div class="row">
     <label>当前状态</label><span id="tvState" class="badge b-off">读取中</span>
     <span id="tvWho" class="sub"></span>
   </div>
   <div class="row">
     <label>服务器地址</label>
-    <input type="text" id="tvServer" placeholder="http://127.0.0.1:5666" style="min-width:320px">
-    <span class="hint">飞牛影视服务的地址，本机就是 127.0.0.1:5666</span>
+    <input type="text" id="tvServer" placeholder="填 IP，自动补全" style="min-width:320px">
+    
   </div>
   <div class="row">
     <label>账号</label>
@@ -437,26 +468,26 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>解码偏好</label>
     <select id="tvDecode">
-      <option value="auto">自动（有硬解就用硬解）</option>
-      <option value="hw">强制硬解（VAAPI）</option>
-      <option value="sw">强制软解（不占硬解通路）</option>
+      <option value="auto">自动</option>
+      <option value="hw">强制硬解</option>
+      <option value="sw">强制软解</option>
     </select>
-    <span class="hint">硬解崩、花屏时选「强制软解」；CPU 吃满先确认驱动是否正常</span>
+    
   </div>
   <div class="row">
     <label>清晰度偏好</label>
     <select id="tvQuality">
-      <option value="auto">自动 / 原画直连（推荐）</option>
-      <option value="1080">1080p（服务端转码）</option>
+      <option value="auto">自动 / 原画（推荐）</option>
+      <option value="1080">1080p</option>
       <option value="720">720p</option>
       <option value="480">480p</option>
     </select>
-    <span class="hint">原画直连不转码、起播最快；选具体档位走服务端转码，省带宽</span>
+    
   </div>
   <div class="row">
     <label>画面比例</label>
     <select id="tvAspect">
-      <option value="default">跟随片源（默认）</option>
+      <option value="default">跟随片源</option>
       <option value="16:9">强制 16:9</option>
       <option value="4:3">强制 4:3</option>
       <option value="21:9">强制 21:9</option>
@@ -471,17 +502,10 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>电影音频直通</label>
     <select id="tvSpdif">
-      <option value="0">关（解码成 PCM 再输出）</option>
-      <option value="1">开（源码透传 / bitstream：AC3 · EAC3 · DTS · DTS-HD · TrueHD 原码送功放）</option>
+      <option value="0">关</option>
+      <option value="1">开（源码透传）</option>
     </select>
   </div>
-  <p class="hint">源码透传只在 HDMI 接功放或回音壁时才有意义：音频原码交给对方解码，
-  片源的 5.1 / 7.1 / 全景声才不会被压成两声道。走 3.5mm 模拟口或显示器自带喇叭时，
-  影视TV 会自己退回 PCM 输出（不会突然没声音），起播时右下角也会提示一句。
-  能不能直通由对端说了算：显示器/功放的 EDID 里要声明 AC3 / EAC3 / DTS，
-  PulseAudio 才会把这个输出口标成支持原码；只声明 PCM 的屏（多数电脑显示器、
-  电视盒子直连的普通屏）开了也没用，影视TV 会按 PCM 走。
-  开启后从下一次起播开始生效，换片、重开「影视TV」都沿用这个设置。</p>
   <div class="row">
     <label>图像模式</label>
     <select id="tvImage">
@@ -491,13 +515,13 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     </select>
     <label style="min-width:auto;margin-left:12px">播放行为</label>
     <select id="tvNext">
-      <option value="1">播完自动连播下一集</option>
+      <option value="1">自动连播下一集</option>
       <option value="0">播完停下</option>
     </select>
     <label style="min-width:auto;margin-left:12px">播放信息</label>
     <select id="tvInfo">
       <option value="0">不显示</option>
-      <option value="1">显示（码率 / 分辨率）</option>
+      <option value="1">显示</option>
     </select>
   </div>
   <div class="row">
@@ -510,19 +534,17 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <label>操作</label>
     <button id="tvSave">保存影视TV设置</button>
     <button id="tvLogout" class="ghost">退出登录</button>
-    <span class="hint">改完服务器/账号要重新登录一次；电视上不用再输账号密码</span>
+    
   </div>
   <div id="tvMsg"></div>
 </div>
 <div class="card" data-tab="apps">
   <h2>电视桌面应用</h2>
-  <div id="tvWarn"></div>
-  <p class="hint">默认只有影视TV、直播、相册、音乐TV这四个。应用不会自动出现：新装的应用要在下面「添加已安装应用」里加进来，加了才上电视。首页固定 5 个格子：没选的格子在电视上显示「未添加」虚线占位，按 OK 会提示来这里添加；其余应用都在电视上的「全部应用」页。</p>
   <h3 style="margin:16px 0 8px;font-size:16px">首页（最多 5 个）</h3>
   <table id="homeSlots" style="margin-bottom:10px"></table>
   <div class="row" style="margin-bottom:6px">
     <button id="homeSave" class="ghost">保存首页设置</button>
-    <span class="hint">改完下拉框可直接点这里；也可以等它自动保存（选完约 0.6 秒生效）</span>
+    
   </div>
   <div id="homeMsg" style="margin-bottom:10px"></div>
   <h3 style="margin:16px 0 8px;font-size:16px">全部应用（电视上的第二页）</h3>
@@ -538,7 +560,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <input type="text" id="natName" placeholder="名称" style="min-width:120px">
     <input type="text" id="natCmd" placeholder="启动命令，如 /usr/local/bin/my-tv-app" style="min-width:320px">
     <button id="natAdd" class="ghost">加入列表</button>
-    <span class="hint">原生入口不加载网页：点磁贴直接起进程，退出后自动回电视首页</span>
+    
   </div>
   <div id="tvMsg"></div>
 </div>
@@ -546,17 +568,22 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="card" data-tab="apps">
   <h2>手机遥控</h2>
-  <p class="hint">手机 App 第一次连电视要在同一局域网里「扫设备」。为了不让同网段随便一台机器都能遥控，电视默认只在开机后的前 10 分钟接受新设备配对；之后要给新手机配，点下面的按钮开一个 2 分钟的窗口（老手机连过的不受影响）。</p>
   <div class="row">
     <button id="pairOpen" class="ghost">允许新手机配对（2 分钟）</button>
     <span id="pairState" class="sub">读取中</span>
   </div>
+  <div class="row"><label>配对码</label><span id="pairCode" style="font-size:26px;font-weight:700;letter-spacing:6px">—</span></div>
   <div id="pairMsg"></div>
+  <hr style="border:0;border-top:1px solid #e5e7eb;margin:16px 0">
+  <h3 style="margin:6px 0">遥控器设备</h3>
+  <div id="rdGroups"></div>
+  <div style="margin:10px 0"><button class="ghost" id="rdAddGroup">新增应用分组</button> <button class="ghost" id="rdRefresh">刷新设备</button></div>
+  <div id="remoteDevices">读取中…</div>
+  <div id="remoteDevMsg"></div>
 </div>
 
 <div class="card" data-tab="apps">
   <h2>直播源</h2>
-  <p class="hint">电视上「直播」应用用的聚合源地址。在这里填一次并保存，电视打开「直播」会自动使用，遥控器不用再输入。</p>
   <div class="row">
     <label>聚合源地址</label>
     <input type="text" id="liveSrc" placeholder="http://example.com/iptv.m3u" style="min-width:420px">
@@ -568,16 +595,15 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="card" data-tab="apps">
   <h2>语音输入</h2>
-  <p class="hint">电视应用页的虚拟键盘上有「语音」键（键盘 F8 也可以）：说中文，停顿约 1 秒自动结束，识别结果直接写进当前输入框。录音与识别都在电视本机完成，面板这里只配引擎。语音指令使用 SenseVoice（约 253MB，需在下面「语音模型」下载）；Vosk 中文小模型（约 52MB）安装后自动下载，但只用于唤醒词——它在这类小主机上单句要约 7 秒，不再兜底语音指令。也可以填自己的 OpenAI 兼容识别接口。</p>
   <div class="row">
     <label><input type="checkbox" id="voiceOn" style="width:auto"> 启用语音输入</label>
     <label>识别引擎</label>
     <select id="voiceEngine">
-      <option value="auto">自动（HTTP → SenseVoice；未下载会提示，不再回落 Vosk）</option>
-      <option value="sensevoice">本机 SenseVoice（语音指令默认，需下载）</option>
-      <option value="http">HTTP（OpenAI 兼容 /v1/audio/transcriptions）</option>
-      <option value="command">本机命令（{wav} 占位）</option>
-      <option value="vosk">本地 Vosk（仅唤醒/排障，单句约 7 秒）</option>
+      <option value="auto">自动</option>
+      <option value="sensevoice">SenseVoice 本机</option>
+      <option value="http">HTTP 接口</option>
+      <option value="command">本机命令</option>
+      <option value="vosk">Vosk（仅唤醒）</option>
     </select>
   </div>
   <div class="row">
@@ -599,14 +625,14 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>Vosk 模型目录</label>
     <input type="text" id="voiceVosk" placeholder="/usr/local/share/fnos-tv/vosk-model-small-cn-0.22" style="min-width:360px">
-    <span class="hint">留空 = 自动下载后的标准路径（只给唤醒/排障用）</span>
+    
     <label>麦克风设备</label>
     <input type="text" id="voiceDevice" placeholder="留空 = 系统默认" style="min-width:220px">
   </div>
   <div class="row">
     <label>收音灵敏度</label>
     <input type="number" id="voiceThreshold" min="-80" max="0" step="1" value="-38" style="width:80px">
-    <span class="hint">dB，越大越灵敏；安静房间 -38，噪音大用 -46</span>
+    
     <label>停顿结束</label>
     <select id="voiceSilence">
       <option value="900">0.9 秒</option>
@@ -622,7 +648,6 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="card" data-tab="apps">
   <h2>语音模型</h2>
-  <p class="hint">语音指令请用 SenseVoice（中英日韩粤、带标点，模型 239MB + 推理库 14MB，在这里点下载）。Vosk 中文小模型（模型 42MB + 推理库 7MB）不随包、安装后自动下载，但只用于唤醒词监听；它在这台小主机上单句约 7 秒，不再作为语音指令兜底。下载先写临时文件，sha256 校验通过才装进系统目录；装好后「自动」引擎优先用 SenseVoice。</p>
   <div id="vmList"><div class="hint">读取中…</div></div>
   <div class="row" id="vmProgRow" style="display:none">
     <label>进度</label>
@@ -634,14 +659,13 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>推理线程</label>
     <input type="number" id="vmThreads" min="1" max="8" step="1" value="3" style="width:80px">
-    <span class="hint">SenseVoice 解码线程数，4 核小机器 3 最稳（更多线程内存翻倍、速度提升有限）</span>
+    
     <button id="vmSaveThreads" class="ghost">保存</button>
   </div>
 </div>
 
 <div class="card" data-tab="apps">
   <h2>语音唤醒</h2>
-  <p class="hint">电视一直听着一个唤醒词（不会录音存盘，只在本地比对几个字）。喊一句「你好飞牛」，桌面回你一句「主人我在」，接着就等同按了遥控器语音键——说完停 3 秒自动结束。录音前会自动做回声消除，电视机自己放的声音不会被当成说话。</p>
   <div class="row">
     <label><input type="checkbox" id="wakeOn" style="width:auto"> 启用语音唤醒</label>
     <label>唤醒词</label>
@@ -651,7 +675,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div class="row">
     <label><input type="checkbox" id="wakeAec" style="width:auto"> 回声消除（推荐开）</label>
-    <span class="hint">减掉电视自己播放的声音，避免把台词当成唤醒词</span>
+    
     <button id="wakeSave">保存唤醒设置</button>
   </div>
   <div class="row"><label>当前状态</label><span id="wakeState" class="sub">读取中</span></div>
@@ -660,28 +684,21 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 
 <div class="card" data-tab="plugins">
   <h2>桌面插件</h2>
-  <p class="hint">一个插件就是一个 <b>.py</b> 文件：开头一个 <b>PLUGIN = {...}</b> 说明自己叫什么、占几格，下面是干活用的代码（<code>from fntv_plugin import Plugin</code>）。
-  桌面只负责画格子——插件给「块」，桌面按同一套比例画。可以是一块带图标的应用，也可以是一块纯数据挂件（天气、仪表盘），甚至不带入口。
-  装插件：直接在这里上传那个 .py。装好后电视桌面 3 秒内自动出现，不用重启。</p>
   <div class="row">
     <label>安装插件</label>
     <input type="file" id="plFile" accept=".py,.fntvp,.zip" style="width:auto">
     <button id="plUpload">上传并安装</button>
-    <span class="hint">只用 Python 标准库；单文件上限 512KB（旧的 zip 包也还能装）</span>
+    
   </div>
   <div id="plMsg"></div>
 
   <h3 style="margin:18px 0 2px">已安装插件</h3>
-  <p class="hint">随包自带三个插件，<b>默认关闭、桌面不显示</b>；点「启用」才出现在电视桌面上，随时可以再关掉。</p>
   <div id="plList"><div class="hint">读取中…</div></div>
 
   <h3 style="margin:18px 0 2px">首页布局</h3>
-  <p class="hint">屏幕等分成 20 格：横 4 排、竖 5 列。按住卡片拖到想要的位置，松手就存；<b>不能重叠、不能越界</b>，插件占几格由插件自己声明。
-  电视端 3 秒内跟随，不用重启。<br>
-  拖到某个位置就会<b>钉住</b>，之后装插件、加减应用、升级都不会自己挪；想回到默认排法（应用在前、插件往后，从左上角依次排）按下面这个按钮。</p>
   <div class="row" style="margin:8px 0 12px">
     <button class="ghost" onclick="lyReset()">恢复默认布局</button>
-    <span class="hint">清掉所有钉住的位置，电视端 3 秒内恢复默认排法</span>
+    
   </div>
   <div id="lyGrid" class="ly-grid"><div class="hint" style="padding:12px">读取中…</div></div>
   <div id="lyMsg"></div>
@@ -690,18 +707,19 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 <div class="card" data-tab="diag">
   <h2>诊断日志</h2>
   <div id="warn"></div>
-  <div class="row legacy-only">
-    <label>登录诊断</label>
-    <button id="btnDiag" class="ghost">重新检测登录问题</button>
-    <span class="hint">登录失败时点此，抓取会话报错与依赖自检</span>
+  <div class="row">
+    <button id="btnDiag" class="ghost">刷新诊断日志</button>
+    <button id="btnDiagCopy" class="ghost">复制全部日志</button>
+    <span id="diagState" class="sub" style="margin:0">读取中…</span>
   </div>
-  <pre id="diag">-</pre>
-  <div class="row"><label>安装日志</label></div>
+  <pre id="diag" style="max-height:460px">-</pre>
+  <div class="row" style="margin-top:12px"><label>安装 / 面板原始日志</label></div>
   <pre id="log">-</pre>
 </div>
 
 <script>
 var PM=false;
+var diagTimer=null, diagText='';
 var DES=[["xfce","XFCE（轻量均衡，推荐）"],["gnome","GNOME（现代桌面，功能完整）"],
 ["tv","fnos TV 电视桌面（遥控器操作）"],
 ["none","暂不安装桌面"]];
@@ -774,14 +792,15 @@ function refresh(){
              'deactivating':'正在关闭（卡住）','activating':'正在开启',
              'failed':'启动失败','unknown':'状态未知'};
     if(PM){
-      st.textContent=s.desktop_running?'桌面运行中':'桌面已关闭';
-      st.className='badge '+(s.desktop_running?'b-on':'b-off');
+      st.textContent=s.desktop_running?'桌面运行中':(s.desktop_starting?'桌面启动中':'桌面已关闭');
+      st.className='badge '+(s.desktop_running?'b-on':(s.desktop_starting?'b-busy':'b-off'));
       $('auto').textContent=s.autostart_enabled?'开机自启：开':'开机自启：关';
       $('auto').className='badge '+(s.autostart_enabled?'b-on':'b-off');
       $('tgt').textContent='运行方式：包用户 '+(s.desktop_user||'fnos-desktop')+
         '（uid '+(s.desktop_uid||'-')+'）· cage + XWayland';
       $('sess').textContent=s.desktop_running?
-        ((s.desktop_user||'fnos-desktop')+'（包用户沙箱）'):'桌面未运行';
+        ((s.desktop_user||'fnos-desktop')+'（包用户沙箱）'):
+        (s.desktop_starting?'桌面启动中…':'桌面未运行');
     }else{
       st.textContent=LST[s.lightdm_state]||(s.lightdm_active?'桌面运行中':'桌面已关闭');
       st.className='badge '+(s.lightdm_active?'b-on':(s.lightdm_state==='deactivating'?'b-busy':'b-off'));
@@ -795,6 +814,8 @@ function refresh(){
     var w=[];
     if(s.panel_must_change===true) w.push('面板仍在用安装时的默认密码（admin / 123456789），打开面板首页会要求先改密码');
     if(!PM && s.systemd_ok===false) w.push('系统管理接口(systemd)无响应，无法执行启停操作，请重启 NAS 恢复');
+    if(PM && !s.desktop_running && s.desktop_error && s.desktop_error!=='桌面启动中' &&
+       !s.desktop_starting) w.push('桌面启动失败：'+s.desktop_error);
     if(s.stop_issue) w.push(s.stop_issue);
     if(!PM && !s.de_ready) w.push('所选桌面环境（'+s.de_label+'）尚未装齐');
     if(s.tv_launcher_ready===false) w.push(PM?
@@ -834,9 +855,13 @@ function refresh(){
     renderAudio(s.audio_state||{});
     // 驱动是「静默坏」的典型：播放器不报错，只是悄悄改用软解。必须在这里
     // 主动提示，否则用户永远只会觉得「这台 NAS 播 1080p 有点卡」。
-    if(s.hw_last&&s.hw_last.video&&s.hw_last.video.ok===false)
-      w.push('视频硬解不可用：'+s.hw_last.video.reason+
-        '。见下方「视频 / 音频驱动」，点「检测并安装驱动」可自动修复');
+    if(s.hw_last&&s.hw_last.video&&s.hw_last.video.ok===false){
+      if(s.hw_last.video.software_only)
+        w.push('视频解码：'+s.hw_last.video.reason);
+      else
+        w.push('视频硬解不可用：'+s.hw_last.video.reason+
+          '。见下方「视频 / 音频驱动」，点「检测并安装驱动」可自动修复');
+    }
     if(s.hw_last&&s.hw_last.audio&&s.hw_last.audio.ok===false)
       w.push('音频驱动异常：'+s.hw_last.audio.reason);
     if(!PM && s.conf.root_login==='1'&&!s.root_has_password) w.push('已允许 root 登录但 root 未设置密码，登录会失败');
@@ -882,9 +907,6 @@ function refresh(){
       });
     }
     setIfChanged($('opsHist'),hist.length?hist.join('\\n'):'-',true);
-    if(s.login_diag&&s.login_diag.length)
-      setIfChanged($('diag'),s.login_diag.join('\\n'),true);
-    else setIfChanged($('diag'),'-',true);
 
     var t;
     var audioTxt=(s.audio_ready?'PulseAudio 已就绪':'未就绪（缺 PulseAudio 或未配置完成）')+
@@ -920,6 +942,7 @@ function refresh(){
     }else if(ops.action&&!ops.running&&ops.ok===true){
       msg('msg',ops.action==='stop'?'桌面已关闭':'桌面已开启',true);
     }
+    setDesktopRunning(!!s.desktop_running);
     if(ops.running){doing(true);}else{doing(false);}
 
     var ins=s.install||{};
@@ -974,17 +997,16 @@ function loadConf(){
 }
 
 function applyNasState(user,hasPass){
-  var row=$('nasStateRow'),el=$('nasState');
-  if(!row||!el) return;
-  row.style.display='';
+  var el=$('nasState');
+  if(!el) return;
   if(!user&&!hasPass){
-    el.textContent='尚未保存账号密码：电视上打开影视 / 相册 / 走统一网关的第三方应用会失败。';
+    el.textContent='尚未保存相册账号密码：相册无法自动登录。';
     el.style.color='#c4342b';
   }else if(user&&!hasPass){
     el.textContent='已保存账号 '+user+'，但没有保存密码：请把密码一起填上再保存。';
     el.style.color='#c4342b';
   }else if(user){
-    el.textContent='已保存账号：'+user+'（密码已保存，电视上所有应用共用这份凭据）';
+    el.textContent='已保存账号：'+user+'（密码已保存，仅相册使用）';
     el.style.color='#1a8f4a';
   }else{
     el.textContent='已保存密码，但没有账号：请把账号一起填上再保存。';
@@ -993,7 +1015,6 @@ function applyNasState(user,hasPass){
 }
 function collect(){return {de:'tv',user:$('user').value.trim(),
   audio:$('audio').checked,root_login:$('rootlogin').checked,
-  nas_user:($('nasUser')||{value:''}).value.trim(),nas_pass:($('nasPass')||{value:''}).value,
   autostart:$('autostart').checked,stop_deps:$('stopdeps').checked,
   ops_webhook_url:($('opsWebhook')||{value:''}).value.trim(),
   ops_webhook_clear:!!($('opsWebhookClear')&&$('opsWebhookClear').checked),
@@ -1001,15 +1022,21 @@ function collect(){return {de:'tv',user:$('user').value.trim(),
   ops_auto_rollback_confirm:!!($('opsAutoRbConfirm')&&$('opsAutoRbConfirm').checked),
   screen_idle_sec:($('idleSec')||{value:'600'}).value};}
 
-function doing(on){$('btnStart').disabled=on;$('btnStop').disabled=on;}
-$('btnStart').onclick=function(){msg('msg','正在开启桌面，请稍候（最长约 2 分钟）...',true);
+var desktopRunning=false,desktopBusy=false;
+function renderDesktopBtn(){
+  var b=$('btnDesktop');if(!b)return;
+  b.disabled=desktopBusy;
+  b.textContent=desktopRunning?'关闭桌面':'开启桌面';
+  b.className=desktopRunning?'ghost':'';
+}
+function doing(on){desktopBusy=!!on;renderDesktopBtn();}
+function setDesktopRunning(on){desktopRunning=!!on;renderDesktopBtn();}
+$('btnDesktop').onclick=function(){
+  if(desktopBusy)return;
+  var action=desktopRunning?'stop':'start';
+  msg('msg',action==='start'?'正在开启桌面，请稍候（最长约 2 分钟）...':'正在关闭桌面，请稍候（最长约 2 分钟）...',true);
   doing(true);
-  post('/api/desktop',{action:'start'},function(r){
-    if(!r.ok){msg('msg',r.error,r.ok);doing(false);}
-    setTimeout(refresh,1200);});};
-$('btnStop').onclick=function(){msg('msg','正在关闭桌面，请稍候（最长约 2 分钟）...',true);
-  doing(true);
-  post('/api/desktop',{action:'stop'},function(r){
+  post('/api/desktop',{action:action},function(r){
     if(!r.ok){msg('msg',r.error,r.ok);doing(false);}
     setTimeout(refresh,1200);});};
 $('btnAuto').onclick=function(){post('/api/autostart',{},function(r){
@@ -1055,13 +1082,16 @@ function renderHome(){
 // 所以这里切完不用管后续，插拔也不会被自动规则抢回去。
 function auLabel(d){
   // 给人看的名，不是 PAC 里那串名字：用户只关心「走 HDMI 还是 3.5mm」
-  var n=(d.name||'').toLowerCase(), s=d.desc||d.name||'';
+  var n=(d.name||'').toLowerCase(), s=d.desc||d.name||'', p=(d.props||{});
+  var prof=((p['device.profile.name']||'')+'').toLowerCase();
+  var bus=((p['device.bus']||'')+'').toLowerCase();
+  var icon=((p['device.icon_name']||'')+'').toLowerCase();
   if(n.indexOf('echo-cancel')>=0) return '回声消除（虚拟，别选）';
   if(n.indexOf('pcspkr')>=0||n.indexOf('snd_pcsp')>=0) return '机箱蜂鸣器';
-  if(n.indexOf('hdmi')>=0) return 'HDMI 输出（显示器/电视）';
-  if(n.indexOf('usb')>=0) return 'USB 声卡';
-  if(n.indexOf('analog')>=0) return '3.5mm 模拟输出（耳机/音箱）';
-  if(n.indexOf('bluez')>=0) return '蓝牙音频';
+  if(prof.indexOf('hdmi')>=0||n.indexOf('hdmi')>=0) return 'HDMI 输出（显示器/电视）';
+  if(bus==='usb'||icon==='audio-card-usb'||n.indexOf('usb')>=0) return 'USB 声卡';
+  if(bus==='bluetooth'||icon==='audio-card-bluetooth'||n.indexOf('bluez')>=0) return '蓝牙音频';
+  if(prof.indexOf('analog')>=0||n.indexOf('analog')>=0) return '3.5mm 模拟输出（耳机/音箱）';
   return s.length>22?(s.slice(0,22)+'…'):s;
 }
 function auSet(sink){
@@ -1218,29 +1248,6 @@ function loadInstalled(){
       });
     });
 }
-function tvWarnHtml(w){
-  if(!w || !w.needs_nas_login) return '';
-  var names = (w.apps||[]).join('、');
-  return '<div class="warn" style="margin-bottom:12px">' +
-    '<b>这些应用需要在面板里填 NAS 账号才能打开：</b>' + esc(names) +
-    '<br><span class="hint">它们是走飞牛统一网关的第三方应用，电视端没有 NAS 会话时点开会显示 invalid token。' +
-    '账号在「安装配置 → NAS 账号 / NAS 密码」里，填一次所有应用共用。' +
-    ' <a href="javascript:void(0)" id="tvWarnGo" style="color:#2b7de9">去填写</a></span></div>';
-}
-function applyTvWarn(w){
-  var box = $('tvWarn');
-  if(!box) return;
-  var html = tvWarnHtml(w);
-  if(!html){ box.innerHTML=''; return; }
-  box.innerHTML = html;
-  var go = $('tvWarnGo');
-  if(go) go.onclick = function(){
-    var u = $('nasUser');
-    if(!u) return;
-    u.scrollIntoView({block:'center'});
-    setTimeout(function(){ u.focus(); }, 150);
-  };
-}
 function loadApps(){
   fetch('/api/tv-apps',{credentials:'same-origin'}).then(function(r){return r.json();})
     .then(function(d){
@@ -1249,7 +1256,6 @@ function loadApps(){
       tvHome=(d.home||[]).slice(0,5);
       while(tvHome.length<5) tvHome.push('');
       renderHome(); renderList();
-      applyTvWarn(d.warning);
       return loadInstalled();
     });
 }
@@ -1317,25 +1323,28 @@ function vmMb(n){
 }
 var VM_TIMER=null, VM_LAST_STATE='';
 function vmEngineName(e){
-  return ({'http':'HTTP 接口','command':'本机命令','vosk':'Vosk（仅唤醒/排障）',
+  return ({'http':'HTTP 接口','command':'本机命令','vosk':'Vosk',
     'sensevoice':'SenseVoice','auto':'自动','mock':'联调',
-    'none':'未配置（需下载 SenseVoice）'})[e]||(e||'-');
+    'none':'未配置'})[e]||(e||'-');
 }
 
 function vmRender(d){
   var items=d.items||[], html='';
   items.forEach(function(it){
-    var badge, acts='';
-    if(it.id==='vosk'){
-      if(it.installed&&it.verified) badge='<span class="badge b-on">已安装 · 校验通过</span>';
-      else if(it.installed) badge='<span class="badge b-busy">已安装 · 待校验</span>';
-      else badge='<span class="badge b-off">未下载 · 安装后自动下载</span>';
-      if(!it.installed) acts+='<button onclick="vmDownload(&#39;vosk&#39;)">重试下载 '+vmMb(it.download_mb)+'</button>';
-      else if(d.engine!=='vosk') acts+='<button class="ghost" onclick="vmUse(&#39;vosk&#39;)">切到 Vosk（仅排障）</button>';
+    var tags=[], acts='';
+    if(it.in_use) tags.push('<span class="badge" style="background:#2b7de9">当前使用</span>');
+    if(it.installed){
+      if(it.resident) tags.push('<span class="badge b-on">常驻内存</span>');
+      else tags.push('<span class="badge b-off">未常驻内存</span>');
+      if(it.id==='vosk'&&it.resident_by==='wake'&&!it.in_use) tags.push('<span class="badge b-busy">唤醒监听</span>');
+      if(!it.verified) tags.push('<span class="badge b-busy">待校验</span>');
     }else{
-      if(!it.installed) badge='<span class="badge b-off">未安装</span>';
-      else if(it.verified) badge='<span class="badge b-on">已安装 · 校验通过</span>';
-      else badge='<span class="badge b-busy">已安装 · 待校验</span>';
+      tags.push('<span class="badge b-off">未安装</span>');
+    }
+    if(it.id==='vosk'){
+      if(!it.installed) acts+='<button onclick="vmDownload(&#39;vosk&#39;)">重试下载 '+vmMb(it.download_mb)+'</button>';
+      else if(d.engine!=='vosk') acts+='<button class="ghost" onclick="vmUse(&#39;vosk&#39;)">切到 Vosk</button>';
+    }else{
       if(!it.installed){
         acts+='<button onclick="vmDownload(&#39;sensevoice&#39;)">下载 '+vmMb(it.download_mb)+'</button>';
       }else{
@@ -1344,16 +1353,19 @@ function vmRender(d){
         acts+='<button class="ghost" onclick="vmDelete(&#39;sensevoice&#39;)">删除</button>';
       }
     }
-    var when = (it.verified_at && it.id==='sensevoice') ? ('校验时间：'+it.verified_at) : '';
-    html+='<div style="border-bottom:1px solid #eee;padding:10px 0">'
-      +'<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">'
-      +'<b>'+esc(it.name)+'</b><span class="sub">占用 '+vmMb(it.size_mb)+'</span>'
-      +badge+'<span style="flex:1"></span>'+acts+'</div>'
-      +'<div class="hint">'+esc(it.desc)+'</div>'
-      +'<div class="sub">目录：'+esc(it.path)+(when?('　'+esc(when)):'')+'</div></div>';
+    html+='<div style="border-bottom:1px solid #eee;padding:12px 0">'
+      +'<div style="margin-bottom:8px"><b>'+esc(it.name)+'</b>'
+      +' <span class="sub">'+vmMb(it.size_mb)+'</span></div>'
+      +'<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'
+      +tags.join('')+'<span style="flex:1"></span>'+acts+'</div></div>';
   });
-  html+='<div class="sub" style="margin-top:10px">当前引擎：<b>'+esc(vmEngineName(d.effective))+'</b>'
-       +'　磁盘剩余 '+vmMb(d.free_mb)+'　下载源：hf-mirror.com / pypi.org</div>';
+  var kw = d.keep_warm !== false;
+  html+='<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">'
+       +'<span class="sub">当前使用：<b>'+esc(vmEngineName(d.effective))+'</b></span>'
+       +'<span style="flex:1"></span>'
+       +(kw ? '<button class="ghost" onclick="vmKeepWarm(false)">切到冷启动</button>'
+            : '<button class="ghost" onclick="vmKeepWarm(true)">切到常驻内存</button>')
+       +'</div>';
   if($('vmList')) $('vmList').innerHTML=html;
   if($('vmThreads')&&d.threads) $('vmThreads').value=String(d.threads);
 }
@@ -1373,18 +1385,24 @@ function vmAct(path,body){
 }
 function vmDownload(id){
   if(id==='vosk'){
-    if(!confirm('下载 Vosk 模型约 52MB（模型 42MB + 推理库 7MB），只用于唤醒词监听；语音指令请用 SenseVoice。开始？')) return;
-  }else if(!confirm('下载 SenseVoice 约 253MB（模型 239MB + 推理库 14MB），下载期间语音指令暂不可用（唤醒仍可用）。开始下载？')) return;
+    if(!confirm('下载 Vosk 模型约 52MB？')) return;
+  }else if(!confirm('下载 SenseVoice 约 253MB？下载期间语音指令暂不可用。')){ return; }
   vmAct('/api/voice-models/download',{id:id});
 }
 function vmVerify(id){ vmAct('/api/voice-models/verify',{id:id}); }
 function vmDelete(id){
-  if(!confirm('删除已下载的 SenseVoice 模型与推理库？删除后语音指令会提示去下载；唤醒词不受影响。')) return;
+  if(!confirm('删除 SenseVoice 模型？')) return;
   vmAct('/api/voice-models/delete',{id:id});
 }
 function vmUse(engine){
-  if(engine==='vosk'&&!confirm('Vosk 在这台小主机上单句约 7 秒，只建议排障用；语音指令请用 SenseVoice。仍要切换？')) return;
+  if(engine==='vosk'&&!confirm('切换到 Vosk？单句识别约 7 秒。')) return;
   vmAct('/api/voice-models/use',{engine:engine});
+}
+function vmKeepWarm(keep){
+  post('/api/voice-models/keep-warm',{keep_warm:!!keep},function(r){
+    if(!r||!r.ok){ msg('vmMsg',(r&&r.error)||'操作失败',false); loadModels(); return; }
+    msg('vmMsg',keep?'已切到常驻内存':'已切到冷启动',true); loadModels();
+  });
 }
 function vmPollStart(){
   if(VM_TIMER) return;
@@ -1520,7 +1538,7 @@ function plState(st){
       '），插件已停用：启用和上传都会被拒绝。需要系统允许非特权用户命名空间（bwrap）。</div>';
   }
   if(!ps.length){
-    box.innerHTML=warn+'<div class="hint">还没装插件。上传一个 .py（单文件插件）试试，或者先用官方示例「天气」。</div>';
+    box.innerHTML=warn+'<div class="hint">还没装插件</div>';
     return;
   }
   var html=warn+'<table style="width:100%;border-collapse:collapse">'+
@@ -1545,7 +1563,7 @@ function plState(st){
       '<td>'+ops+'</td>'+
       '</tr>';
   });
-  html+='</table><p class="hint">停用=桌面不显示（数据保留）；卸载=删掉插件目录，数据默认保留。内置插件只能停用。</p>';
+  html+='</table>';
   box.innerHTML=html;
   var bs=box.querySelectorAll('button[data-pl]');
   for(var i=0;i<bs.length;i++){
@@ -1757,21 +1775,61 @@ $('btnSave').onclick=function(){
   try{ tvSave(true); }catch(e){}
   post('/api/config',collect(),function(r){
   msg('msg2',r.ok?'配置已保存。':r.error,r.ok);
-  // 存完立刻回读一次：让「已保存账号」那行马上变成新值，而不是等用户自己
-  // 刷新页面去猜有没有生效。密码框也顺手清空（值是留空=不修改的语义）。
-  if(r.ok){ if($('nasPass')) $('nasPass').value=''; loadConf(); }
+  if(r.ok) loadConf();
   setTimeout(refresh,800);});};
+if($('btnNasSave')) $('btnNasSave').onclick=function(){
+  msg('nasMsg','正在保存相册设置…',true);
+  post('/api/config',{
+    nas_user:($('nasUser')||{value:''}).value.trim(),
+    nas_pass:($('nasPass')||{value:''}).value
+  },function(r){
+    msg('nasMsg',r.ok?'相册设置已保存。':r.error,r.ok);
+    if(r.ok){ if($('nasPass')) $('nasPass').value=''; loadConf(); }
+  });};
 $('btnInstall').onclick=function(){msg('msg2','正在启动安装任务...',true);
   post('/api/install',{},function(r){msg('msg2',r.ok?'安装任务已启动，可在下方日志查看进度':r.error,r.ok);
     setTimeout(refresh,800);});};
-$('btnDiag').onclick=function(){
-  $('diag').textContent='正在检测...';
-  fetch('/api/login-diag',{credentials:'same-origin'}).then(function(r){return r.json();})
+function loadDiag(){
+  var st=$('diagState');
+  fetch('/api/diag-log?lines=300',{credentials:'same-origin'})
+    .then(function(r){return r.json();})
     .then(function(r){
       if(r.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
-      $('diag').textContent=(r.diag&&r.diag.length)?r.diag.join('\\n'):'未发现异常';
-    }).catch(function(){$('diag').textContent='检测失败，请查看面板服务日志';});
-  setTimeout(refresh,800);};
+      var lines=r.lines||[];
+      var text=lines.length?lines.join('\\n'):'暂无操作记录。执行面板操作后，这里会记录：操作内容、执行的命令/接口、成功或失败、失败原因、耗时和关键输出。';
+      if(r.login_diag&&r.login_diag.length)
+        text+='\\n\\n── 当前环境诊断 ──\\n'+r.login_diag.join('\\n');
+      diagText=text;
+      if($('diag').textContent!==text) $('diag').textContent=text;
+      if(st) st.textContent=lines.length?('最近 '+lines.length+' 条 · '+(r.path||'')):'暂无记录';
+      if(r.log) setIfChanged($('log'),r.log,true);
+    }).catch(function(){
+      if(st) st.textContent='读取失败';
+      if($('diag').textContent==='-'||!diagText) $('diag').textContent='读取诊断日志失败，请检查面板服务是否运行';
+    });
+}
+function copyDiagText(){
+  var full=diagText||($('diag').textContent||'');
+  var raw=($('log')&&$('log').textContent)?$('log').textContent:'';
+  if(raw&&raw!=='-') full+='\\n\\n── 安装 / 面板原始日志 ──\\n'+raw;
+  var done=function(ok){
+    var st=$('diagState');
+    if(st) st.textContent=ok?'已复制全部日志，可直接粘贴':'复制失败，请长按日志手动全选复制';
+  };
+  if(navigator.clipboard&&window.isSecureContext){
+    navigator.clipboard.writeText(full).then(function(){done(true);},function(){done(false);});
+    return;
+  }
+  try{
+    var ta=document.createElement('textarea');
+    ta.value=full; ta.style.position='fixed'; ta.style.left='-9999px';
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    done(document.execCommand('copy'));
+    document.body.removeChild(ta);
+  }catch(e){done(false);}
+}
+$('btnDiag').onclick=function(){loadDiag();};
+$('btnDiagCopy').onclick=function(){copyDiagText();};
 
 // ---- 视频 / 音频驱动 ----
 var HWBUSY=false;
@@ -1780,7 +1838,10 @@ function hwBadge(id,ok,txt){var e=$(id);if(!e)return;e.textContent=txt;
 function hwMB(n){return n?(n>1048576?(n/1048576).toFixed(1)+'MB':Math.round(n/1024)+'KB'):'';}
 function hwRender(d){
   var v=d.video||{}, a=d.audio||{};
-  hwBadge('hwv',!!v.ok,v.ok?'硬解正常':'硬解不可用');
+  hwBadge('hwv',!!v.ok,v.ok?'硬解正常':(v.software_only?'软件解码':'硬解不可用'));
+  var fixBtn=$('hwFix'), rollBtn=$('hwRoll');
+  if(fixBtn) fixBtn.style.display=v.software_only?'none':'';
+  if(rollBtn) rollBtn.style.display=v.software_only?'none':'';
   hwBadge('hwa',!!a.ok,a.ok?'正常':'异常');
   if($('hwtime')) $('hwtime').textContent=d.ts?('检测于 '+(new Date(d.ts*1000)).toLocaleTimeString()+(d.cached?'（缓存）':'')):'';
   var used=null;
@@ -1796,7 +1857,8 @@ function hwRender(d){
   var pk=[];
   Object.keys(v.pkgs||{}).forEach(function(k){pk.push(k+' '+v.pkgs[k]);});
   var tamper=(v.tampered||{})[v.pkg]||[];
-  var pkgTxt=(pk.join('；')||'—')+'；文件校验：'+(tamper.length?'被第三方替换':'与系统软件包一致');
+  var pkgTxt=(pk.join('；')||'—');
+  if(!v.software_only) pkgTxt+='；文件校验：'+(tamper.length?'被第三方替换':'与系统软件包一致');
   var audioTxt=(a.reason||'—')+((a.modules&&a.modules.length)?('（内核模块：'+a.modules.join('、')+'）'):'');
   var good=(v.backups||[]).filter(function(b){return b.tag==='ok'&&b.files_ok;});
   var bkTxt=good.length?(good.length+' 份，最近 '+good[0].time):'暂无（检测到正常时会自动建立）';
@@ -1807,7 +1869,7 @@ function hwRender(d){
     if(g.is_active) txt+=' ← 当前显示';
     return txt;
   }).join('；')||'—';
-  var rows=[['显示输出',gpuTxt],['视频硬解',v.reason||'—'],['驱动文件',drv],['驱动包',pkgTxt],
+  var rows=[['显示输出',gpuTxt],[v.software_only?'视频解码':'视频硬解',v.reason||'—'],['驱动文件',drv],['驱动包',pkgTxt],
             ['音频驱动',audioTxt],['可用备份',bkTxt]];
   var working=v.working_gpu||{}, active=v.active_gpu||{};
   if(working.label&&active.label&&working.pci!==active.pci){
@@ -1822,7 +1884,7 @@ function hwRender(d){
   var raw=$('hwraw');
   if(raw){
     if(!v.ok&&(v.key_lines||[]).length)
-      raw.innerHTML='<div class="warn"><b>libva 原始报错：</b><br>'+
+      raw.innerHTML='<div class="warn"><b>libva 报错：</b><br>'+
         v.key_lines.map(function(x){return esc(x);}).join('<br>')+'</div>';
     else setIfChanged(raw,'',false);
   }
@@ -1870,7 +1932,7 @@ var AIBUSY=false, AIHIST=[];
 function aiPaint(){
   var box=$('aiLog'); if(!box) return;
   if(!AIHIST.length){
-    box.innerHTML='<span class="hint">还没有对话。下面输入问题，或从电视上用语音提问。</span>';
+    box.innerHTML='<span class="hint">还没有对话</span>';
     return;
   }
   var h='';
@@ -1883,34 +1945,57 @@ function aiPaint(){
   box.innerHTML=h;
   box.scrollTop=box.scrollHeight;
 }
+var AISTATUS=null, AIPOLL=null;
+function aiMode(){
+  var m=$('aiMode'); return m?m.value:'default';
+}
+function aiModeToggle(){
+  if($('aiCustom')) $('aiCustom').style.display=aiMode()==='custom'?'':'none';
+  aiModeHint();
+}
+function aiModeHint(){
+  var h=$('aiModeHint'); if(!h) return;
+  var d=AISTATUS||{};
+  if(aiMode()!=='default' || d.enabled===false){ h.textContent=''; return; }
+  if(d.api_mode==='default' && d.default_model){
+    h.textContent='当前：'+d.default_model+(d.default_ms?(' · '+d.default_ms+' ms'):'');
+  }else if(d.api_mode==='default' && d.default_testing){
+    h.textContent='正在测速选模型…';
+  }else{
+    h.textContent='';
+  }
+}
 function aiFill(d){
   if(!d) return;
   if(d.auth_required){location.href=(window._ftvP||function(u){return u})('/login');return;}
+  AISTATUS=d;
+  var mode=d.api_mode||'default';
+  if($('aiMode')) $('aiMode').value=mode;
+  aiModeToggle();
   var b=$('aiSt'), note=$('aiNote');
   if(b){
     if(d.enabled===false){
       b.className='badge b-off'; b.textContent='已关闭';
-      if(note) note.textContent='面板里关掉了，电视提问会直接说已关闭；桌面插件不受影响';
+      if(note) note.textContent='';
       if($('aiSend')) $('aiSend').disabled=true;
-      return;
-    }
-    if(d.configured){
+    }else if(d.configured){
       b.className='badge b-on'; b.textContent='就绪';
-      if(note) note.textContent=(d.model||'—')+(d.base?(' · '+d.base):'');
+      if(note) note.textContent=(d.model||'—')+(mode==='default'?' · Kilo 网关':(d.base?(' · '+d.base):''));
       if($('aiSend')) $('aiSend').disabled=false;
     }else{
-      b.className='badge b-off'; b.textContent='未配置';
-      if(note) note.textContent=d.error||'填好接口地址和模型就能用';
+      b.className='badge b-off';
+      b.textContent=(mode==='default'&&d.default_testing)?'测速中':'未配置';
+      if(note) note.textContent=d.error||'';
       if($('aiSend')) $('aiSend').disabled=true;
     }
   }
-  // 只在输入框还空着时回填，别把用户正在改的内容冲掉
-  if($('aiBase') && !$('aiBase').value) $('aiBase').value=d.base||'';
-  if($('aiModel') && !$('aiModel').value) $('aiModel').value=d.model||'';
+  // 只在输入框还空着时回填，别把用户正在改的内容冲掉；自定义字段单独存。
+  if($('aiBase') && !$('aiBase').value) $('aiBase').value=d.custom_base||'';
+  if($('aiModel') && !$('aiModel').value) $('aiModel').value=d.custom_model||'';
   if($('aiPrompt') && !$('aiPrompt').value) $('aiPrompt').value=d.prompt||'';
   if($('aiEnabled')) $('aiEnabled').value=d.enabled===false?'0':'1';
-  if($('aiSearchMode')) $('aiSearchMode').value=d.search_mode||'server';
-  if($('aiReasoning')) $('aiReasoning').value=d.reasoning||'low';
+  if($('aiSearchMode')) $('aiSearchMode').value=d.search_mode||(mode==='default'?'local':'server');
+  if($('aiReasoning')) $('aiReasoning').value=d.reasoning||'off';
   if($('aiSearchEngine') && d.search_engine) $('aiSearchEngine').value=d.search_engine;
   if($('aiSearchBase') && !$('aiSearchBase').value) $('aiSearchBase').value=d.search_base||'';
   if($('aiCity') && !$('aiCity').value) $('aiCity').value=d.weather_city||'';
@@ -1919,6 +2004,11 @@ function aiFill(d){
   if($('aiKeyHint')) $('aiKeyHint').textContent=d.has_key
     ? ('已保存 '+d.key+'（留空不改）') : '尚未保存密钥（本地模型可留空）';
   if($('aiSend') && !d.configured) $('aiSend').disabled=true;
+  if(AIPOLL){ clearTimeout(AIPOLL); AIPOLL=null; }
+  if(mode==='default' && d.enabled!==false && !d.configured
+     && (!d.default_tested_at || d.default_testing)){
+    AIPOLL=setTimeout(aiLoad, 2000);
+  }
 }
 function aiLoad(){
   fetch('/api/ai/status',{credentials:'same-origin'}).then(function(r){return r.json();})
@@ -1956,10 +2046,9 @@ function aiProbeList(fill){
   });
 }
 function aiSave(){
+  var mode=aiMode();
   var body={
-    base:($('aiBase')?$('aiBase').value:''),
-    key:($('aiKey')?$('aiKey').value:''),
-    model:($('aiModel')?$('aiModel').value:''),
+    api_mode:mode,
     prompt:($('aiPrompt')?$('aiPrompt').value:''),
     enabled:($('aiEnabled')?$('aiEnabled').value:'1'),
     search_mode:($('aiSearchMode')?$('aiSearchMode').value:'server'),
@@ -1968,8 +2057,13 @@ function aiSave(){
     search_key:($('aiSearchKey')?$('aiSearchKey').value:''),
     search_base:($('aiSearchBase')?$('aiSearchBase').value:''),
     weather_city:($('aiCity')?$('aiCity').value:''),
-    reasoning:($('aiReasoning')?$('aiReasoning').value:'low')
+    reasoning:($('aiReasoning')?$('aiReasoning').value:'off')
   };
+  if(mode==='custom'){
+    body.base=($('aiBase')?$('aiBase').value:'');
+    body.key=($('aiKey')?$('aiKey').value:'');
+    body.model=($('aiModel')?$('aiModel').value:'');
+  }
   msg('aiSaveMsg','保存中…',true);
   post('/api/ai/config',body,function(r){
     if(!r||r.ok===false){ msg('aiSaveMsg',(r&&r.error)||'保存失败',false); return; }
@@ -1991,8 +2085,7 @@ function aiSend(){
   if($('aiSend')) $('aiSend').disabled=true;
   msg('aiMsg','已提交，等接口返回…',true);
   var t0=Date.now();
-  var hist=AIHIST.slice(0,-1).map(function(x){return {q:x.q,a:x.a};});
-  post('/api/ai/chat',{q:q,history:hist},function(r){
+  post('/api/ai/chat',{q:q},function(r){
     AIBUSY=false;
     if($('aiSend')) $('aiSend').disabled=false;
     if(!r||r.ok===false){
@@ -2014,7 +2107,10 @@ if($('aiModelSel')) $('aiModelSel').onchange=function(){
   if($('aiModel')) $('aiModel').value=this.value;};
 if($('aiSend')) $('aiSend').onclick=aiSend;
 if($('aiClear')) $('aiClear').onclick=function(){
-  AIHIST=[]; aiPaint(); msg('aiMsg','已清空',true);};
+  post('/api/ai/clear',{},function(r){
+    if(!r||r.ok===false){msg('aiMsg',(r&&r.error)||'清空失败',false);return;}
+    AIHIST=[]; aiPaint(); msg('aiMsg','已清空',true);
+  });};
 aiLoad();
 
 // ---------------- 回答语音（播音腔音色） ----------------
@@ -2069,6 +2165,37 @@ if($('ttTest')) $('ttTest').onclick=function(){
 };
 ttLoad();
 
+// ---------------- 卡片折叠（避免整页平铺太长） ----------------
+var CARD_OPEN={};
+try{CARD_OPEN=JSON.parse(localStorage.getItem('fnTvCards')||'{}')||{};}catch(e){}
+function cardKey(c){
+  var h=c.querySelector('h2');
+  return c.getAttribute('data-tab')+'|'+(h?h.textContent.trim():'');
+}
+function setCardOpen(c,open){
+  if(open) c.classList.remove('collapsed'); else c.classList.add('collapsed');
+  CARD_OPEN[cardKey(c)]=!!open;
+  try{localStorage.setItem('fnTvCards',JSON.stringify(CARD_OPEN));}catch(e){}
+}
+(function(){
+  var cs=document.querySelectorAll('.card[data-tab]');
+  for(var i=0;i<cs.length;i++){
+    (function(c){
+      var h=c.querySelector('h2');
+      setCardOpen(c, !!CARD_OPEN[cardKey(c)]);
+      if(h) h.onclick=function(){ setCardOpen(c, c.classList.contains('collapsed')); };
+    })(cs[i]);
+  }
+  if($('cardsExpand')) $('cardsExpand').onclick=function(){
+    var cs=document.querySelectorAll('.card[data-tab]');
+    for(var i=0;i<cs.length;i++) if(cs[i].style.display!=='none') setCardOpen(cs[i],true);
+  };
+  if($('cardsCollapse')) $('cardsCollapse').onclick=function(){
+    var cs=document.querySelectorAll('.card[data-tab]');
+    for(var i=0;i<cs.length;i++) if(cs[i].style.display!=='none') setCardOpen(cs[i],false);
+  };
+})();
+
 // ---------------- 分类标签 ----------------
 function showTab(name){
   var cs=document.querySelectorAll('.card[data-tab]');
@@ -2081,6 +2208,12 @@ function showTab(name){
     bs[k].className='tab'+(bs[k].getAttribute('data-tab')===name?' on':'');
   }
   try{localStorage.setItem('fnTvTab',name);}catch(e){}
+  if(name==='diag'){
+    loadDiag();
+    if(!diagTimer) diagTimer=setInterval(loadDiag,3000);
+  }else if(diagTimer){
+    clearInterval(diagTimer); diagTimer=null;
+  }
 }
 (function(){
   var bs=document.querySelectorAll('.tabs .tab');
@@ -2093,6 +2226,42 @@ function showTab(name){
 })();
 
 // ---------------- 影视TV 设置 ----------------
+function autoServer(raw, kind){
+  raw=(raw||'').trim();
+  if(!raw) return '';
+  var scheme='http://', rest=raw;
+  var i=raw.indexOf('://');
+  if(i>=0){ scheme=raw.slice(0,i+3); rest=raw.slice(i+3); }
+  var slash=rest.indexOf('/');
+  var hostport=slash>=0?rest.slice(0,slash):rest;
+  var path=slash>=0?rest.slice(slash):'';
+  if(hostport && scheme==='http://'){
+    var hasPort=hostport.charAt(0)==='['?hostport.indexOf(']:')>=0:hostport.indexOf(':')>=0;
+    if(!hasPort){
+      if(hostport.charAt(0)!=='[' && hostport.split(':').length>2) hostport='['+hostport+']';
+      hostport+=':5666';
+    }
+  }
+  while(path.length>1 && path.charAt(path.length-1)==='/') path=path.slice(0,-1);
+  if(kind==='media'){
+    if(path.slice(-2)==='/v'){
+      path=path.slice(0,-2);
+      while(path.length>1 && path.charAt(path.length-1)==='/') path=path.slice(0,-1);
+    }
+  } else if(kind==='music'){
+    if(!path || path==='/') path='/music';
+  }
+  if(path==='/') path='';
+  return scheme+hostport+path;
+}
+function autoServerInput(id, kind){
+  var el=$(id);
+  if(!el) return '';
+  el.value=autoServer(el.value, kind);
+  return el.value;
+}
+if($('tvServer')) $('tvServer').addEventListener('blur', function(){ autoServerInput('tvServer','media'); });
+if($('muServer')) $('muServer').addEventListener('blur', function(){ autoServerInput('muServer','music'); });
 function tvMsg(text, ok){
   var el=$('tvMsg');
   if(!el) return;
@@ -2124,14 +2293,13 @@ function loadMediaTv(){
       }
       if($('tvWho')) $('tvWho').textContent=(d.username?('账号 '+d.username+' · '):'')+
         (d.server?('服务器 '+d.server):'还没填服务器');
-      if($('tvPath')) $('tvPath').textContent=d.path||'（还没生成）';
     }).catch(function(){});
 }
 if($('pairOpen')){
   $('pairOpen').onclick=function(){
     post('/api/remote/pair', {seconds:120}, function(r){
       if(!r||r.ok===false){ msg('pairMsg',(r&&r.error)||'打开失败',false); return; }
-      msg('pairMsg','已打开，2 分钟内可以在手机上重新扫码/扫描设备',true);
+      msg('pairMsg','已打开，配对码 '+(r.pair_code||'')+'，请在手机端「扫描局域网」后输入配对码',true);
       loadPair();
     });
   };
@@ -2140,14 +2308,202 @@ function loadPair(){
   fetch('/api/remote/ping',{credentials:'same-origin'}).then(function(r){return r.json();})
     .then(function(r){
       var st=$('pairState'); if(!st) return;
-      if(r&&r.pair_left>0){ st.textContent='配对窗口开放中，还剩 '+r.pair_left+' 秒'; }
-      else { st.textContent='配对窗口已关闭（已配对的手机不受影响）'; }
+      var cd=$('pairCode');
+      if(r&&r.pair_left>0){
+        st.textContent='配对窗口开放中，还剩 '+r.pair_left+' 秒';
+        if(cd) cd.textContent=(r.pair_code&&/^[0-9]{4}$/.test(r.pair_code))?r.pair_code:'—';
+      } else {
+        st.textContent='配对窗口已关闭（已配对的手机不受影响）';
+        if(cd) cd.textContent='—';
+      }
     }).catch(function(){});
 }
 loadPair();
+setInterval(loadPair, 3000);
+// ---------------- 遥控器设备 / 应用分组 / 权限 / 时段 ----------------
+var RD={devices:[],groups:[],apps:[]};
+var RD_DAYS=['一','二','三','四','五','六','日'];
+var RD_OPEN={};
+try{RD_OPEN=JSON.parse(localStorage.getItem('fnTvRdOpen')||'{}')||{};}catch(e){}
+function rdDevTitle(d){
+  var a=(d.alias||'').trim();
+  return a?a:('设备 #'+String(d.num||0));
+}
+function toggleRdDev(id){
+  var card=document.querySelector('[data-rddev="'+id+'"]'); if(!card) return;
+  var open=!card.classList.contains('open');
+  if(open) card.classList.add('open'); else card.classList.remove('open');
+  RD_OPEN[id]=open;
+  try{localStorage.setItem('fnTvRdOpen',JSON.stringify(RD_OPEN));}catch(e){}
+}
+function rdNames(){return RD.apps.length?RD.apps:[];}
+function rdAppBoxes(prefix,selected,onchange){
+  selected=selected||[];
+  if(!rdNames().length) return '<span class="sub">（还没读取到应用列表）</span>';
+  var h='';
+  for(var i=0;i<RD.apps.length;i++){
+    var n=RD.apps[i];
+    h+='<label style="display:inline-block;min-width:120px;margin:2px 8px 2px 0">'+
+      '<input type="checkbox" class="'+prefix+'" value="'+esc(n)+'"'+(selected.indexOf(n)>=0?' checked':'')+'> '+esc(n)+'</label>';
+  }
+  return h;
+}
+function rdGroupBoxes(selected){
+  selected=selected||[];
+  if(!RD.groups.length) return '<span class="sub">（还没有分组）</span>';
+  var h='';
+  for(var i=0;i<RD.groups.length;i++){
+    var g=RD.groups[i];
+    h+='<label style="margin-right:12px"><input type="checkbox" class="rdBlkGroup" value="'+esc(g.id)+'"'+(selected.indexOf(g.id)>=0?' checked':'')+'> '+esc(g.name)+'</label>';
+  }
+  return h;
+}
+function renderRd(){
+  var gs=$('rdGroups');
+  if(gs){
+    var gh='<h3 style="margin:12px 0 4px">应用分组</h3>';
+    if(!RD.groups.length) gh+='<div class="sub" style="margin-bottom:6px">还没有分组</div>';
+    for(var i=0;i<RD.groups.length;i++){
+      var g=RD.groups[i];
+      gh+='<details class="rd-group" data-rgroup="'+esc(g.id)+'"'+(!g.id?' open':'')+'><summary>'+esc(g.name||'新分组')+'<span class="sub">'+((g.apps||[]).length)+' 个应用</span></summary>'+
+        '<div class="rd-gbody"><div class="row"><label>分组名称</label><input type="text" class="rdGName" value="'+esc(g.name||'')+'" style="width:180px">'+
+        '<button class="ghost" onclick="saveRdGroup(&#39;'+esc(g.id)+'&#39;)">保存分组</button>'+
+        ' <button class="ghost" onclick="delRdGroup(&#39;'+esc(g.id)+'&#39;)">删除</button></div>'+
+        '<div class="row" style="align-items:flex-start"><label>包含应用</label><div>'+rdAppBoxes('rdGApp',g.apps||[])+'</div></div></div></details>';
+    }
+    gs.innerHTML=gh;
+  }
+  var box=$('remoteDevices'); if(!box) return;
+  if(!RD.devices.length){ box.innerHTML='<div class="sub">还没有已配对的遥控器</div>'; return; }
+  var list=RD.devices.slice().sort(function(a,b){
+    var aa=(a.alias||'').trim(), bb=(b.alias||'').trim();
+    if(aa&&!bb) return -1;
+    if(!aa&&bb) return 1;
+    if(aa&&bb) return aa.localeCompare(bb,'zh-CN',{numeric:true});
+    return (parseInt(a.num||0,10)||0)-(parseInt(b.num||0,10)||0);
+  });
+  var h='';
+  for(var k=0;k<list.length;k++){
+    var d=list[k], sc=d.schedule||{};
+    var days=sc.days||[1,2,3,4,5,6,7];
+    var alias=(d.alias||'').trim(), num=String(d.num||0);
+    h+='<div class="rd-dev'+(RD_OPEN[d.id]?' open':'')+'" data-rddev="'+esc(d.id)+'">'+
+      '<div class="rd-head" onclick="toggleRdDev(&#39;'+esc(d.id)+'&#39;)">'+
+      '<span class="rd-title">'+esc(alias||('设备 #'+num))+'</span>'+
+      '<button class="rd-pencil" title="重命名" aria-label="重命名" onclick="event.stopPropagation();openRdRename(&#39;'+esc(d.id)+'&#39;)">'+
+      '<svg viewBox="0 0 24 24" width="15" height="15"><path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg></button>'+
+      '<span class="badge '+(d.online?'b-on':'b-off')+'">'+(d.online?'在线':'离线')+'</span>'+
+      '<span class="rd-ip">'+esc(d.ip||'')+'</span>'+
+      '<span class="rd-caret"></span></div>'+
+      '<div class="rd-rename" onclick="event.stopPropagation()">'+
+      '<input type="text" class="rdAlias" value="'+esc(d.alias||'')+'" placeholder="输入名称，留空恢复系统命名" maxlength="60">'+
+      '<button class="ghost" onclick="saveRdRename(&#39;'+esc(d.id)+'&#39;)">保存</button>'+
+      '<button class="ghost" onclick="closeRdRename(&#39;'+esc(d.id)+'&#39;)">取消</button></div>'+
+      '<div class="rd-body">'+
+      '<div class="row"><label><input type="checkbox" class="rdShow" style="width:auto"'+(d.show_status?' checked':'')+'> 允许查看电视当前应用和播放内容</label></div>'+
+      '<div class="row" style="align-items:flex-start"><label>禁止打开的分组</label><div>'+rdGroupBoxes(d.blocked_groups||[])+'</div></div>'+
+      '<details style="margin:6px 0"><summary>单独禁止的应用（'+((d.blocked_apps||[]).length)+' 个）</summary><div style="margin-top:6px">'+rdAppBoxes('rdBlkApp',d.blocked_apps||[])+'</div></details>'+
+      '<div class="row" style="align-items:center;flex-wrap:wrap"><label><input type="checkbox" class="rdSchedOn" style="width:auto"'+(sc.enabled?' checked':'')+'> 限制使用时段</label>'+
+      '<span class="rdDays">';
+    for(var di=1;di<=7;di++){
+      h+='<label style="margin-right:6px"><input type="checkbox" class="rdDay rdDay'+di+'" style="width:auto" value="'+di+'"'+(days.indexOf(di)>=0?' checked':'')+'> 周'+RD_DAYS[di-1]+'</label>';
+    }
+    h+='<input type="time" class="rdStart" value="'+esc(sc.start||'08:00')+'"> 至 <input type="time" class="rdEnd" value="'+esc(sc.end||'22:00')+'"></span></div>'+
+      '<div class="row"><button class="ghost" onclick="saveRdDev(&#39;'+esc(d.id)+'&#39;)">保存该设备</button>'+
+      ' <button class="ghost" onclick="delRdDev(&#39;'+esc(d.id)+'&#39;)">移除此设备</button></div></div></div>';
+  }
+  box.innerHTML=h;
+}
+function loadRdApps(cb){
+  fetch('/api/tv-apps',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+    var names=[];
+    var arr=(d&&d.apps)||[];
+    for(var i=0;i<arr.length;i++){ if(arr[i]&&arr[i].name) names.push(String(arr[i].name)); }
+    RD.apps=names;
+    if(cb) cb();
+  }).catch(function(){ if(cb) cb(); });
+}
+function loadRd(){
+  loadRdApps(function(){
+    fetch('/api/remote/devices',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+      if(!d||d.ok===false){ msg('remoteDevMsg',(d&&d.error)||'读取设备失败',false); return; }
+      RD.devices=d.devices||[]; RD.groups=d.groups||[];
+      renderRd();
+    }).catch(function(){ msg('remoteDevMsg','读取设备失败',false); });
+  });
+}
+function rdBlkBox(dev){ return dev.querySelectorAll? dev.querySelectorAll('.rdBlkGroup:checked'):[]; }
+function openRdRename(id){
+  var card=document.querySelector('[data-rddev="'+id+'"]'); if(!card) return;
+  card.classList.add('renaming');
+  var inp=card.querySelector('.rdAlias'); if(inp){ inp.focus(); inp.select(); }
+}
+function closeRdRename(id){
+  var card=document.querySelector('[data-rddev="'+id+'"]'); if(card) card.classList.remove('renaming');
+}
+function saveRdRename(id){
+  var card=document.querySelector('[data-rddev="'+id+'"]'); if(!card) return;
+  var alias=card.querySelector('.rdAlias').value||'';
+  post('/api/remote/devices',{action:'update_device',id:id,alias:alias},function(r){
+      if(!r||r.ok===false){ msg('remoteDevMsg',(r&&r.error)||'重命名失败',false); return; }
+      var nm=alias.trim();
+      msg('remoteDevMsg',nm?('已重命名为「'+nm+'」'):'已恢复系统命名',true); loadRd();
+  });
+}
+function saveRdDev(id){
+  var card=document.querySelector('[data-rddev="'+id+'"]'); if(!card) return;
+  var show=card.querySelector('.rdShow').checked;
+  var bg=[],ba=[],days=[];
+  var cg=card.querySelectorAll('.rdBlkGroup'); for(var i=0;i<cg.length;i++) if(cg[i].checked) bg.push(cg[i].value);
+  var ca=card.querySelectorAll('.rdBlkApp'); for(var j=0;j<ca.length;j++) if(ca[j].checked) ba.push(ca[j].value);
+  for(var di=1;di<=7;di++){
+    var el=card.querySelector('.rdDay'+di); if(el&&el.checked) days.push(di);
+  }
+  if(!days.length) days=[1,2,3,4,5,6,7];
+  var sched={enabled:card.querySelector('.rdSchedOn').checked,days:days,
+    start:card.querySelector('.rdStart').value||'08:00',end:card.querySelector('.rdEnd').value||'22:00'};
+  post('/api/remote/devices',{action:'update_device',id:id,show_status:show,
+    blocked_groups:bg,blocked_apps:ba,schedule:sched},function(r){
+      if(!r||r.ok===false){ msg('remoteDevMsg',(r&&r.error)||'保存失败',false); return; }
+      msg('remoteDevMsg','已保存',true); loadRd();
+  });
+}
+function delRdDev(id){
+  if(!confirm('移除后这台遥控器需要重新配对才能使用。确定移除？')) return;
+  post('/api/remote/devices',{action:'delete_device',id:id},function(r){
+    if(!r||r.ok===false){ msg('remoteDevMsg',(r&&r.error)||'移除失败',false); return; }
+    msg('remoteDevMsg','已移除',true); loadRd();
+  });
+}
+function saveRdGroup(id){
+  var card=document.querySelector('[data-rgroup="'+id+'"]'); if(!card) return;
+  var name=card.querySelector('.rdGName').value||'';
+  var apps=[],els=card.querySelectorAll('.rdGApp');
+  for(var i=0;i<els.length;i++) if(els[i].checked) apps.push(els[i].value);
+  post('/api/remote/devices',{action:'save_group',id:id,name:name,apps:apps},function(r){
+    if(!r||r.ok===false){ msg('remoteDevMsg',(r&&r.error)||'保存分组失败',false); return; }
+    msg('remoteDevMsg','分组已保存',true); loadRd();
+  });
+}
+function delRdGroup(id){
+  if(!confirm('删除分组？设备上对该分组的禁用也会一并移除。')) return;
+  post('/api/remote/devices',{action:'delete_group',id:id},function(r){
+    if(!r||r.ok===false){ msg('remoteDevMsg',(r&&r.error)||'删除分组失败',false); return; }
+    msg('remoteDevMsg','分组已删除',true); loadRd();
+  });
+}
+if($('rdAddGroup')){
+  $('rdAddGroup').onclick=function(){
+    RD.groups.push({id:'',name:'新分组',apps:[]});
+    renderRd();
+  };
+}
+if($('rdRefresh')) $('rdRefresh').onclick=loadRd;
+loadRd();
+
 if($('tvSave')){
   $('tvSave').onclick=function(){
-    var body={server:($('tvServer').value||'').trim(), username:($('tvUser').value||'').trim(),
+    var body={server:autoServerInput('tvServer','media'), username:($('tvUser').value||'').trim(),
       password:($('tvPass').value||''),
       decode_mode:$('tvDecode').value, quality:$('tvQuality').value,
       aspect:$('tvAspect').value, audio_channels:$('tvChan').value,
@@ -2176,7 +2532,7 @@ if($('tvLogout')){
 }
 if($('tvLogin')){
   $('tvLogin').onclick=function(){
-    var body={server:($('tvServer').value||'').trim(), username:($('tvUser').value||'').trim(),
+    var body={server:autoServerInput('tvServer','media'), username:($('tvUser').value||'').trim(),
       password:($('tvPass').value||'')};
     tvMsg('正在登录…', true);
     post('/api/mediatv/login', body, function(r){
@@ -2273,7 +2629,7 @@ if($('muEq')){
 var lastMusicBands=[], lastMusicGains=[];
 if($('muTest')){
   $('muTest').onclick=function(){
-    var body={server:($('muServer').value||'').trim(), username:($('muUser').value||'').trim(),
+    var body={server:autoServerInput('muServer','music'), username:($('muUser').value||'').trim(),
       password:($('muPass').value||'')};
     muMsg(1,'正在测试…',true);
     post('/api/music/test', body, function(r){
@@ -2285,7 +2641,7 @@ if($('muTest')){
 }
 if($('muSave')){
   $('muSave').onclick=function(){
-    var body={server:($('muServer').value||'').trim(), username:($('muUser').value||'').trim(),
+    var body={server:autoServerInput('muServer','music'), username:($('muUser').value||'').trim(),
       password:($('muPass').value||'')};
     muMsg(1,'正在验证并保存…',true);
     post('/api/music/save', body, function(r){

@@ -78,6 +78,7 @@ for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
             sys.path.insert(0, _cand)
         break
 from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
+from fntv_contracts import typography as C_TYPO
 
 
 
@@ -98,12 +99,12 @@ def ui_scale(screen_height=None):
             screen_height = scr.geometry().height() if scr is not None else 1080
         except Exception:
             screen_height = 1080
-    return max(1.0, (screen_height or 1080) / 1080.0)
+    return C_TYPO.scale_for_height(screen_height or 1080)
 
 
 def _px(v, screen_height=None):
     """按系数取整像素（字号/内边距/间距都用它）。"""
-    return max(1, int(round(v * ui_scale(screen_height))))
+    return C_TYPO.px(v, ui_scale(screen_height), 1)
 
 
 
@@ -155,6 +156,10 @@ CONF = "/usr/local/share/fnos-tv/live_source.json"
 LIVE_DIR = "/usr/local/bin/fnos-tv-live"
 API = ("http://127.0.0.1:%d/api/channels" % C_PORTS.LIVE)
 
+
+# 启动器在无显示 GPU/关闭硬件加速时设置：XWayland/cage 软件合成下原生
+# 子窗口(WA_NativeWindow) update()/repaint() 不一定提交到屏幕，需要 remap。
+SOFTWARE_RENDER = os.environ.get("FNOS_TV_SOFTWARE_RENDER") == "1"
 
 def log(msg):
     print("[live] %s" % msg, flush=True)
@@ -655,7 +660,10 @@ class LoadingPanel(Overlay):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setStyleSheet("background:transparent;")
+        # 不要用 background:transparent：原生子窗口若被 Qt 选成 ARGB/透明
+        # 表面，无 GPU 的 XWayland/cage 软件合成下整窗不上屏（只留黑场/旧帧）。
+        # 面板本来就是全屏不透明自绘（paintEvent 填 #08090d），用同色实底。
+        self.setStyleSheet("background:#08090d;")
         self._title = "正在加载…"
         self._detail = ""
         self._spinning = True
@@ -667,7 +675,7 @@ class LoadingPanel(Overlay):
 
     def _advance(self):
         self._angle = (self._angle + 12) % 360
-        self.update()
+        self.repaint()
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -677,6 +685,14 @@ class LoadingPanel(Overlay):
     def hideEvent(self, ev):
         self._tick.stop()
         super().hideEvent(ev)
+
+    def _schedule_software_present(self):
+        """无 GPU 的 XWayland/cage 软件合成下，状态切换当轮 repaint 不会
+        触发合成器提交，屏幕会停留在上一帧；下一轮事件循环再整窗 repaint
+        才会把完整新帧（标题/正文/图标）提交上屏。"""
+        if not SOFTWARE_RENDER or self._as_child:
+            return
+        QTimer.singleShot(80, self.repaint)
 
     def show_state(self, title, detail="", spinning=True):
         changed = (title, detail, spinning) != (self._title, self._detail,
@@ -691,9 +707,14 @@ class LoadingPanel(Overlay):
         else:
             self._tick.stop()
         if changed:
-            self.update()
+            # 原生子窗口（WA_NativeWindow）在无 GPU 的 XWayland/cage 里走
+            # update() 只提交局部/旧 backing store，状态切换后屏幕上仍残留
+            # 旧转圈帧（VM 已复现）；同步整窗重绘才能保证新文案真正呈现。
+            self.repaint()
         if not self.isVisible():
             self.show_above()
+        if changed:
+            self._schedule_software_present()
 
     def paintEvent(self, _ev):
         p = QPainter(self)
@@ -715,13 +736,13 @@ class LoadingPanel(Overlay):
             p.drawEllipse(QRect(cx - r, cy - r, r * 2, r * 2))
             p.setPen(QColor("#e0a33a"))
             f = QFont("Noto Sans CJK SC")
-            f.setPixelSize(_px(52))
+            f.setPixelSize(C_TYPO.role_px("display", ui_scale(), 8))
             f.setBold(True)
             p.setFont(f)
             p.drawText(QRect(cx - r, cy - r, r * 2, r * 2),
                        Qt.AlignmentFlag.AlignCenter, "!")
         f = QFont("Noto Sans CJK SC")
-        f.setPixelSize(_px(38))
+        f.setPixelSize(C_TYPO.role_px("heading", ui_scale(), 8))
         f.setBold(True)
         p.setFont(f)
         p.setPen(QColor("#f2f4f8"))
@@ -729,7 +750,7 @@ class LoadingPanel(Overlay):
                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
                    self._title)
         if self._detail:
-            f.setPixelSize(_px(26))
+            f.setPixelSize(C_TYPO.role_px("subtitle", ui_scale(), 8))
             f.setBold(False)
             p.setFont(f)
             p.setPen(QColor("#9aa3b2"))
@@ -755,9 +776,10 @@ def _rgba(t):
     return QColor(t[0], t[1], t[2], t[3])
 
 
-def _ui_font(size, bold=False, mono=False):
+def _ui_font(role, bold=False, mono=False):
+    """字体只接受公共字号角色（caption/label/body/...），不再传裸数字。"""
     f = QFont("DejaVu Sans Mono" if mono else "Noto Sans CJK SC")
-    f.setPixelSize(_px(size))
+    f.setPixelSize(C_TYPO.role_px(role, ui_scale(), 8))
     f.setBold(bold)
     return f
 
@@ -899,12 +921,12 @@ class TopBar(Overlay):
         _icon(p, "back", QRect(int(pad), int((h - btn) / 2), btn, btn), "#ffffff")
         # 频道名 + 分类
         tx = pad + btn + _px(24)
-        p.setFont(_ui_font(22, True))
+        p.setFont(_ui_font("body", True))
         p.setPen(QColor("#ffffff"))
         p.drawText(QRect(tx, int(h * 0.18), w // 2, _px(32)),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    self._name or "频道")
-        p.setFont(_ui_font(14))
+        p.setFont(_ui_font("caption"))
         p.setPen(QColor(255, 255, 255, 153))
         p.drawText(QRect(tx, int(h * 0.55), w // 2, _px(24)),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -1028,7 +1050,7 @@ class ClockBadge(Overlay):
         p.setBrush(QColor(0, 0, 0, 160))
         p.drawRoundedRect(QRectF(0, 0, self.width(), self.height()),
                           _px(8), _px(8))
-        p.setFont(_ui_font(20, True, mono=True))
+        p.setFont(_ui_font("label", True, mono=True))
         p.setPen(QColor("#ffffff"))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
                    self._minute or time.strftime("%H:%M"))
@@ -1116,7 +1138,7 @@ class ChannelSidebar(Overlay):
         p.drawLine(w - 1, 0, w - 1, h)
         # 标题栏
         hh = _px(self.HEADER)
-        p.setFont(_ui_font(24, True))
+        p.setFont(_ui_font("subtitle", True))
         p.setPen(QColor("#ffffff"))
         p.drawText(QRect(_px(32), 0, w - _px(120), hh),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -1137,8 +1159,8 @@ class ChannelSidebar(Overlay):
         # 卡片列表
         rows = self._visible_rows()
         y = hh + _px(self.PAD)
-        fm_name = QFontMetrics(_ui_font(16, True))
-        fm_desc = QFontMetrics(_ui_font(13))
+        fm_name = QFontMetrics(_ui_font("label", True))
+        fm_desc = QFontMetrics(_ui_font("caption"))
         for i in range(self.top, min(len(self.channels), self.top + rows)):
             ch = self.channels[i]
             rect = QRectF(_px(self.PAD), y, w - _px(self.PAD) * 2, _px(self.CARD_H))
@@ -1176,7 +1198,7 @@ class ChannelSidebar(Overlay):
             p.setBrush(QColor(C_BLUE) if (active or focus)
                        else _rgba((255, 255, 255, 20)))
             p.drawRoundedRect(badge, _px(8), _px(8))
-            p.setFont(_ui_font(15, True, mono=True))
+            p.setFont(_ui_font("caption", True, mono=True))
             p.setPen(QColor("#ffffff") if (active or focus)
                      else QColor(255, 255, 255, 191))
             p.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(i + 1))
@@ -1194,13 +1216,13 @@ class ChannelSidebar(Overlay):
             ix = tx + thumb.width() + _px(16)
             iw = inner.right() - ix
             name = ch.get("name") or "频道%d" % (i + 1)
-            p.setFont(_ui_font(16, True))
+            p.setFont(_ui_font("label", True))
             p.setPen(QColor("#ffffff"))
             p.drawText(QRectF(ix, rect.center().y() - _px(20), iw, _px(22)),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                        fm_name.elidedText(name, Qt.TextElideMode.ElideRight,
                                           int(iw)))
-            p.setFont(_ui_font(13))
+            p.setFont(_ui_font("caption"))
             p.setPen(QColor(255, 255, 255, 127))
             desc = ch.get("group") or "直播"
             p.drawText(QRectF(ix, rect.center().y() + _px(1), iw, _px(18)),
@@ -1280,7 +1302,7 @@ class SettingsSidebar(Overlay):
         p.setPen(QPen(QColor(255, 255, 255, 20), 1))
         p.drawLine(0, 0, 0, h)
         hh = _px(self.HEADER)
-        p.setFont(_ui_font(24, True))
+        p.setFont(_ui_font("subtitle", True))
         p.setPen(QColor("#ffffff"))
         p.drawText(QRect(_px(32), 0, w - _px(120), hh),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -1288,7 +1310,7 @@ class SettingsSidebar(Overlay):
         p.setPen(QPen(QColor(255, 255, 255, 20), 1))
         p.drawLine(0, hh, w, hh)
         y = hh + _px(self.PAD)
-        fm_hint = QFontMetrics(_ui_font(13))
+        fm_hint = QFontMetrics(_ui_font("caption"))
         for i, (key, label, hint) in enumerate(self.ROWS):
             rect = QRectF(_px(self.PAD), y, w - _px(self.PAD) * 2, _px(self.ROW_H))
             focus = (i == self.cursor)
@@ -1309,20 +1331,20 @@ class SettingsSidebar(Overlay):
                 p.setPen(QPen(_rgba((255, 255, 255, 16)), 1))
                 p.drawRoundedRect(rect, _px(12), _px(12))
             inner_x = rect.left() + _px(20)
-            p.setFont(_ui_font(18, True))
+            p.setFont(_ui_font("label", True))
             p.setPen(QColor("#ffffff"))
             p.drawText(QRectF(inner_x, rect.top() + _px(16), rect.width() / 2.0,
                               _px(24)),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                        label)
             val = self._value_text(key)
-            p.setFont(_ui_font(18, True, mono=True))
+            p.setFont(_ui_font("label", True, mono=True))
             p.setPen(QColor(C_BLUE))
             p.drawText(QRectF(rect.center().x(), rect.top() + _px(16),
                               rect.width() / 2.0 - _px(20), _px(24)),
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                        val)
-            p.setFont(_ui_font(13))
+            p.setFont(_ui_font("caption"))
             p.setPen(QColor(255, 255, 255, 115))
             p.drawText(QRectF(inner_x, rect.top() + _px(48),
                               rect.width() - _px(40), _px(20)),
@@ -1334,7 +1356,7 @@ class SettingsSidebar(Overlay):
         tip_h = _px(46)
         p.setPen(QPen(QColor(255, 255, 255, 20), 1))
         p.drawLine(0, h - tip_h, w, h - tip_h)
-        p.setFont(_ui_font(13))
+        p.setFont(_ui_font("caption"))
         p.setPen(QColor(255, 255, 255, 115))
         p.drawText(QRect(0, h - tip_h, w, tip_h), Qt.AlignmentFlag.AlignCenter,
                    "← → 调值，OK 切换")
@@ -1643,6 +1665,12 @@ class LiveWindow(QWidget):
         configured = configured_source()
         channels = []
         err = ""
+        # 空配置直接出空状态页：此时本地后端没有直播源可读，/api/channels
+        # 会回退到不存在的 NAS 地址并拖两轮 502，界面会白转十几秒。
+        if not configured and not (url or "").strip():
+            if seq == self._load_seq:
+                self._load_result = (seq, channels, configured, url, "")
+            return
         try:
             for attempt in range(2):
                 if seq != self._load_seq:
@@ -1705,7 +1733,9 @@ class LiveWindow(QWidget):
             return
         if not configured:
             log("没有配置直播源")
-            self._hide_gate()
+            # 不要先 _hide_gate() 再 show_empty()：同一帧内把原生子窗口
+            # hide/show 一遍会保留旧帧，空源提示文案不会重绘（VM 无 GPU 环境
+            # 已复现）。直接让 _show_gate() 原地更新 LoadingPanel 的静态态。
             self.show_empty()
             return
         log("直播源加载失败：%s" % (err or "无可用频道"))
@@ -1727,9 +1757,21 @@ class LiveWindow(QWidget):
     def _show_gate(self, title, detail="", spinning=True):
         """显示全屏加载/错误浮层。调用方负责设置 self.mode。"""
         self.hide_chrome()
+        # 时钟是独立原生子窗口，全屏提示期间必须收起，避免压在提示页上。
+        clk = self.__dict__.get("clock")
+        if clk is not None and clk.isVisible():
+            clk.hide()
         if self.loading_panel is None:
-            self.loading_panel = LoadingPanel(self)
-        rect = QRect(0, 0, self.width(), self.height())
+            # 软件合成下不要用原生子窗口：XWayland/cage 对高分辨率原生子
+            # 窗口只提交前 256 行，其余仍是黑场（VM bochs 实测）。用独立的
+            # 全屏顶层提示窗，opaque 自绘 + 延迟 repaint，整屏稳定上屏；
+            # 有硬件 GPU 时仍保留原生子窗口压在 mpv 之上的旧路径。
+            parent = None if SOFTWARE_RENDER else self
+            self.loading_panel = LoadingPanel(parent)
+        if self.loading_panel._as_child:
+            rect = QRect(0, 0, self.width(), self.height())
+        else:
+            rect = QRect(self.x(), self.y(), self.width(), self.height())
         self.loading_panel.setFixedSize(rect.size())
         self.loading_panel.setGeometry(rect)
         self.loading_panel.show_state(title, detail, spinning)
@@ -1747,6 +1789,10 @@ class LiveWindow(QWidget):
     def _hide_gate(self):
         if self.loading_panel is not None:
             self.loading_panel.hide()
+        clk = self.__dict__.get("clock")
+        if clk is not None and self.settings.get("showClock", True):
+            clk.refresh()
+            clk.show_above()
         if self.mode in ("loading", "buffering", "loadfail", "playfail"):
             self.mode = "play"
             # 不能在这里自动 show_chrome：直播偶尔缓冲一下就会走
@@ -1848,10 +1894,10 @@ class LiveWindow(QWidget):
         self.setFocus()
 
     def _check_software(self, idx, url):
-        """当前频道落到软解时切 Intel 核显 vaapi-copy（1.9.77 原逻辑）。
+        """当前频道落到软解时尝试切 Intel 核显硬解（兼容旧探测流程）。
 
-        不能一上来就 Intel copy：直播大多数是 H.264，AMD 零拷贝最省 CPU；
-        只有 HEVC 这类 AMD 没有解码器的源，才值得付每帧拷贝的代价。
+        现在产品规则是不跨卡，restart_with_intel() 保留兼容但直接返回 False；
+        解不了就明确留在软解，不再把帧拷回内存。
         """
         if idx != self.index or self.mpv is None or url != self.mpv.url:
             return
@@ -1863,7 +1909,7 @@ class LiveWindow(QWidget):
             return
         if "Using software decoding" not in tail:
             return
-        log("检测到软解，切 Intel 核显 vaapi-copy")
+        log("检测到软解，尝试切 Intel 核显硬解")
         if not self.mpv.restart_with_intel():
             return
         self.mpv.play(url)
@@ -2116,28 +2162,19 @@ class LiveWindow(QWidget):
 
     # ---------------- 浮层 ----------------
     def show_empty(self, detail=None):
-        """没有可播频道时的兜底页：不再是纯黑，返回键一次就能回桌面。"""
+        """没有可播频道时的兜底页：复用 LoadingPanel 的静态提示态。
+
+        旧实现另建一个裸 Overlay，没有自绘背景/文字重绘能力，会把隐藏的
+        LoadingPanel 旧帧或纯黑留在屏幕上；统一走 _show_gate(spinning=False)
+        保证文字和背景一定覆盖整个窗口，返回键一次就能回桌面。
+        """
         self._play_watch.stop()
-        if self.loading_panel is not None:
-            self.loading_panel.hide()
-        if self.empty_panel is None:
-            self.empty_panel = Overlay(self)
-            lay = QVBoxLayout(self.empty_panel)
-            lay.setContentsMargins(_px(60), _px(40), _px(60), _px(40))
-            lay.addStretch(1)
-            title = QLabel("还没有配置直播源")
-            title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            title.setStyleSheet("font-size:%dpx;font-weight:600;color:#fff;" % _px(46))
-            lay.addWidget(title)
-            tip = QLabel(detail or "请在面板「直播源」里填入 m3u 地址，保存后重新进入直播。\n按返回键回到桌面。")
-            tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            tip.setStyleSheet("font-size:%dpx;color:#9aa3b2;margin-top:%dpx;" % (_px(28), _px(18)))
-            lay.addWidget(tip)
-            lay.addStretch(1)
-        rect = self.geometry()
-        self.empty_panel.setFixedSize(rect.size())
-        self.empty_panel.setGeometry(rect)
-        self.empty_panel.show_above()
+        if self.empty_panel is not None:
+            self.empty_panel.hide()
+        self._show_gate(
+            "还没有配置直播源",
+            detail or "请在面板「直播源」里填入 m3u 地址，保存后重新进入直播。\n按返回键回到桌面。",
+            spinning=False)
         self.mode = "empty"
         self.setFocus()
 
@@ -2147,8 +2184,10 @@ class LiveWindow(QWidget):
         scr = self.geometry()
         if self.top_bar is None:
             self.top_bar = TopBar(self)
+            self.top_bar.hide()
         if self.bottom_bar is None:
             self.bottom_bar = BottomBar(self)
+            self.bottom_bar.hide()
         if self.clock is None:
             self.clock = ClockBadge(self)
         top_h = _px(TopBar.H)
@@ -2509,8 +2548,11 @@ def main():
         pass
     # 兜底：不管从哪里退出（正常 quit / 异常），都保证 mpv 被回收一次
     def _cleanup_mpv():
+        mpv = win.mpv
+        if mpv is None:
+            return
         try:
-            win.mpv.stop()
+            mpv.stop()
         except Exception as exc:
             log("退出清理 mpv 失败（已忽略）：%r" % (exc,))
     app.aboutToQuit.connect(_cleanup_mpv)

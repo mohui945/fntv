@@ -20,8 +20,10 @@ sensevoice_missing，让启动器提示去面板下载；显式 engine=vosk 仍�
 低速设备），但界面会标明慢。唤醒词走 wake_word.py，不依赖这个服务。
 
 协议：UNIX socket 上一次请求一行 JSON，回一行 JSON。
-    {"t":"ping"}                                -> {"ok":true,"version":5,"models":[...]}
+    {"t":"ping"}                                -> {"ok":true,"version":6,"models":[...]}
     {"wav":"/tmp/x.wav","engine":"sensevoice","model":"..."} -> {"text":"..."}
+    {"t":"unload"}                              -> {"ok":true} 释放内存中的识别模型
+    {"t":"warm"}                                -> {"ok":true} 后台按当前配置预热
     {"t":"quit"}                                -> {"ok":true} 然后退出
 失败一律回 {"ok":false,"code":"...","error":"..."}；code 让调用方能区分
 「模型没下载」（不要再回退 Vosk）和普通识别失败。
@@ -65,7 +67,7 @@ SHARED = Path("/var/lib/fnos-tv/shared/voice.json")
 MIRROR = Path("/usr/local/share/fnos-tv/voice.json")
 SAMPLE_RATE = 16000
 CHUNK = 1600                      # 100ms 一帧，和识别器的内部帧长对齐
-PROTOCOL = 5                      # 和启动器的 ping/pong 握手版本，改协议就 +1
+PROTOCOL = 6                      # 和启动器的 ping/pong 握手版本，改协议就 +1
 LOG_PATH = "/tmp/fnos-tv-asr-%d.log" % os.getuid()
 for _p in VOICE_PY_DIRS:
     if _p.is_dir() and str(_p) not in sys.path:
@@ -194,6 +196,31 @@ class AsrServer:
             self.models[key] = rec
             return rec
 
+    def _release_models(self, reason=""):
+        """释放内存中的模型；下一次识别会用冷启动方式重新加载。"""
+        with self.lock:
+            if not self.models:
+                return False
+            log("释放已加载模型 %s%s" % (
+                ", ".join("%s:%s" % k for k in sorted(self.models)),
+                ("（%s）" % reason) if reason else ""))
+            self.models.clear()
+        # sherpa/onnxruntime 释放对象后 glibc 仍可能把大块堆留在进程里，
+        # 主动 gc + malloc_trim 才能把 RSS 真正还给系统。
+        import gc
+        gc.collect()
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:           # noqa: BLE001 — 非 glibc 环境忽略
+            pass
+        return True
+
+    def _cold_start(self):
+        if self.model_dir:
+            return False
+        return not bool(read_voice_conf().get("asr_keep_warm", True))
+
     def warm_up(self):
         """启动即加载显式选中的模型，这样第一句也不用等加载。
 
@@ -205,6 +232,9 @@ class AsrServer:
             模型。尤其不再偷偷加载 Vosk：J3455 上它单句 7 秒，既不能兜底，
             又白白占 150MB 内存。
         """
+        if self._cold_start():
+            log("冷启动模式：不预热识别模型")
+            return
         if self.model_dir:
             kind, target = "vosk", self.model_dir
         else:
@@ -312,6 +342,8 @@ class AsrServer:
         if engine == "vosk":
             target = model_dir or self.model_dir or default_model_dir()
             if not os.path.isdir(target):
+                target = default_model_dir()
+            if not target or not os.path.isdir(target):
                 raise AsrRequestError(
                     "vosk_missing",
                     "Vosk 模型没下载完：请等面板安装后自动下载，或改用 SenseVoice")
@@ -335,6 +367,16 @@ class AsrServer:
                 self._reply(conn, {"ok": True, "version": PROTOCOL,
                                    "models": [list(k) for k in sorted(self.models)]})
                 return
+            if kind == "unload":
+                self._release_models("面板请求")
+                self._reply(conn, {"ok": True,
+                                   "models": [list(k) for k in sorted(self.models)]})
+                return
+            if kind == "warm":
+                self.warm_up()
+                self._reply(conn, {"ok": True,
+                                   "models": [list(k) for k in sorted(self.models)]})
+                return
             if kind == "quit":
                 self._reply(conn, {"ok": True})
                 self.stop = True
@@ -346,7 +388,11 @@ class AsrServer:
             model_dir = str(req.get("model") or "").strip() or self.model_dir
             engine, model_dir = self.resolve_request(engine, model_dir)
             t0 = time.monotonic()
-            text = self.transcribe(wav, engine, model_dir)
+            try:
+                text = self.transcribe(wav, engine, model_dir)
+            finally:
+                if self._cold_start():
+                    self._release_models("冷启动用后释放")
             log("转写完成 %s %.2fs：%s" % (engine, time.monotonic() - t0,
                                        text[:40] or "(空)"))
             self.last_active = time.monotonic()

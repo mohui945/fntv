@@ -6,6 +6,117 @@
 
 __all__ = ['MediaRoutesMixin']
 
+import json as _json
+import os as _os
+import secrets as _secrets
+import tempfile as _tempfile
+import time as _time
+
+_REMOTE_CONTROL_FILE = _os.environ.get(
+    "FNOS_TV_REMOTE_CONTROL_FILE", "/usr/local/share/fnos-tv/remote-control.json")
+
+
+def _normalize_media_server(value):
+    """只填 IP/主机时补全 http://<IP>:5666；去掉 /v 和尾斜杠。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        scheme, rest = s.split("://", 1)
+    else:
+        scheme, rest = "http", s
+    hostport, sep, path = rest.partition("/")
+    if hostport and scheme.lower() == "http":
+        has_port = ("]:" in hostport) if hostport.startswith("[") else (":" in hostport)
+        if not has_port:
+            if hostport.count(":") > 1 and not hostport.startswith("["):
+                hostport = "[" + hostport + "]"
+            hostport += ":5666"
+    s = "%s://%s%s%s" % (scheme, hostport, sep, path)
+    s = s.rstrip("/")
+    if s.endswith("/v"):
+        s = s[:-2].rstrip("/")
+    return s
+
+
+def _rc_default_schedule():
+    return {"enabled": False, "days": [1, 2, 3, 4, 5, 6, 7],
+            "start": "08:00", "end": "22:00"}
+
+
+def _rc_hm(val):
+    try:
+        h, m = str(val or "").strip().split(":", 1)
+        h, m = int(h), int(m)
+        if 0 <= h < 24 and 0 <= m < 60:
+            return h * 60 + m
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _rc_sched(raw):
+    base = _rc_default_schedule()
+    if not isinstance(raw, dict):
+        return base
+    base["enabled"] = bool(raw.get("enabled"))
+    days = raw.get("days")
+    if isinstance(days, (list, tuple)):
+        good = sorted({int(d) for d in days
+                       if str(d).strip().isdigit() and 1 <= int(d) <= 7})
+        base["days"] = good or [1, 2, 3, 4, 5, 6, 7]
+    for k in ("start", "end"):
+        if _rc_hm(raw.get(k)) is not None:
+            h, m = str(raw.get(k)).split(":", 1)
+            base[k] = "%02d:%02d" % (int(h), int(m))
+    return base
+
+
+def _rc_read():
+    cfg = {"next_id": 1, "groups": [], "devices": [], "removed_ips": []}
+    try:
+        with open(_REMOTE_CONTROL_FILE, encoding="utf-8") as fh:
+            data = _json.load(fh)
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(data, dict):
+        return cfg
+    cfg["groups"] = [g for g in (data.get("groups") or []) if isinstance(g, dict)]
+    cfg["devices"] = [d for d in (data.get("devices") or []) if isinstance(d, dict)]
+    cfg["removed_ips"] = [str(x) for x in (data.get("removed_ips") or [])]
+    try:
+        cfg["next_id"] = int(data.get("next_id") or 1)
+    except (TypeError, ValueError):
+        cfg["next_id"] = 1
+    return cfg
+
+
+def _rc_write(cfg):
+    d = _os.path.dirname(_REMOTE_CONTROL_FILE) or "."
+    try:
+        _os.makedirs(d, mode=0o755, exist_ok=True)
+        st = _os.stat(d)
+        fd, tmp = _tempfile.mkstemp(prefix=".remote-control.", dir=d)
+        try:
+            with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                _json.dump(cfg, fh, ensure_ascii=False, indent=1)
+                _os.fchmod(fh.fileno(), 0o600)
+                try:
+                    _os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+                except OSError:
+                    pass
+            _os.replace(tmp, _REMOTE_CONTROL_FILE)
+        except BaseException:
+            try:
+                _os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        return str(exc)
+    return ""
+
+
 class MediaRoutesMixin:
     """影视TV、音乐TV、遥控与音频输出路由。"""
 
@@ -20,7 +131,8 @@ class MediaRoutesMixin:
 
     def _post_remote_pair(self, path=None, query=None, data=None):
         # 审计 F-05：遥控配对只在"窗口期"内发 token。窗口由面板按钮开，
-        # 时长默认 120 秒，到期自动失效（文件里存的是到期时间戳）。
+        # 时长默认 120 秒，同时生成 4 位配对码写入窗口文件，手机输入配对码
+        # 后 /pair 才算配对成功。
         secs = 120
         if isinstance(data, dict):
             try:
@@ -28,11 +140,12 @@ class MediaRoutesMixin:
             except (TypeError, ValueError):
                 secs = 120
         try:
-            secs = _P.remote_pair_open(secs)
+            secs, code = _P.remote_pair_open(secs)
         except (_P.safe_paths.UnsafePath, OSError) as exc:
             self._json({"ok": False, "error": "写配对窗口失败：%s" % exc}, 500)
             return
-        self._json({"ok": True, "seconds": secs, "pair_left": secs})
+        self._json({"ok": True, "seconds": secs, "pair_left": secs,
+                    "pair_code": code})
         return
 
     def _post_remote_voice(self, path=None, query=None, data=None):
@@ -44,14 +157,106 @@ class MediaRoutesMixin:
         if len(raw) < 45 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
             self._json({"ok": False, "error": "not_wav"}, 400)
             return
-        self._json(_P.remote_agent_voice(raw))
+        self._json(_P.remote_agent_voice(raw, device_token=(self.headers.get("X-Tv-Token") or "").strip()))
         return
 
     def _post_remote_cmd(self, path=None, query=None, data=None):
         if not isinstance(data, dict):
             self._json({"ok": False, "error": "bad_json"}, 400)
             return
-        self._json(_P.remote_agent_cmd(data))
+        self._json(_P.remote_agent_cmd(data, device_token=(self.headers.get("X-Tv-Token") or "").strip()))
+        return
+
+    def _get_remote_devices(self, path=None, query=None, data=None):
+        cfg = _rc_read()
+        now = _time.time()
+        devices = []
+        for d in sorted(cfg["devices"], key=lambda x: int(x.get("num") or 0)):
+            sched = _rc_sched(d.get("schedule"))
+            last = float(d.get("last_seen") or 0)
+            devices.append({
+                "id": str(d.get("id") or ""), "num": int(d.get("num") or 0),
+                "alias": str(d.get("alias") or ""), "ip": str(d.get("ip") or ""),
+                "at": float(d.get("at") or 0), "last_seen": last,
+                "online": bool(last and now - last < 90),
+                "show_status": bool(d.get("show_status", True)),
+                "blocked_groups": [str(x) for x in (d.get("blocked_groups") or [])],
+                "blocked_apps": [str(x) for x in (d.get("blocked_apps") or [])],
+                "schedule": sched,
+            })
+        groups = []
+        for g in cfg["groups"]:
+            groups.append({"id": str(g.get("id") or ""),
+                           "name": str(g.get("name") or ""),
+                           "apps": [str(a) for a in (g.get("apps") or []) if str(a)]})
+        self._json({"ok": True, "devices": devices, "groups": groups})
+        return
+
+    def _post_remote_devices(self, path=None, query=None, data=None):
+        if not isinstance(data, dict):
+            self._json({"ok": False, "error": "bad_json"}, 400)
+            return
+        cfg = _rc_read()
+        action = str(data.get("action") or "")
+        if action == "save_group":
+            gid = str(data.get("id") or "").strip()
+            name = str(data.get("name") or "").strip()[:40]
+            if not name:
+                self._json({"ok": False, "error": "分组名称不能为空"}, 400)
+                return
+            apps = [str(a).strip() for a in (data.get("apps") or []) if str(a).strip()]
+            if not gid:
+                gid = "g" + _secrets.token_hex(3)
+                cfg["groups"].append({"id": gid, "name": name, "apps": apps})
+            else:
+                hit = next((g for g in cfg["groups"] if g.get("id") == gid), None)
+                if hit is None:
+                    cfg["groups"].append({"id": gid, "name": name, "apps": apps})
+                else:
+                    hit["name"] = name
+                    hit["apps"] = apps
+        elif action == "delete_group":
+            gid = str(data.get("id") or "")
+            cfg["groups"] = [g for g in cfg["groups"] if g.get("id") != gid]
+            for d in cfg["devices"]:
+                d["blocked_groups"] = [x for x in (d.get("blocked_groups") or []) if x != gid]
+        elif action == "update_device":
+            did = str(data.get("id") or "")
+            dev = next((d for d in cfg["devices"] if d.get("id") == did), None)
+            if dev is None:
+                self._json({"ok": False, "error": "设备不存在"}, 404)
+                return
+            if "alias" in data:
+                dev["alias"] = str(data.get("alias") or "").strip()[:60]
+            if "show_status" in data:
+                dev["show_status"] = bool(data.get("show_status"))
+            if "blocked_groups" in data:
+                valid = {g.get("id") for g in cfg["groups"]}
+                dev["blocked_groups"] = [str(x) for x in (data.get("blocked_groups") or [])
+                                         if str(x) in valid]
+            if "blocked_apps" in data:
+                apps = list(data.get("blocked_apps") or [])
+                if not isinstance(apps, (list, tuple)):
+                    apps = []
+                dev["blocked_apps"] = [str(a).strip() for a in apps if str(a).strip()]
+            if "schedule" in data:
+                dev["schedule"] = _rc_sched(data.get("schedule"))
+        elif action == "delete_device":
+            did = str(data.get("id") or "")
+            dev = next((d for d in cfg["devices"] if d.get("id") == did), None)
+            if dev is not None:
+                ip = str(dev.get("ip") or "")
+                cfg["devices"] = [d for d in cfg["devices"] if d.get("id") != did]
+                if ip and ip not in cfg["removed_ips"]:
+                    cfg["removed_ips"].append(ip)
+        else:
+            self._json({"ok": False, "error": "unknown_action"}, 400)
+            return
+        err = _rc_write(cfg)
+        if err:
+            self._json({"ok": False, "error": "保存失败：" + err}, 500)
+            return
+        self._json({"ok": True})
         return
 
     def _post_mediatv_save(self, path=None, query=None, data=None):
@@ -59,7 +264,7 @@ class MediaRoutesMixin:
             self._json({"ok": False, "error": "bad_json"}, 400)
             return
         patch = {}
-        server = str(data.get("server") or "").strip()
+        server = _normalize_media_server(data.get("server"))
         username = str(data.get("username") or "").strip()
         password = str(data.get("password") or "")
         decode = str(data.get("decode_mode") or "auto").strip().lower()

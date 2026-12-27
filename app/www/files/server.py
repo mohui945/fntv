@@ -27,6 +27,7 @@ for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
             sys.path.insert(0, _cand)
         break
 from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
+from fntv_contracts import typography as C_TYPO
 
 
 import json
@@ -1298,6 +1299,9 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, path):
         if path in ("", "/"):
             path = "/index.html"
+        if path == "/css/typography.css":
+            return self._send(200, C_TYPO.css_variables().encode("utf-8"),
+                              "text/css; charset=utf-8", {"Cache-Control": "no-cache"})
         safe = posixpath.normpath(path).lstrip("/")
         if safe.startswith(".."):
             return self._json(403, {"ok": False, "error": "forbidden"})

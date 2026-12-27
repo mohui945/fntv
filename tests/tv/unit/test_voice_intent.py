@@ -146,3 +146,50 @@ def test_context_does_not_override_explicit_actions():
 
 def test_unknown_context_falls_back_to_video():
     assert vi.parse_command("播放 后来", context="gallery")["action"] == "video"
+
+
+# ── 应用名指令：ASR 常带句号，且不能被当前应用上下文吃掉 ─────────────
+APP_NAMES = ["影视TV", "直播", "相册", "音乐TV", "红果短剧 TV", "设置"]
+
+
+def test_app_command_normalizes_punctuation_and_verbs():
+    assert vi.match_app_command("打开相册。", APP_NAMES) == "相册"
+    assert vi.match_app_command("帮我打开相册。", APP_NAMES) == "相册"
+    assert vi.match_app_command("相册", APP_NAMES) == "相册"
+    assert vi.match_app_command("打开红果短剧", APP_NAMES) == "红果短剧 TV"
+    assert vi.match_app_command("关闭相册。", APP_NAMES) == ""
+    assert vi.match_app_command("播放相册", APP_NAMES) == ""
+    assert vi.match_app_command("打开音乐", APP_NAMES) == ""
+
+
+def test_launcher_routes_open_album_to_app_in_music_context(tvmod):
+    from types import SimpleNamespace
+
+    mixin = tvmod.VoiceControlMixin
+    obj = SimpleNamespace(
+        catalog=[{"name": n, "type": "web"} for n in APP_NAMES],
+        _native_cmd="/usr/local/bin/fnos-tv-voice-music.py --query x",
+    )
+    for name in ("_voice_app_names", "_voice_exact_app", "_voice_match_app",
+                 "_voice_decl_of", "_voice_context"):
+        setattr(obj, name, getattr(mixin, name).__get__(obj))
+    old_reg, old_lookup = tvmod.voice_registry, tvmod.music_lookup
+    tvmod.voice_registry = None
+    tvmod.music_lookup = None
+    try:
+        assert mixin._voice_context(obj) == "music"
+        for text, query in (
+            ("打开相册。", "相册"),
+            ("打开相册", "相册"),
+            ("帮我打开相册。", "相册"),
+            ("相册", "相册"),
+            ("打开红果短剧", "红果短剧 TV"),
+        ):
+            got = mixin._voice_intent_for(obj, text)
+            assert got.get("action") == "open_app", (text, got)
+            assert got.get("query") == query, (text, got)
+        # 没带打开动词的「播放相册」仍按音乐搜索，不误开相册
+        got = mixin._voice_intent_for(obj, "播放相册")
+        assert got.get("action") == "music" and got.get("query") == "相册", got
+    finally:
+        tvmod.voice_registry, tvmod.music_lookup = old_reg, old_lookup

@@ -4,25 +4,7 @@
         "items": [
             {
                 "type": "tips",
-                "helpText": "本应用只提供 fnos TV 电视桌面。保存后若关键组件缺失，在面板里点「开始安装 / 补装」即可补齐。"
-            },
-            {
-                "type": "text",
-                "field": "wizard_user",
-                "label": "桌面登录用户名（留空自动选第一个普通用户）",
-                "initValue": "",
-                "rules": [
-                    {
-                        "pattern": "^$|^[a-z_][a-z0-9_-]{0,31}$",
-                        "message": "用户名为小写字母/数字/下划线，1～32 位，或留空"
-                    }
-                ]
-            },
-            {
-                "type": "switch",
-                "field": "wizard_root_login",
-                "label": "允许 root 直接登录图形界面（不建议）",
-                "initValue": "false"
+                "helpText": "本应用只提供老米TV桌面，运行环境随包提供，以专用包用户 fnos-desktop 运行。保存后会同步桌面启停。"
             },
             {
                 "type": "switch",
@@ -34,12 +16,6 @@
                 "type": "switch",
                 "field": "wizard_autostart",
                 "label": "开机自动启动桌面（关闭后开机会停在命令行）",
-                "initValue": "true"
-            },
-            {
-                "type": "switch",
-                "field": "wizard_stop_deps",
-                "label": "关闭桌面时一并停用依赖桌面的服务",
                 "initValue": "true"
             }
         ]

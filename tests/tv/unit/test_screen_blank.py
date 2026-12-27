@@ -185,6 +185,11 @@ def test_x_idle_none_when_query_fails(tvmod, monkeypatch):
 # ------------------------------------------------------------ 判定逻辑
 
 
+class _FakeProc:
+    def processId(self):
+        return 12345
+
+
 class _FakeWin:
     """只带 _screen_idle_tick 需要的那几个属性/方法。"""
 
@@ -195,7 +200,7 @@ class _FakeWin:
         self._page_media = media
         if media is not None:
             self._page_media_at = time.time() - media_age
-        self._native_proc = object() if native else None
+        self._native_proc = _FakeProc() if native else None
         # web=None 模拟「离开应用页、视图已销毁」——这时 _page_media 不该再被采信
         self.web = object() if web else None
         self._native = native_player
@@ -276,10 +281,31 @@ def test_video_starting_wakes_screen(tvmod, fake, monkeypatch):
     assert win.applied == [False]
 
 
-def test_native_app_counts_as_playing(tvmod, fake, monkeypatch):
-    """直播是独立进程，与网页无关：只要它在跑就当有视频。"""
+def test_native_app_playing_keeps_screen_awake(tvmod, fake, monkeypatch):
+    """原生应用里的 mpv 确实在播时不能关屏（直播/影视/音乐都走这条）。"""
     monkeypatch.setattr(tvmod, "desktop_conf_screen_idle", lambda: 600)
     monkeypatch.setattr(tvmod, "x_idle_ms", lambda: 5 * 3600 * 1000)
+    monkeypatch.setattr(tvmod, "native_proc_playing", lambda pid: True)
+    win = fake(media=False, native=True)
+    _tick(tvmod, win)
+    assert win.applied == []
+
+
+def test_native_app_open_but_idle_blanks_after_idle_limit(tvmod, fake, monkeypatch):
+    """打开应用但没在播（如音乐TV 停在首页）也按空闲时间关屏。"""
+    monkeypatch.setattr(tvmod, "desktop_conf_screen_idle", lambda: 600)
+    monkeypatch.setattr(tvmod, "x_idle_ms", lambda: 600000)
+    monkeypatch.setattr(tvmod, "native_proc_playing", lambda pid: False)
+    win = fake(media=False, native=True, web=True)
+    _tick(tvmod, win)
+    assert win.applied == [True]
+
+
+def test_native_app_unknown_media_state_does_not_blank(tvmod, fake, monkeypatch):
+    """mpv 状态暂时问不到时本轮不判定，不能误关屏。"""
+    monkeypatch.setattr(tvmod, "desktop_conf_screen_idle", lambda: 600)
+    monkeypatch.setattr(tvmod, "x_idle_ms", lambda: 5 * 3600 * 1000)
+    monkeypatch.setattr(tvmod, "native_proc_playing", lambda pid: None)
     win = fake(media=False, native=True)
     _tick(tvmod, win)
     assert win.applied == []
@@ -402,27 +428,89 @@ def test_media_playing_stale_probe_is_not_trusted(tvmod, fake):
     assert tvmod.MainWindow._screen_media_playing(win) is False
 
 
-def test_media_playing_sees_overlay_player(tvmod, fake):
+def test_media_playing_sees_overlay_player(tvmod, fake, monkeypatch):
     """光鸭云盘：叠层 mpv 在播时网页 <video> 是停的，也必须判「在播」。
 
     否则会出现反方向的 bug：正看着视频，10 分钟后屏幕被关掉。
     """
-    nat = types.SimpleNamespace(active=False,
-                                _overlay=types.SimpleNamespace(active=True))
+    seen = []
+    monkeypatch.setattr(tvmod, "mpv_playing_sock",
+                        lambda sock: seen.append(sock) or True)
+    nat = types.SimpleNamespace(
+        active=False,
+        _overlay=types.SimpleNamespace(active=True, _sock="/tmp/ov.sock"))
+    win = fake(media=False, native_player=nat)
+    assert tvmod.MainWindow._screen_media_playing(win) is True
+    assert seen == ["/tmp/ov.sock"]
+
+
+def test_media_playing_ignores_paused_overlay_player(tvmod, fake, monkeypatch):
+    """叠层 mpv 进程还在但暂停/播完：不算在播，到时间应能关屏。"""
+    monkeypatch.setattr(tvmod, "mpv_playing_sock", lambda sock: False)
+    nat = types.SimpleNamespace(
+        active=False,
+        _overlay=types.SimpleNamespace(active=True, _sock="/tmp/ov.sock"))
+    win = fake(media=False, native_player=nat)
+    assert tvmod.MainWindow._screen_media_playing(win) is False
+
+
+def test_media_playing_sees_fullscreen_native_player(tvmod, fake, monkeypatch):
+    monkeypatch.setattr(tvmod, "mpv_playing_sock", lambda sock: True)
+    nat = types.SimpleNamespace(
+        active=True, _sock="/tmp/native.sock",
+        _overlay=types.SimpleNamespace(active=False))
     win = fake(media=False, native_player=nat)
     assert tvmod.MainWindow._screen_media_playing(win) is True
 
 
-def test_media_playing_sees_fullscreen_native_player(tvmod, fake):
-    nat = types.SimpleNamespace(active=True,
-                                _overlay=types.SimpleNamespace(active=False))
+def test_media_playing_ignores_paused_fullscreen_native_player(
+        tvmod, fake, monkeypatch):
+    monkeypatch.setattr(tvmod, "mpv_playing_sock", lambda sock: False)
+    nat = types.SimpleNamespace(
+        active=True, _sock="/tmp/native.sock",
+        _overlay=types.SimpleNamespace(active=False))
     win = fake(media=False, native_player=nat)
-    assert tvmod.MainWindow._screen_media_playing(win) is True
+    assert tvmod.MainWindow._screen_media_playing(win) is False
 
 
-def test_media_playing_sees_native_app_process(tvmod, fake):
+def test_media_playing_native_app_does_not_use_hidden_web_state(
+        tvmod, fake, monkeypatch):
+    """原生应用在前台时，隐藏网页里冻结的 _page_media=True 不能当成在播。"""
+    monkeypatch.setattr(tvmod, "native_proc_playing", lambda pid: False)
+    win = fake(media=True, native=True, web=True)
+    assert tvmod.MainWindow._screen_media_playing(win) is False
+
+
+def test_media_playing_native_app_idle_is_false(tvmod, fake, monkeypatch):
+    monkeypatch.setattr(tvmod, "native_proc_playing", lambda pid: False)
+    win = fake(media=False, native=True, web=False)
+    assert tvmod.MainWindow._screen_media_playing(win) is False
+
+
+def test_media_playing_native_app_playing_is_true(tvmod, fake, monkeypatch):
+    monkeypatch.setattr(tvmod, "native_proc_playing", lambda pid: True)
     win = fake(media=False, native=True, web=False)
     assert tvmod.MainWindow._screen_media_playing(win) is True
+
+
+def test_media_playing_native_app_unknown_is_none(tvmod, fake, monkeypatch):
+    monkeypatch.setattr(tvmod, "native_proc_playing", lambda pid: None)
+    win = fake(media=False, native=True, web=False)
+    assert tvmod.MainWindow._screen_media_playing(win) is None
+
+
+def test_pause_after_long_playback_waits_for_idle_since_stop(
+        tvmod, fake, monkeypatch):
+    """看/听了很久再暂停时，不能沿用播放期间攒下的 X 空闲立刻关屏。"""
+    monkeypatch.setattr(tvmod, "desktop_conf_screen_idle", lambda: 600)
+    monkeypatch.setattr(tvmod, "x_idle_ms", lambda: 5 * 3600 * 1000)
+    win = fake(media=False)
+    win._media_playing_at = time.monotonic()
+    _tick(tvmod, win)
+    assert win.applied == []
+    win._media_playing_at = time.monotonic() - 601
+    _tick(tvmod, win)
+    assert win.applied == [True]
 
 
 def test_blank_resumes_after_leaving_app_page(tvmod, fake, monkeypatch):

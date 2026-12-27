@@ -6,7 +6,18 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['_pci_to_busid', 'ensure_display_gpu_xorg', '_tv_desktop_user', 'display_xrandr', 'native_apps_running', 'display_state', 'display_apply', 'ensure_tv_session', 'ensure_openbox_rc', 'set_greeter_last_session', 'ensure_session_entry', 'strip_autologin', 'lightdm_dropin_body', 'ensure_lightdm', '_ensure_lightdm_root', 'stop_user_session_units', 'lightdm_pullers', 'disable_pullers', 'restore_pullers', 'plymouth_lock', 'plymouth_present', 'plymouth_active', 'splash_begin', 'splash_end', 'ensure_plymouth_pkg', 'splash_prepare', 'add_splash_to_grub_line', 'ensure_kernel_splash', '_plymouth_theme_now', '_write_plymouth_conf_theme', '_spawn_systemd_oneshot', '_spawn_plymouth_rebuild', '_spawn_plymouth_apply', '_plymouth_set_theme', '_theme_stamp', 'deploy_plymouth_theme_files', '_plymouth_busy', 'ensure_plymouth_theme', 'restore_plymouth_theme', 'cmd_plymouth_apply', 'apply_autostart', 'apply_autostart_result', '_apply_autostart_root', 'proc_cgroup', 'user_pids_snapshot', 'proc_status', 'session_leftovers', 'kill_session_leftovers', 'stuck_x_clients', 'systemd_probe', '_lightdm_state', 'desktop_stop_issue', 'desktop_action']
+import time
+
+__all__ = ['va_env_for_probe', '_pci_to_busid', 'ensure_display_gpu_xorg', '_tv_desktop_user', 'display_xrandr', 'native_apps_running', 'display_state', 'display_apply', 'ensure_tv_session', 'ensure_openbox_rc', 'set_greeter_last_session', 'ensure_session_entry', 'strip_autologin', 'lightdm_dropin_body', 'ensure_lightdm', '_ensure_lightdm_root', 'stop_user_session_units', 'lightdm_pullers', 'disable_pullers', 'restore_pullers', 'plymouth_lock', 'plymouth_present', 'plymouth_active', 'splash_begin', 'splash_end', 'ensure_plymouth_pkg', 'splash_prepare', 'add_splash_to_grub_line', 'ensure_kernel_splash', '_plymouth_theme_now', '_write_plymouth_conf_theme', '_spawn_systemd_oneshot', '_spawn_plymouth_rebuild', '_spawn_plymouth_apply', '_plymouth_set_theme', '_theme_stamp', 'deploy_plymouth_theme_files', '_plymouth_busy', 'ensure_plymouth_theme', 'restore_plymouth_theme', 'cmd_plymouth_apply', 'apply_autostart', 'apply_autostart_result', '_apply_autostart_root', 'proc_cgroup', 'user_pids_snapshot', 'proc_status', 'session_leftovers', 'kill_session_leftovers', 'stuck_x_clients', 'systemd_probe', '_lightdm_state', 'desktop_stop_issue', 'desktop_action']
+
+def va_env_for_probe():
+    """供 hw_driver.video_probe 子进程复用的目标机 VAAPI 环境增量。"""
+    try:
+        from vaapi_gpu import select_decoder
+        return dict(select_decoder().get("env") or {})
+    except Exception:
+        return {}
+
 
 def _pci_to_busid(pci):
     """0000:00:02.0 -> PCI:0:2:0（Xorg BusID 不带 domain）。"""
@@ -1765,18 +1776,40 @@ def desktop_stop_issue():
 
 
 def desktop_action(action):
-    if _P.PACKAGE_MODE:
+    t0 = time.monotonic()
+    ok, issue = _desktop_action_impl(action)
+    try:
+        _P.diag.event("开启/关闭桌面", "成功" if ok else "失败",
+                      component="panel", target="action=%s" % action,
+                      command="desktop_action(%s)" % action,
+                      duration_ms=(time.monotonic() - t0) * 1000,
+                      error=issue, detail="操作%s" % ("成功" if ok else "失败"))
+    except Exception:
+        pass
+    return ok, issue
+
+
+def _desktop_action_impl(action):
+    P = _P
+    if P.PACKAGE_MODE:
         try:
             import fnos_tv_bundle as _bundle
-            rt = _bundle.runtime_root(_P.PKGVAR)
+            rt = _bundle.runtime_root(P.PKGVAR)
             if action == "start":
                 ok, err = _bundle.request_control("start", timeout=25)
                 if not ok:
                     return False, err or "桌面启动失败"
-                for _ in range(30):
+                # 包用户 cage/Xwayland 冷启动（虚拟机软件渲染）可能超过 6 秒；
+                # 给足 30 秒等 X0 就绪，超时后再把 Supervisor 记录的真实原因带回去。
+                deadline = P.time.time() + 30.0
+                while P.time.time() < deadline:
                     if _bundle.desktop_running(rt):
                         return True, ""
-                    _P.time.sleep(0.2)
+                    P.time.sleep(0.2)
+                st = _bundle.read_desktop_state(rt)
+                why = str(st.get("error") or "").strip()
+                if why and why != "桌面启动中":
+                    return False, "桌面启动失败：%s" % why
                 return False, "桌面进程未起来，请查看 runtime/logs/desktop.log"
             if action == "stop":
                 ok, err = _bundle.request_control("stop", timeout=25)
@@ -1786,16 +1819,16 @@ def desktop_action(action):
         except Exception as exc:                   # noqa: BLE001
             return False, "包用户桌面控制异常：%r" % (exc,)
         return False, "未知动作"
-    if not _P.systemd_probe():
+    if not P.systemd_probe():
         return False, ("系统管理接口(systemd)无响应，无法启停桌面，"
                        "需重启 NAS 才能恢复。")
     if action == "start":
-        issue = _P.desktop_stop_issue()
+        issue = P.desktop_stop_issue()
         if issue:
-            _P.log("拒绝启动：%s" % issue)
+            P.log("拒绝启动：%s" % issue)
             return False, issue
         try:                     # 恢复前先清掉停止标记，看门狗才能继续保活
-            _P.os.unlink("/run/fnos-desktop/desktop-stopped")
+            P.os.unlink("/run/fnos-desktop/desktop-stopped")
         except OSError:
             pass
         # 电视没有键鼠，lightdm 停在登录框等于没开机。关开机自启时 apply_autostart(0)
@@ -1804,79 +1837,79 @@ def desktop_action(action):
         # 真机证据（laomi 2.5.11 21:40）：只 start lightdm，会话是 lightdm 自己的
         # greeter（session c466），屏幕上一片登录框，用户看到的就是「没画面 / 一串乱码」。
         try:
-            conf = _P.read_conf()
+            conf = P.read_conf()
             if conf.get("de", "tv") == "tv":
-                _P.ensure_session_entry(conf.get("de", "tv"))
-                body = _P.lightdm_dropin_body(conf.get("root_login", "0"),
+                P.ensure_session_entry(conf.get("de", "tv"))
+                body = P.lightdm_dropin_body(conf.get("root_login", "0"),
                                            conf.get("de", "tv"))
                 if body:
-                    _P.atomic_write(_P.LIGHTDM_DROPIN, "[Seat:*]\n" + body)
-                    _P.log("开启桌面前已补齐自动登录：用户 %s" % conf.get("user", ""))
+                    P.atomic_write(P.LIGHTDM_DROPIN, "[Seat:*]\n" + body)
+                    P.log("开启桌面前已补齐自动登录：用户 %s" % conf.get("user", ""))
         except Exception as exc:                  # noqa: BLE001
-            _P.log("开启桌面前补自动登录失败：%r" % (exc,))
-        rc, out = _P.systemctl("start", "lightdm", timeout=60)
-        _P.log("启动桌面 rc=%s" % rc)
+            P.log("开启桌面前补自动登录失败：%r" % (exc,))
+        rc, out = P.systemctl("start", "lightdm", timeout=60)
+        P.log("启动桌面 rc=%s" % rc)
         if rc != 0:
-            _P.log(out[-800:])
-        if _P.read_conf().get("stop_deps") == "1":
-            restored = _P.restore_pullers()
+            P.log(out[-800:])
+        if P.read_conf().get("stop_deps") == "1":
+            restored = P.restore_pullers()
             if restored:
-                _P.log("已恢复先前停用的服务：%s" % "、".join(restored))
+                P.log("已恢复先前停用的服务：%s" % "、".join(restored))
         return rc == 0, ""
 
     if action == "stop":
         # 停之前先给该用户的进程拍张快照：只有「停之前就在、停之后还活着
         # 且已成孤儿」的才算会话残留，据此精准清理，不误伤 NFS 等系统服务。
-        before = _P.user_pids_snapshot(_P.read_conf().get("user", ""))
+        before = P.user_pids_snapshot(P.read_conf().get("user", ""))
         # 先给外部看门狗打标记：novnc-bridge.sh 之类的保活脚本看到这个文件
         # 就不会再去拉 x11vnc（x11vnc 的 Wants=lightdm 会把桌面拉回来）。
         try:
-            _P.os.makedirs("/run/fnos-desktop", exist_ok=True)
+            P.os.makedirs("/run/fnos-desktop", exist_ok=True)
             with open("/run/fnos-desktop/desktop-stopped", "w") as fh:
                 fh.write("1\n")
         except OSError as exc:
-            _P.log("写桌面停止标记失败：%r" % (exc,))
+            P.log("写桌面停止标记失败：%r" % (exc,))
         # 必须先停「会把 lightdm 拉起来的服务」（x11vnc 等），否则会出现：
         # 停了 lightdm → X 没了 → x11vnc 退出 → Restart=always 3 秒后重启 →
         # 它的 Wants=lightdm.service 把 lightdm 又拉起来 → 看起来「怎么都关不掉」。
-        if _P.read_conf().get("stop_deps") == "1":
-            stopped_early = _P.disable_pullers()
+        if P.read_conf().get("stop_deps") == "1":
+            stopped_early = P.disable_pullers()
             if stopped_early:
-                _P.log("先停用依赖桌面的服务：%s" % "、".join(stopped_early))
+                P.log("先停用依赖桌面的服务：%s" % "、".join(stopped_early))
         # 不要 chvt：切 VT 会走 show_cons_active / drm_fb_helper 这条路径，
         # 一旦 console_lock 已被 Xorg 持有，chvt 与 systemd(PID 1) 都会被拖进
         # 同一个内核自死锁（实测把 PID 1 拖成了 D 状态）。
         # 这里只正常结束 seat0 上的图形会话，再停 lightdm。
-        _P.run(["loginctl", "terminate-seat", "seat0"], timeout=20)
-        rc, out = _P.systemctl("stop", "lightdm", timeout=40)
-        _P.log("关闭桌面 rc=%s" % rc)
+        P.run(["loginctl", "terminate-seat", "seat0"], timeout=20)
+        rc, out = P.systemctl("stop", "lightdm", timeout=40)
+        P.log("关闭桌面 rc=%s" % rc)
         if rc != 0:
-            _P.log(out[-800:])
-        if _P._lightdm_state() != "inactive":
+            P.log(out[-800:])
+        if P._lightdm_state() != "inactive":
             # 升级：强杀 lightdm cgroup 内残留进程，让 systemd 尽快收敛
-            _P.log("常规停止未完成，升级为 SIGKILL 清理 ...")
-            _P.run(["systemctl", "kill", "-s", "SIGKILL", "lightdm"], timeout=15)
-            _P.run(["systemctl", "stop", "lightdm"], timeout=20)
+            P.log("常规停止未完成，升级为 SIGKILL 清理 ...")
+            P.run(["systemctl", "kill", "-s", "SIGKILL", "lightdm"], timeout=15)
+            P.run(["systemctl", "stop", "lightdm"], timeout=20)
         # （依赖服务已在上面提前停用；这里只处理 lightdm 真停不下来时再补一刀）
-        if _P.read_conf().get("stop_deps") == "1":
-            stopped = _P.disable_pullers()
+        if P.read_conf().get("stop_deps") == "1":
+            stopped = P.disable_pullers()
             if stopped:
-                _P.log("补停依赖服务：%s" % "、".join(stopped))
+                P.log("补停依赖服务：%s" % "、".join(stopped))
         # lightdm 停了不等于内存释放了：会话里启动、随后自行脱离跟踪的
         # 进程会以 PPID=1 继续存活（实测 lxqt-runner 与 CUPS 托盘程序）。
         # 「关闭桌面」的意义就是把资源还给 NAS，这一步不能省。
-        _P.kill_session_leftovers(_P.read_conf().get("user", ""), before)
-        left_units = _P.stop_user_session_units(_P.read_conf().get("user", ""))
+        P.kill_session_leftovers(P.read_conf().get("user", ""), before)
+        left_units = P.stop_user_session_units(P.read_conf().get("user", ""))
         if left_units:
-            _P.log("已停掉图形会话遗留的用户单元：%s" % "、".join(left_units))
+            P.log("已停掉图形会话遗留的用户单元：%s" % "、".join(left_units))
         # 被 SIGKILL 停掉的单元会停在 failed 状态：清理一下，让状态显示干净
-        _P.systemctl("reset-failed", "lightdm", timeout=10)
-        for unit in _P.lightdm_pullers():
-            _P.systemctl("reset-failed", unit, timeout=10)
+        P.systemctl("reset-failed", "lightdm", timeout=10)
+        for unit in P.lightdm_pullers():
+            P.systemctl("reset-failed", unit, timeout=10)
         # 停止操作的成败只看「现在是否真的 inactive」，如实反馈，不受警告逻辑影响
-        state = _P._lightdm_state()
+        state = P._lightdm_state()
         if state != "inactive":
-            stuck = _P.stuck_x_clients()
+            stuck = P.stuck_x_clients()
             if stuck:
                 issue = ("内核显示驱动死锁：%s 卡在 D 状态（console_lock 自死锁），"
                          "SIGKILL 无法终止，系统重启后才会彻底释放。"
@@ -1884,7 +1917,7 @@ def desktop_action(action):
                          % "、".join("PID %d(%s)" % item for item in stuck))
             else:
                 issue = "LightDM 仍处于 %s，未能停止。" % state
-            _P.log("停止桌面未完成：%s" % issue)
+            P.log("停止桌面未完成：%s" % issue)
             return False, issue
         return True, ""
     return False, "action 必须是 start 或 stop"

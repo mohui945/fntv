@@ -6,22 +6,72 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['_usb_alsa_cards', '_mic_boost_impl', 'boost_mic_capture_gain', 'read_screen_idle', 'write_screen_idle', 'ensure_audio', 'audio_ready', 'audio_state', 'ensure_audio_group', 'ensure_tv_volume', 'cmd_mic_boost', '_audio_env', 'parse_sinks_text', 'audio_manual_sink', 'set_audio_sink', 'cmd_audio_sink']
+import ctypes
+import os
+import signal
+import subprocess
+import threading
+import time
+
+_LIBC = ctypes.CDLL(None)
+_PRCTL = _LIBC.prctl
+
+
+def _child_die_with_parent():
+    _PRCTL(1, signal.SIGTERM, 0, 0, 0)   # PR_SET_PDEATHSIG
+
+
+__all__ = ['start_audio_watch', '_usb_alsa_cards', '_mic_boost_impl', 'boost_mic_capture_gain', 'read_screen_idle', 'write_screen_idle', 'ensure_audio', 'audio_ready', 'audio_state', 'ensure_audio_group', 'ensure_tv_volume', 'cmd_mic_boost', '_audio_env', 'parse_sinks_text', 'audio_manual_sink', 'set_audio_sink', 'cmd_audio_sink']
+
+
+def _audio_uid(user):
+    try:
+        return _P.pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return os.getuid()
+
+
+def _pulse_dir(user):
+    return "/run/user/%d/pulse" % _audio_uid(user)
+
+
+def _pulse_runtime_alive(user):
+    """当前桌面用户的 PulseAudio 是否真的有运行中的服务。
+
+    关闭桌面后随包 PulseAudio 会被停止并清掉 native/pid；面板的常驻音频
+    监听必须据此休眠，不能每秒拉起一个 pactl subscribe 子进程空转。
+    """
+    d = _pulse_dir(user)
+    try:
+        pid = int(open(os.path.join(d, "pid"), encoding="utf-8").read().strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 1 or not os.path.exists(os.path.join(d, "native")):
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _audio_env(user):
     """以桌面用户身份跑 pactl 的环境前缀。
 
     面板进程是 root，自己连不上用户的 PulseAudio（XDG_RUNTIME_DIR 属于 uid
-    1000），必须经 runuser 换身份。
+    1000），必须经 runuser 换身份。包用户模式下面板本身就以桌面用户运行
+    （euid=uid），这时再调 runuser 会因非 root 失败，pactl 读不到任何设备；
+    直接设置环境变量即可。
     """
-    try:
-        uid = _P.pwd.getpwnam(user).pw_uid
-    except KeyError:
-        uid = _P.os.getuid()
-    return ["runuser", "-u", user, "--", "env",
-            "XDG_RUNTIME_DIR=/run/user/%d" % uid,
-            "HOME=%s" % (_P.user_home(user) or "/")]
+    uid = _audio_uid(user)
+    env = ["env", "LANG=C", "LC_ALL=C",
+           "XDG_RUNTIME_DIR=/run/user/%d" % uid,
+           "HOME=%s" % (_P.user_home(user) or "/")]
+    if os.geteuid() == 0 and uid != 0:
+        return ["runuser", "-u", user, "--"] + env
+    return env
 
 
 def parse_sinks_text(text):
@@ -37,13 +87,16 @@ def parse_sinks_text(text):
     rows = []
     cur = None
     in_ports = False
+    in_props = False
     for line in (text or "").splitlines():
         s = line.strip()
         if s.startswith("Sink #"):
             cur = {"index": s.split("#", 1)[1].strip(), "name": "", "desc": "",
-                   "port": "", "ports": [], "mute": False, "volume": 0}
+                   "driver": "", "props": {}, "port": "", "ports": [],
+                   "mute": False, "volume": 0}
             rows.append(cur)
             in_ports = False
+            in_props = False
             continue
         if cur is None:
             continue
@@ -52,6 +105,9 @@ def parse_sinks_text(text):
             continue
         if s.startswith("Description:"):
             cur["desc"] = s.split(":", 1)[1].strip()
+            continue
+        if s.startswith("Driver:"):
+            cur["driver"] = s.split(":", 1)[1].strip()
             continue
         if s.startswith("Mute:"):
             val = s.split(":", 1)[1].strip().lower()
@@ -65,8 +121,22 @@ def parse_sinks_text(text):
         if s.startswith("Active Port:"):
             cur["port"] = s.split(":", 1)[1].strip()
             continue
+        if s == "Properties:":
+            in_props = True
+            in_ports = False
+            continue
         if s == "Ports:":
+            in_props = False
             in_ports = True
+            continue
+        if s == "Formats:":
+            in_props = False
+            in_ports = False
+            continue
+        if in_props:
+            if " = " in s:
+                k, v = s.split(" = ", 1)
+                cur["props"][k.strip()] = v.strip().strip('"')
             continue
         if in_ports:
             if not s:
@@ -85,12 +155,25 @@ def parse_sinks_text(text):
         # 手动选设备时要用它提示「选了但口子空着」。
         row["available"] = next(
             (p["available"] for p in row["ports"] if p["name"] == row["port"]), None)
-        # 与启动器的 _is_junk_sink 对齐：蜂鸣器和回声消除自己造的那条都不是
-        # 给人听的输出。列在面板上让用户选，选了就是「声音绕一圈再出来」，
-        # 或者跑进机箱小喇叭里。
+        # 通用虚拟输出判定：不靠具体机型/设备名，优先看 PulseAudio 属性与驱动。
+        # 过滤 filter/abstract、挂在别的 sink 上的 filter/remap、虚拟模块驱动、
+        # PC 蜂鸣器/loopback/dummy 声卡驱动；名字规则只作为老输出/测试兜底。
+        props = row.get("props") or {}
+        cls = (props.get("device.class") or "").strip().lower()
+        driver = (row.get("driver") or "").strip().lower()
+        alsa_drv = (props.get("alsa.driver_name") or "").strip().lower()
         _n = row["name"].lower()
-        row["junk"] = ("pcspkr" in _n or "snd_pcsp" in _n or _n.endswith(".beep")
-                       or _n.endswith(".echo-cancel"))
+        row["junk"] = bool(
+            (cls and cls != "sound")
+            or props.get("device.master_device")
+            or any(m in driver for m in (
+                "module-echo-cancel", "module-null-sink", "module-remap-sink",
+                "module-loopback", "module-virtual"))
+            or alsa_drv in ("snd_pcsp", "snd_aloop", "snd_dummy")
+            or "pcsp" in alsa_drv
+            or "pcspkr" in _n or "snd_pcsp" in _n or "snd_aloop" in _n
+            or _n.endswith(".beep") or _n.endswith(".echo-cancel")
+            or _n == "auto_null" or _n.startswith("auto_null."))
         out.append(row)
     return out
 
@@ -410,10 +493,57 @@ def audio_ready():
     return _P.os.path.exists("/etc/pulse/default.pa")
 
 
-# 音频实况的短缓存。状态页每 2 秒轮询一次，而这个函数要跑 5 次 pactl
-# （每次都是一次 runuser 换身份），全实跑等于每 2 秒起 5 个子进程。
-# 3 秒足够「点完按钮立刻看到结果」，又不至于把 NAS 的 CPU 耗在这里。
+# 音频实况的短缓存；设备事件到达时由 start_audio_watch 立即置零失效。
 _AUDIO_STATE_CACHE = {"at": 0.0, "key": "", "data": None}
+_AUDIO_WATCH_LOCK = threading.Lock()
+_AUDIO_WATCH = {"on": False}
+
+
+def start_audio_watch(user=""):
+    """订阅 PulseAudio 设备事件，设备变化时立即让音频实况缓存失效。
+
+    只做缓存失效，不做路由决策（桌面侧 ensure_audio 负责切输出）。这样面板
+    输出列表靠事件第一时间更新，不依赖定时刷新去探测设备。
+    """
+    with _AUDIO_WATCH_LOCK:
+        if _AUDIO_WATCH["on"]:
+            return False
+        _AUDIO_WATCH["on"] = True
+
+    def _run():
+        prefix = _audio_env(user) if user else ["env", "LANG=C", "LC_ALL=C"]
+        while True:
+            if not _pulse_runtime_alive(user):
+                time.sleep(1.0)
+                continue
+            try:
+                proc = subprocess.Popen(
+                    prefix + ["pactl", "subscribe"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, bufsize=1, preexec_fn=_child_die_with_parent,
+                    env=dict(os.environ, LANG="C", LC_ALL="C"))
+            except (OSError, subprocess.SubprocessError):
+                time.sleep(1.0)
+                continue
+            try:
+                for line in proc.stdout:
+                    if "Event '" in line and any(
+                            k in line for k in (" on sink #", " on source #",
+                                                " on card #", " on server #")):
+                        _AUDIO_STATE_CACHE["at"] = 0.0
+            finally:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            time.sleep(1.0)
+
+    threading.Thread(target=_run, name="panel-audio-watch", daemon=True).start()
+    return True
 
 
 def audio_state(user):
@@ -474,9 +604,12 @@ def _audio_state_impl(user):
     env = _audio_env(user)
     # 全量 list 一次拿到「名字 + 描述 + 端口可用性 + 音量」，面板的音频输出
     # 切换列表要用的就这些；`list short` 只有机器名，界面上没法给人选。
+    parsed_sinks = []
     rc, raw = _P.run(env + ["pactl", "list", "sinks"], timeout=5)
     if rc == 0:
-        out["sink_detail"] = parse_sinks_text(raw)
+        parsed_sinks = parse_sinks_text(raw)
+        # 虚拟输出（蜂鸣器/回声消除/null/remap 等）不进入列表，也不计数。
+        out["sink_detail"] = [d for d in parsed_sinks if not d.get("junk")]
         out["sinks"] = [d["name"] for d in out["sink_detail"]]
     # 输入侧：面板以前只报输出，于是「唤醒听不见」时用户只能猜。这里把真
     # 麦克风数出来（排除 .monitor 回环和回声消除自己造的 fnos_tv_ec），
@@ -502,14 +635,13 @@ def _audio_state_impl(user):
                             if len(ln.split()) >= 2 and ln.split()[0].isdigit()])
     rc3, proc = _P.run(["pgrep", "-u", str(uid), "-x", "pulseaudio"], timeout=10)
     out["running"] = rc3 == 0 and bool(proc.strip())
-    real_sinks = [n for n in out["sinks"] if "pcspkr" not in n.lower()]
-    if out["sinks"] and not real_sinks:
-        # 只剩蜂鸣器：声卡在、但一条真正的输出都没有（kankan 这类虚拟机默认
-        # 就是这样）。别报「声音正常」，用户会以为是自己电视的问题。
-        out["note"] = "只识别到蜂鸣器，没有真正的输出设备（虚拟机/声卡未接）"
-    elif out["sinks"]:
+    if out["sinks"]:
         out["note"] = "声音正常，共 %d 个输出设备（默认 %s）" % (
             len(out["sinks"]), out["default_sink"] or out["sinks"][0])
+    elif parsed_sinks:
+        # 只剩蜂鸣器/回声消除/null 等虚拟输出：声卡在、但没有可用真实输出。
+        # 不报「声音正常」，避免用户以为电视/接线有问题。
+        out["note"] = "只识别到系统虚拟输出，没有可用的声音输出设备（检查声卡/接线）"
     elif not out["running"]:
         out["note"] = "声音服务未运行，桌面里不会有声音"
     elif out["cards"]:

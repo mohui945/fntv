@@ -20,7 +20,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,9 +38,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +63,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.font.FontWeight
@@ -98,6 +101,7 @@ fun TvRemoteApp(
 
     var remote by remember { mutableStateOf(prefs.mode == "remote") }
     var host by remember { mutableStateOf(iHost?.takeIf { it.isNotBlank() } ?: prefs.lanHost) }
+    var deviceName by remember { mutableStateOf(prefs.lanName) }
     var port by remember {
         mutableStateOf(iPort?.takeIf { it.isNotBlank() } ?: prefs.lanPort.toString())
     }
@@ -110,45 +114,53 @@ fun TvRemoteApp(
 
     var status by remember { mutableStateOf("未连接") }
     var detail by remember { mutableStateOf("") }
+    // 设置页里的电视状态（纯文字）与当前设备的可用性（只在某些时段可用的遥控器）
+    var tvStatus by remember { mutableStateOf("") }
+    var tvAvailable by remember { mutableStateOf(true) }
     var found by remember { mutableStateOf(listOf<Found>()) }
     var scanning by remember { mutableStateOf(false) }
+    // 局域网配对：扫到未配对设备后弹窗让用户输入面板上的 4 位配对码。
+    var pairTarget by remember { mutableStateOf<Found?>(null) }
+    var pairCode by remember { mutableStateOf("") }
+    var pairError by remember { mutableStateOf("") }
+    var pairBusy by remember { mutableStateOf(false) }
     var localIp by remember { mutableStateOf("") }
     var sessionTip by remember { mutableStateOf("未登录") }
+    // 每加一次就重新跑一轮会话检测（登录成功 / 手动点检测 / 切到 FN Connect）
+    var sessionEpoch by remember { mutableStateOf(0) }
     // 账号密码直接在主界面填，登录由 App 自己跟服务端谈（FnAuth），不跑网页
     var fnUser by remember { mutableStateOf(prefs.fnUser) }
     var fnPass by remember { mutableStateOf("") }
     var showWeb by remember { mutableStateOf(false) }
-    // 触控板模式：手指拖 = 移鼠标，单击 = 左键，双击 = OK
-    var padMode by remember { mutableStateOf(false) }
     // 连接参数全塞设置页：填一次的东西不该天天摆在遥控器上面
     var showSettings by remember { mutableStateOf(false) }
     /**
-     * 会话 7 天到期后拿存好的账密静默重登。
-     *
-     * 不做这件事的后果：用户第 8 天打开 App，遥控是死的，只能自己去设置里重新输密码。
-     * 密码是 Keystore 加密存的（SecretStore），读不出来就当没存过，退回手动登录。
+     * 静默续期一次：成功把新 token 写回状态/偏好并返回 true。
+     * 由会话检测协程串行调用，自己不触发检测，避免登录成功 + LaunchedEffect
+     * 双跑形成续期循环。
      */
-    fun silentLogin(then: (() -> Unit)? = null) {
+    suspend fun renewSession(): Boolean {
         val u = prefs.fnUser
         val p = prefs.fnPass
         val id = fnid.trim()
         if (u.isBlank() || p.isBlank() || id.isBlank()) {
             sessionTip = "需要手动登录"
-            return
+            return false
         }
         sessionTip = "正在续期…"
-        scope.launch {
-            runCatching { FnAuth.login(id + ".fnos.net", 443, u, p) }
-                .onSuccess {
+        return runCatching { FnAuth.login(id + ".fnos.net", 443, u, p) }
+            .fold(
+                onSuccess = {
                     fnToken = it.token
                     prefs.fnToken = it.token
                     sessionTip = "已自动续期"
-                    then?.invoke()
-                }
-                .onFailure {
+                    true
+                },
+                onFailure = {
                     sessionTip = "续期失败：${it.message ?: "请重新登录"}"
+                    false
                 }
-        }
+            )
     }
 
     val fnCtl = remember {
@@ -161,6 +173,7 @@ fun TvRemoteApp(
             sessionTip = "会话有效"
             remote = true
             status = "FN Connect 已登录"
+            sessionEpoch += 1
         }
     }
 
@@ -172,18 +185,46 @@ fun TvRemoteApp(
         fnid = fnid.trim()
     )
 
-    // 进/出触控板要告诉电视：那边有 unclutter 会在 2 秒不动后藏光标，触控板
-    // 模式下用户停一下看屏幕箭头就没了，看着像「划了没反应」。
-    LaunchedEffect(padMode) {
-        TvApi.notifyQuiet(conn, if (remote) fnToken else token,
-            """{"t":"pointer_mode","v":"${if (padMode) "on" else "off"}"}""")
+    // 设备名只认发现回包里的 name，并记到本地；界面不展示 IP/端口。
+    fun rememberDeviceName(name: String) {
+        val n = name.trim()
+        if (n.isNotEmpty()) {
+            deviceName = n
+            prefs.lanName = n
+        }
+    }
+
+    fun asJsonObj(raw: String): JSONObject? {
+        val t = raw.trim()
+        val i = t.indexOf('{')
+        if (i < 0) return null
+        return runCatching { JSONObject(t.substring(i)) }.getOrNull()
+    }
+
+    fun applyStateReply(raw: String) {
+        val jo = asJsonObj(raw) ?: return
+        if (!jo.has("show_status") && !jo.has("available") && !jo.has("tv_state") && !jo.has("status")) return
+        if (jo.has("available")) tvAvailable = jo.optBoolean("available", true)
+        if (!jo.optBoolean("show_status", true)) {
+            tvStatus = ""
+            return
+        }
+        val st = jo.optJSONObject("tv_state") ?: jo.optJSONObject("status") ?: return
+        tvStatus = if (st.optString("mode") == "home") {
+            "当前电视：首页"
+        } else {
+            val app = st.optString("app").ifBlank { "应用" }
+            val content = st.optString("content")
+            val playing = st.optBoolean("playing")
+            "当前电视：$app" + if (content.isNotBlank()) " · " + (if (playing) "正在播放 " else "") + content else ""
+        }
     }
 
     fun send(json: String) {
         status = if (remote) "远程发送中…" else "发送中…"
         scope.launch {
             // 远程要的是 fnOS 会话 token，局域网要的是 TV 代理 token，两者别串
-            var reply = TvApi.send(conn, if (remote) fnToken else token, json)
+            var reply = TvApi.send(conn, if (remote) fnToken else token, json, token)
             // 会话过期时静默续一次再重发，用户不该看到「需要先登录」然后就卡在那儿
             if (remote && reply == TvApi.TAG_NO_COOKIE && prefs.hasSavedPass()) {
                 val u = prefs.fnUser
@@ -195,58 +236,27 @@ fun TvRemoteApp(
                             fnToken = it.token
                             prefs.fnToken = it.token
                             sessionTip = "已自动续期"
-                            reply = TvApi.send(conn, it.token, json)
+                            reply = TvApi.send(conn, it.token, json, token)
                         }
                 }
             }
-            detail = reply
+            applyStateReply(reply)
+            val jo = asJsonObj(reply)
+            val err = jo?.optString("error").orEmpty()
+            detail = when {
+                err == "outside_schedule" -> "这台遥控器只能在面板设置的可用时段内使用"
+                err == "app_forbidden" -> "这台遥控器不能打开这个应用"
+                jo?.has("show_status") == true || jo?.has("tv_state") == true || jo?.has("status") == true -> ""
+                else -> reply
+            }
             status = when {
                 reply == TvApi.TAG_NO_COOKIE ->
                     if (remote) "需要先登录 FN Connect" else "局域网令牌失效，正在重新配对…"
+                err == "outside_schedule" || !tvAvailable -> "当前时段不可用"
+                err == "app_forbidden" -> "该应用不可打开"
                 reply.startsWith("HTTP 2") -> if (remote) "远程已连接" else "已连接"
                 else -> "失败"
             }
-        }
-    }
-
-    // 触控板拖动是连续手势，一次拖动能产生几十个事件。这里按 55ms 节流，
-    // 但**被节流掉的位移必须攒着**：以前是直接 return，快速划一下几十个
-    // 事件里只有一两个活下来，鼠标自然「划半天不动」。现在 pending 累积，
-    // 到点一次性发总量，手指停下时 onEnd 再补发一次余量。
-    //
-    // 增益 3 倍：手机宽 720、电视 1920，1:1 传递时手指划满整块板都走不过
-    // 半个屏幕。3 倍后划满板宽 ≈ 光标横穿电视。
-    val pointerGain = 3.0f
-    var lastPointerAt = 0L
-    var pendDx = 0f
-    var pendDy = 0f
-
-    fun flushPointer() {
-        val dx = pendDx.toInt()
-        val dy = pendDy.toInt()
-        if (dx == 0 && dy == 0) return
-        pendDx -= dx
-        pendDy -= dy
-        lastPointerAt = System.currentTimeMillis()
-        scope.launch {
-            // 拖动过程不刷状态行，否则整屏文字跟着手指数狂跳
-            TvApi.send(conn, if (remote) fnToken else token,
-                """{"t":"pointer","dx":$dx,"dy":$dy}""")
-        }
-    }
-
-    fun sendPointer(dx: Int, dy: Int) {
-        pendDx += dx * pointerGain
-        pendDy += dy * pointerGain
-        if (System.currentTimeMillis() - lastPointerAt < 55) return
-        flushPointer()
-    }
-
-    fun sendClick(n: Int) {
-        scope.launch {
-            val reply = TvApi.send(conn, if (remote) fnToken else token,
-                """{"t":"click","n":$n}""")
-            if (!reply.startsWith("HTTP 2")) detail = reply
         }
     }
 
@@ -283,7 +293,7 @@ fun TvRemoteApp(
     fun notifyVoice(kind: String) {
         scope.launch {
             TvApi.notifyQuiet(conn, if (remote) fnToken else token,
-                """{"t":"$kind"}""")
+                """{"t":"$kind"}""", token)
         }
     }
 
@@ -330,7 +340,7 @@ fun TvRemoteApp(
         status = "识别中…"
         notifyVoice("voice_end")
         scope.launch {
-            var reply = TvApi.sendVoice(conn, if (remote) fnToken else token, wav)
+            var reply = TvApi.sendVoice(conn, if (remote) fnToken else token, wav, token)
             // 远程会话过期和普通命令一样，静默续一次再发
             if (remote && reply == TvApi.TAG_NO_COOKIE && prefs.hasSavedPass()) {
                 val u = prefs.fnUser
@@ -341,7 +351,7 @@ fun TvRemoteApp(
                         .onSuccess {
                             fnToken = it.token
                             prefs.fnToken = it.token
-                            reply = TvApi.sendVoice(conn, it.token, wav)
+                            reply = TvApi.sendVoice(conn, it.token, wav, token)
                         }
                 }
             }
@@ -356,17 +366,97 @@ fun TvRemoteApp(
                 reply == TvApi.TAG_NO_COOKIE -> "需要先登录 FN Connect"
                 good && heard.isNotBlank() -> "已执行：$heard"
                 err == "no_speech" -> "没听清，再说一次"
+                err == "outside_schedule" -> "当前时段不可用"
+                err == "app_forbidden" -> "该应用不可打开"
                 err.isNotBlank() -> "失败：$err"
                 else -> reply.take(40)
             }
         }
     }
 
+    fun promptPair(d: Found, reason: String = "") {
+        host = d.ip
+        port = d.port.toString()
+        rememberDeviceName(d.name)
+        pairCode = ""
+        pairError = ""
+        pairBusy = false
+        if (d.pairOpen) {
+            pairTarget = d
+            status = "请输入配对码"
+            detail = reason.ifBlank { "在电视面板「手机遥控」查看 4 位配对码" }
+        } else {
+            pairTarget = null
+            status = "等待配对"
+            detail = "请在电视面板「手机遥控」打开「允许新手机配对」后再扫描"
+        }
+    }
+
+    fun connectFound(d: Found) {
+        if (d.token.isBlank()) {
+            promptPair(d)
+            return
+        }
+        host = d.ip
+        port = d.port.toString()
+        token = d.token
+        rememberDeviceName(d.name)
+        send("""{"t":"state"}""")
+    }
+
+    fun submitPair() {
+        val d = pairTarget ?: return
+        val code = pairCode.trim()
+        if (code.length != 4 || !code.all { it.isDigit() }) {
+            pairError = "请输入 4 位数字配对码"
+            return
+        }
+        pairBusy = true
+        pairError = ""
+        status = "配对中…"
+        scope.launch {
+            val r = TvApi.pair(d.ip, d.port, code)
+            pairBusy = false
+            if (!r.ok) {
+                pairError = r.error
+                status = "配对失败：${r.error}"
+                return@launch
+            }
+            host = d.ip
+            port = r.port.toString()
+            token = r.token
+            remote = false
+            rememberDeviceName(r.name.ifBlank { d.name })
+            prefs.lanHost = d.ip
+            prefs.lanPort = r.port
+            prefs.token = r.token
+            // 配对成功后同步刷新设备列表，否则同一行仍显示「输入配对码」直到下次扫描
+            found = found.map {
+                if (it.ip == d.ip && it.port == d.port) {
+                    it.copy(token = r.token, name = r.name.ifBlank { it.name },
+                            ver = r.version.ifBlank { it.ver }, pairOpen = false)
+                } else it
+            }
+            pairTarget = null
+            pairCode = ""
+            pairError = ""
+            status = "已连接"
+            detail = ""
+            send("""{"t":"state"}""")
+        }
+    }
+
     fun switchToLan(d: Found, reason: String) {
+        if (d.token.isBlank()) {
+            if (!remote) promptPair(d, reason)
+            return
+        }
         remote = false
         host = d.ip
         port = d.port.toString()
-        status = "已切到局域网 ${d.ip}"
+        token = d.token
+        rememberDeviceName(d.name)
+        status = "已连接"
         detail = reason
         send("""{"t":"state"}""")
     }
@@ -388,25 +478,30 @@ fun TvRemoteApp(
             } else {
                 status = "发现 ${hits.size} 台"
                 val d = hits.first()
-                // 网络变化后的重扫：扫到了就说明又和 TV 在同一局域网，直接切回来，
-                // 不必让用户手动点设备。手动扫描时保持原有手动选择。
-                // 同一个网络往往连着给好几个事件（onAvailable + VALIDATED），
-                // 冷却一下，别把同一件事切两遍。
+                hits.firstOrNull { it.ip == host && it.name.isNotBlank() }?.let {
+                    rememberDeviceName(it.name)
+                }
+                // 已配对设备带 token 才能直接切；未配对设备需要先输配对码。
                 val now = System.currentTimeMillis()
-                if (auto && autoLan && (remote || host != d.ip) && now - lastSwitchAt > 5000) {
+                if (auto && autoLan && d.token.isNotBlank() &&
+                    (remote || host != d.ip) && now - lastSwitchAt > 5000) {
                     lastSwitchAt = now
                     switchToLan(d, "网络变化后自动切回局域网")
                 } else if (!remote) {
                     // 已经在局域网上，重扫只是确认链路，别把状态刷成「发现 N 台」，
                     // 那样用户会以为刚才的连接被重置了。
-                    status = "局域网 ${d.ip} 可用"
+                    status = "已连接"
                 }
                 if (!remote && (host.isBlank() || (hits.size == 1 && host != d.ip))) {
-                    // 扫描结果唯一（或还没选过）：直接选上，不用用户再点一下。
-                    host = d.ip
-                    port = d.port.toString()
-                    if (d.token.isNotBlank()) token = d.token
-                    status = "局域网 ${d.ip} 已连接"
+                    // 扫描结果唯一（或还没选过）：直接选上；已配对直接带 token，
+                    // 未配对则弹窗输入面板上的 4 位配对码。
+                    if (d.token.isNotBlank()) {
+                        connectFound(d)
+                    } else {
+                        promptPair(d)
+                    }
+                } else if (!remote && host == d.ip && token.isBlank()) {
+                    promptPair(d)
                 }
             }
         }
@@ -425,15 +520,22 @@ fun TvRemoteApp(
         if (remote) return
         val saved = host.trim()
         if (saved.isBlank()) { scan(); return }
-        status = "连接 $saved …"
+        status = "连接中…"
         scope.launch {
             val c = Conn(remote = false, host = saved,
                          port = port.toIntOrNull() ?: 18690,
                          appid = appid.trim(), fnid = fnid.trim())
             val reply = TvApi.send(c, token, """{"t":"state"}""")
             if (reply.startsWith("HTTP 2")) {
-                status = "已连接 $saved"
+                status = "已连接"
                 detail = ""
+                if (deviceName.isBlank()) {
+                    val hits = Discovery.scan()
+                    found = hits
+                    hits.firstOrNull { it.ip == saved && it.name.isNotBlank() }?.let {
+                        rememberDeviceName(it.name)
+                    }
+                }
                 return@launch
             }
             if (reply == TvApi.TAG_NO_COOKIE) {
@@ -445,15 +547,18 @@ fun TvRemoteApp(
                     host = d.ip
                     port = d.port.toString()
                     token = d.token
+                    rememberDeviceName(d.name)
                     prefs.lanHost = d.ip
                     prefs.lanPort = d.port
                     prefs.token = d.token
                     val c2 = Conn(remote = false, host = d.ip, port = d.port,
                                   appid = appid.trim(), fnid = fnid.trim())
                     val r2 = TvApi.send(c2, d.token, """{"t":"state"}""")
-                    status = if (r2.startsWith("HTTP 2")) "已连接 ${d.ip}"
-                             else "已找到 ${d.ip}，但连不上：$r2"
+                    status = if (r2.startsWith("HTTP 2")) "已连接"
+                             else "已找到设备，但连不上：$r2"
                     detail = if (r2.startsWith("HTTP 2")) "" else r2
+                } else if (d != null) {
+                    promptPair(d, "连接凭证已失效，请输入配对码重新配对")
                 } else {
                     status = "没扫到 TV，请确认手机和电视在同一 Wi-Fi"
                     detail = "也可以在电视上打开「允许新手机配对」"
@@ -470,29 +575,11 @@ fun TvRemoteApp(
             sessionTip = "先填 FNID"
             return
         }
-        sessionTip = "检测中…"
-        scope.launch {
-            val r = TvApi.probeRemote(fnid.trim(), appid.trim(), fnToken)
-            if (r.code != 200 &&
-                (r.code == 401 || r.body.contains("invalid token")) &&
-                prefs.hasSavedPass()
-            ) {
-                silentLogin { checkRemote() }
-                return@launch
-            }
-            sessionTip = when {
-                r.code == 200 -> "会话有效"
-                r.body.contains("invalid token") -> "需要登录"
-                r.code < 0 -> "不可达：${r.body}"
-                r.code == 403 -> "应用网关未开放"
-                else -> "返回 ${r.code}"
-            }
-            if (r.code == 200) {
-                remote = true
-                status = "FN Connect 已连接"
-                detail = r.body.take(200)
-            }
+        if (appid.isBlank()) {
+            sessionTip = "先填应用 ID"
+            return
         }
+        sessionEpoch += 1
     }
 
     LaunchedEffect(remote, host, port, token, fnid, appid, autoLan, fnToken) {
@@ -506,13 +593,44 @@ fun TvRemoteApp(
         prefs.fnToken = fnToken
     }
 
-    // 登录成功或上次登录还有效：静默验一次会话，别让用户再点一次
-    LaunchedEffect(fnToken, fnid) {
-        if (!remote || fnid.isBlank()) return@LaunchedEffect
+    // 会话检测只跟 remote + sessionEpoch 走：不把 fnToken 放进 key，避免续期
+    // 改 token 时重启协程又探一次；只在编辑 FNID 时也不会每敲一个字发一次请求。
+    LaunchedEffect(remote, sessionEpoch) {
+        if (!remote || fnid.isBlank() || appid.isBlank()) return@LaunchedEffect
         if (fnToken.isBlank()) {
-            if (prefs.hasSavedPass()) silentLogin()
-        } else {
-            checkRemote()
+            if (!prefs.hasSavedPass()) {
+                sessionTip = "需要登录"
+                return@LaunchedEffect
+            }
+            if (!renewSession()) return@LaunchedEffect
+        }
+
+        sessionTip = "检测中…"
+        var r = TvApi.probeRemote(fnid.trim(), appid.trim(), fnToken)
+        if (r.tokenInvalid && prefs.hasSavedPass()) {
+            // 只有网关明确说 fnos-token 失效才续期；面板自己的 401
+            //「需要面板密码」续期解决不了，继续重登只会死循环。
+            if (!renewSession()) return@LaunchedEffect
+            sessionTip = "检测中…"
+            r = TvApi.probeRemote(fnid.trim(), appid.trim(), fnToken)
+        }
+
+        sessionTip = when {
+            r.gatewaySessionOk -> "会话有效"
+            r.tokenInvalid -> "会话无效，请重新登录"
+            r.panelLocked -> "面板未授权（需更新服务端）"
+            r.code < 0 -> "不可达：${r.body}"
+            r.code == 403 -> "FN Connect 无权限"
+            else -> "返回 ${r.code}：${r.body.take(80)}"
+        }
+        if (r.gatewaySessionOk) {
+            remote = true
+            val pingObj = runCatching { JSONObject(r.body) }.getOrNull()
+            val pingOk = pingObj?.optBoolean("ok") ?: false
+            val pingName = pingObj?.optString("device_name")?.trim().orEmpty()
+            if (pingName.isNotEmpty()) rememberDeviceName(pingName)
+            status = if (pingOk) "FN Connect 已连接" else "FN Connect 已登录"
+            detail = r.body.take(200)
         }
     }
 
@@ -550,10 +668,12 @@ fun TvRemoteApp(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 14.dp)
     ) {
+        val targetName = if (remote) deviceName.ifBlank { "远端设备" }
+                         else deviceName.ifBlank { if (host.isBlank()) "未选择设备" else "未命名设备" }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (showSettings) "设置" else "飞牛TV遥控 · ${BuildConfig.VERSION_NAME}",
+                    if (showSettings) "设置" else "老米TV遥控",
                     color = Ink,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Medium
@@ -561,7 +681,7 @@ fun TvRemoteApp(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     if (showSettings) "填一次就够，平时不用管"
-                    else "$status · ${conn.label}",
+                    else "$status · $targetName",
                     color = InkDim,
                     fontSize = 12.sp,
                     maxLines = 2
@@ -591,6 +711,22 @@ fun TvRemoteApp(
             Spacer(Modifier.height(3.dp))
             Text("本机 $localIp", color = InkDim, fontSize = 11.sp)
         }
+        if (showSettings && tvStatus.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(tvStatus, color = Ink, fontSize = 12.sp, maxLines = 3)
+        }
+
+        LaunchedEffect(showSettings, remote, fnToken, token, host, fnid) {
+            if (!showSettings) return@LaunchedEffect
+            while (true) {
+                val useTok = if (remote) fnToken else token
+                if (useTok.isNotBlank() && (remote || host.isNotBlank())) {
+                    val r = TvApi.send(conn, useTok, """{"t":"state"}""", token)
+                    if (r.startsWith("HTTP 2")) applyStateReply(r)
+                }
+                delay(3000)
+            }
+        }
 
         if (showSettings) {
         Spacer(Modifier.height(14.dp))
@@ -598,7 +734,7 @@ fun TvRemoteApp(
             Segment("局域网", !remote, Modifier.weight(1f)) {
                 if (remote) {
                     remote = false
-                    status = if (host.isBlank()) "未连接" else "局域网 ${host} 已选"
+                    status = if (host.isBlank()) "未连接" else "已连接"
                     detail = ""
                 }
             }
@@ -645,22 +781,14 @@ fun TvRemoteApp(
                 Spacer(Modifier.height(8.dp))
                 for (d in found) {
                     DeviceRow(d, selected = d.ip == host) {
-                        host = d.ip
-                        port = d.port.toString()
-                        // 发现回包自带 token，扫到就能连；老代理不回就保留手填的
-                        if (d.token.isNotBlank()) token = d.token
-                        send("""{"t":"state"}""")
+                        if (d.token.isNotBlank()) connectFound(d) else promptPair(d)
                     }
                     Spacer(Modifier.height(6.dp))
                 }
             }
             Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Field("地址", host, Modifier.weight(2f)) { host = it }
-                Field("端口", port, Modifier.weight(1f)) { port = it }
-            }
-            Spacer(Modifier.height(8.dp))
-            Field("Token", token, Modifier.fillMaxWidth()) { token = it }
+            // 端口和 token 都由扫描/配对自动完成，不再展示给用户。
+            Field("地址", host, Modifier.fillMaxWidth()) { host = it }
         } else {
             Spacer(Modifier.height(10.dp))
             // 账号密码就在这儿填，一起提交，不跳页面
@@ -695,43 +823,14 @@ fun TvRemoteApp(
 
         Spacer(Modifier.height(16.dp))
 
-        // 两种操作方式：遥控器按键 / 触控板。触控板给需要移动鼠标的场景
-        // （网页、播放器进度条），方向键给纯看剧的场合。
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Segment("按键", !padMode, Modifier.weight(1f)) { padMode = false }
-            Segment("触控板", padMode, Modifier.weight(1f)) { padMode = true }
-        }
-        Spacer(Modifier.height(12.dp))
-
-        if (padMode) {
-            Touchpad(
-                onMove = { dx, dy -> sendPointer(dx, dy) },
-                onEnd = { flushPointer() },
-                onTap = { sendClick(1) },
-                onDoubleTap = { send("""{"t":"key","k":"ok"}""") }
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Pill("上滚", Modifier.weight(1f)) { send("""{"t":"scroll","dy":-3}""") }
-                Pill("单击", Modifier.weight(1f)) { sendClick(1) }
-                Pill("下滚", Modifier.weight(1f)) { send("""{"t":"scroll","dy":3}""") }
-            }
-        } else {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Key("▲") { send("""{"t":"key","k":"up"}""") }
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(46.dp)) {
-                    Key("◀") { send("""{"t":"key","k":"left"}""") }
-                    Key("OK", big = true) { send("""{"t":"key","k":"ok"}""") }
-                    Key("▶") { send("""{"t":"key","k":"right"}""") }
-                }
-                Spacer(Modifier.height(10.dp))
-                Key("▼") { send("""{"t":"key","k":"down"}""") }
-            }
-        }
+        DPad(
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+            onUp = { send("""{"t":"key","k":"up"}""") },
+            onDown = { send("""{"t":"key","k":"down"}""") },
+            onLeft = { send("""{"t":"key","k":"left"}""") },
+            onRight = { send("""{"t":"key","k":"right"}""") },
+            onOk = { send("""{"t":"key","k":"ok"}""") }
+        )
 
         Spacer(Modifier.height(18.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -770,6 +869,55 @@ fun TvRemoteApp(
                 )
             }
         }
+
+        pairTarget?.let { d ->
+            AlertDialog(
+                onDismissRequest = { if (!pairBusy) pairTarget = null },
+                containerColor = Surface,
+                title = { Text("输入配对码", color = Ink, fontSize = 17.sp) },
+                text = {
+                    Column {
+                        Text("在电视面板「手机遥控」查看 4 位配对码：", color = InkDim, fontSize = 12.sp)
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = pairCode,
+                            onValueChange = {
+                                pairCode = it.filter { ch -> ch.isDigit() }.take(4)
+                                pairError = ""
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            textStyle = TextStyle(color = Ink, fontSize = 20.sp),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Ink,
+                                unfocusedTextColor = Ink,
+                                focusedBorderColor = Line,
+                                unfocusedBorderColor = Line,
+                                focusedContainerColor = Surface,
+                                unfocusedContainerColor = Surface,
+                                cursorColor = Ink
+                            )
+                        )
+                        if (pairError.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(pairError, color = Rec, fontSize = 12.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { submitPair() }, enabled = !pairBusy) {
+                        Text(if (pairBusy) "配对中…" else "配对", color = if (pairBusy) InkDim else Ink)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pairTarget = null }, enabled = !pairBusy) {
+                        Text("取消", color = InkDim)
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -805,7 +953,12 @@ private fun DeviceRow(d: Found, selected: Boolean, onClick: () -> Unit) {
             Text("v${d.ver}", color = InkDim, fontSize = 11.sp)
         }
         Spacer(Modifier.weight(1f))
-        Text("${d.ip}:${d.port}", color = InkDim, fontSize = 12.sp)
+        val badge = when {
+            d.token.isNotBlank() -> "已配对"
+            d.pairOpen -> "输入配对码"
+            else -> "需配对"
+        }
+        Text(badge, color = InkDim, fontSize = 12.sp)
     }
 }
 
@@ -857,17 +1010,66 @@ private fun Field(
     }
 }
 
+/**
+ * 方向盘：一个大圆里放四个方向键，中间嵌一个 OK 小圆。
+ *
+ * 不再拆成四颗独立圆键；点击区域铺在大圆的上下左右四块，中间小圆盖在上层
+ * 接 OK，视觉上就是一个整体圆盘。
+ */
 @Composable
-private fun Key(label: String, big: Boolean = false, onClick: () -> Unit) {
+private fun DPad(
+    modifier: Modifier = Modifier,
+    onUp: () -> Unit,
+    onDown: () -> Unit,
+    onLeft: () -> Unit,
+    onRight: () -> Unit,
+    onOk: () -> Unit
+) {
     Box(
-        Modifier
-            .size(if (big) 86.dp else 70.dp)
-            .background(if (big) SurfaceActive else Surface, CircleShape)
-            .border(BorderStroke(1.dp, Line), CircleShape)
-            .clickable { onClick() },
+        modifier
+            .size(300.dp)
+            .background(Surface, CircleShape)
+            .border(BorderStroke(1.dp, Line), CircleShape),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, color = Ink, fontSize = if (big) 20.sp else 18.sp)
+        Box(
+            Modifier
+                .align(Alignment.TopCenter)
+                .size(width = 150.dp, height = 100.dp)
+                .clickable { onUp() },
+            contentAlignment = Alignment.Center
+        ) { Text("▲", color = Ink, fontSize = 26.sp) }
+        Box(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .size(width = 150.dp, height = 100.dp)
+                .clickable { onDown() },
+            contentAlignment = Alignment.Center
+        ) { Text("▼", color = Ink, fontSize = 26.sp) }
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .size(width = 98.dp, height = 150.dp)
+                .clickable { onLeft() },
+            contentAlignment = Alignment.Center
+        ) { Text("◀", color = Ink, fontSize = 26.sp) }
+        Box(
+            Modifier
+                .align(Alignment.CenterEnd)
+                .size(width = 98.dp, height = 150.dp)
+                .clickable { onRight() },
+            contentAlignment = Alignment.Center
+        ) { Text("▶", color = Ink, fontSize = 26.sp) }
+        Box(
+            Modifier
+                .size(100.dp)
+                .background(SurfaceActive, CircleShape)
+                .border(BorderStroke(1.dp, Line), CircleShape)
+                .clickable { onOk() },
+            contentAlignment = Alignment.Center
+        ) {
+            Text("OK", color = Ink, fontSize = 22.sp)
+        }
     }
 }
 
@@ -966,69 +1168,6 @@ private fun VoiceButton(
                 )
             }
         }
-    }
-}
-
-/**
- * 触控板：手指拖 = 在电视上移鼠标箭头，单击 = 左键，双击 = OK。
- *
- * 为什么按 12px 攒一次而不是每个事件都发：Android 一次拖动能报上百个
- * MotionEvent，每个都发一条 HTTP 的话队列会排到几秒后，手指停下来鼠标还在
- * 飘。攒够一档发一次，既跟手又不会淹掉通道。
- *
- * 不做双指滚动：detectDragGestures 拿不到手指数，硬猜会把「两指滑」当成
- * 「鼠标飞走」。滚动交给下面那排按钮，行为可预测。
- */
-@Composable
-private fun Touchpad(
-    onMove: (Int, Int) -> Unit,
-    onEnd: () -> Unit,
-    onTap: () -> Unit,
-    onDoubleTap: () -> Unit
-) {
-    val step = 8f
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .height(240.dp)
-            .background(Surface, RoundedCornerShape(18.dp))
-            .border(BorderStroke(1.dp, Line), RoundedCornerShape(18.dp))
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onTap = { onTap() },
-                    onDoubleTap = { onDoubleTap() }
-                )
-            }
-            .pointerInput(Unit) {
-                var acc = Offset.Zero
-                detectDragGestures(
-                    onDragStart = { acc = Offset.Zero },
-                    onDragEnd = {
-                        // 手势结束时把不足一档的余量补发，否则每次拖一点点
-                        // 永远攒不够，表现为「小范围拖动完全没反应」
-                        if (acc.x != 0f || acc.y != 0f) {
-                            onMove(acc.x.toInt(), acc.y.toInt())
-                            acc = Offset.Zero
-                        }
-                        // 再让上层把被节流攒下的位移一口气冲出去，手指停了
-                        // 鼠标不能还差一截没走
-                        onEnd()
-                    },
-                    onDrag = { change, drag ->
-                        change.consume()
-                        acc += drag
-                        if (acc.x >= step || acc.x <= -step ||
-                            acc.y >= step || acc.y <= -step
-                        ) {
-                            onMove(acc.x.toInt(), acc.y.toInt())
-                            acc = Offset.Zero
-                        }
-                    }
-                )
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Text("拖动移动鼠标 · 单击左键 · 双击 OK", color = InkDim, fontSize = 12.sp)
     }
 }
 

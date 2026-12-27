@@ -32,8 +32,19 @@ _LIB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 from fntv_contracts import ports as _PORTS
+import fnos_tv_diag as diag
 
 APP = "fnos-desktop"
+
+# cage/wlroots 启动失败时不会自己退出，会在日志里留下这些致命错误后卡住。
+# Supervisor 读到它们（或等不到 Xwayland 的 X0 socket）就认定启动失败，
+# 自动切到软件渲染重试，不再把卡死的进程误报成「桌面运行中」。
+_DESKTOP_FATAL_MARKERS = (
+    "Unable to create the wlroots renderer",
+    "Failed to initialize EGL context",
+    "Unable to open Wayland socket",
+)
+_DESKTOP_READY_TIMEOUT = 25.0
 
 
 # ---------------------------------------------------------------- 路径/环境
@@ -205,7 +216,12 @@ def package_env(appdest, pkgvar, pkgconf, uid=None, user=None, extra=None):
         # 视频拷贝/缩放全在 CPU）。uid=999 已在 video/render 组、能打开
         # renderD128，改回 GLES2 让 wlroots/Xwayland/mpv 走 Intel GPU；
         # 光标仍禁用硬件平面、DRM 仍用线性缓冲，避免 4K 原子提交 EBUSY。
+        # 不强制降级，但允许 wlroots 在 EGL 报告软件渲染时继续：虚拟机/无
+        # 可用 DRI 驱动的机器（如 bochs-drm、无 renderD*）此前会直接报
+        # "Software rendering detected, please use WLR_RENDERER_ALLOW_SOFTWARE"
+        # 并卡在 renderer 创建失败；真 GPU 仍然优先走 GLES2 硬件渲染。
         "WLR_RENDERER": "gles2",
+        "WLR_RENDERER_ALLOW_SOFTWARE": "1",
         # i915 4K30 下硬件光标平面与主平面原子提交冲突，内核频繁返回
         # EBUSY（connector HDMI-A-1: Atomic commit failed (pageflip)），
         # wlroots 保留旧帧导致桌面/半屏画面闪一下。改为软件光标随主平面
@@ -339,6 +355,42 @@ RT_BIN = "/usr/local/bin"
 SVC = os.path.join(APPDEST, "server", "fnos_tv_svc.py")
 SERVICES = os.path.join(RT, "services")
 os.makedirs(SERVICES, exist_ok=True)
+DIAG = (os.environ.get("FNOS_TV_DIAG_LOG")
+        or os.path.join(RT, "logs", "diag.log"))
+
+def _diag(op, res, target="", detail="", error="", rc=None):
+    try:
+        os.makedirs(os.path.dirname(DIAG), exist_ok=True)
+        try:
+            if os.path.getsize(DIAG) > 4 * 1024 * 1024:
+                os.replace(DIAG, DIAG + ".1")
+        except OSError:
+            pass
+        parts = [time.strftime("%Y-%m-%d %H:%M:%S"),
+                 "[systemctl-user]", "操作=%s" % op, "结果=%s" % res,
+                 "组件=service"]
+        if target:
+            parts.append("对象=%s" % target)
+        if rc is not None:
+            parts.append("退出码=%s" % rc)
+        if error:
+            parts.append("原因=%s" % str(error).replace("\n", " ")[:600])
+        if detail:
+            parts.append("说明=%s" % str(detail).replace("\n", " ")[:600])
+        with open(DIAG, "a", encoding="utf-8") as fh:
+            fh.write(" | ".join(parts) + "\n")
+    except Exception:
+        pass
+
+def _tail(path, n=500):
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            end = fh.tell()
+            fh.seek(max(0, end - n))
+            return fh.read().decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
 
 KNOWN = ("fntv-session.target", "fntv-remote.service", "fntv-side@.service",
          "fntv-voice@.service")
@@ -401,34 +453,47 @@ def _stop(unit):
             os.unlink(_pidfile(unit))
         except OSError:
             pass
+        try: os.unlink(os.path.join(SERVICES, unit + ".stop"))
+        except OSError: pass
+        _diag("停止后台服务", "成功", unit, "服务未运行，已清理 pid 文件", rc=0)
         return True
-    try:
-        os.killpg(pid, signal.SIGTERM)
+    try: os.killpg(pid, signal.SIGTERM)
     except OSError:
         try: os.kill(pid, signal.SIGTERM)
         except OSError: pass
     deadline = time.time() + 4.0
     while time.time() < deadline and _alive(pid):
         time.sleep(0.1)
+    forced = False
     if _alive(pid):
+        forced = True
         try: os.killpg(pid, signal.SIGKILL)
         except OSError:
             try: os.kill(pid, signal.SIGKILL)
             except OSError: pass
     try: os.unlink(_pidfile(unit))
     except OSError: pass
+    try: os.unlink(os.path.join(SERVICES, unit + ".stop"))
+    except OSError: pass
+    _diag("停止后台服务", "成功", "%s pid=%s" % (unit, pid),
+          "已发送 SIGTERM%s" % (" + SIGKILL" if forced else ""), rc=0)
     return True
 
 def _start(unit):
     if unit == "fntv-session.target":
         if not _start("fntv-remote.service"):
             return False
+        _diag("启动后台服务", "成功", unit, "随包会话目标已启动", rc=0)
         return True
     args, logpath = _cmd_for(unit)
     if not args:
+        _diag("启动后台服务", "失败", unit, error="未知服务单元", rc=1)
         return False
     # 已在运行则幂等
-    if _read_pid(unit):
+    old_pid = _read_pid(unit)
+    if old_pid:
+        _diag("启动后台服务", "成功", "%s pid=%s" % (unit, old_pid),
+              "服务已在运行，跳过启动", rc=0)
         return True
     # 清掉残留 pid 文件
     try: os.unlink(_pidfile(unit))
@@ -446,6 +511,7 @@ def _start(unit):
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             env=env, start_new_session=True, close_fds=True)
     except Exception as exc:
+        _diag("启动后台服务", "失败", unit, error="创建进程异常：%r" % (exc,), rc=1)
         try:
             os.write(2, ("fnos-tv-systemctl: %r\n" % (exc,)).encode())
         except OSError:
@@ -463,7 +529,19 @@ def _start(unit):
     if not _alive(proc.pid):
         try: os.unlink(_pidfile(unit))
         except OSError: pass
+        tail = _tail(logpath)
+        detail = "服务进程 pid=%s 启动后立即退出；输出: %s" % (
+            proc.pid, tail or "无输出")
+        _diag("启动后台服务", "失败", "%s pid=%s" % (unit, proc.pid),
+              detail, rc=1)
+        try:
+            os.write(2, ("fnos-tv-systemctl: %s\n" % detail).encode())
+        except OSError:
+            pass
         return False
+    cmdline = "/usr/bin/python3 %s %s" % (SVC, " ".join(args))
+    _diag("启动后台服务", "成功", "%s pid=%s" % (unit, proc.pid),
+          "命令=%s 日志=%s" % (cmdline, logpath), rc=0)
     return True
 
 def _run_unit(unit):
@@ -486,6 +564,28 @@ def _run_unit(unit):
         rc = proc.wait()
         if os.path.exists(stop_file):
             return 0
+        # 异常退出写诊断日志（同一单元 30 秒内不重复刷屏）
+        stamp = os.path.join(SERVICES, unit + ".crash.at")
+        try:
+            last = float(open(stamp).read().strip() or "0")
+        except (OSError, ValueError):
+            last = 0.0
+        if time.time() - last > 30.0:
+            try:
+                open(stamp, "w").write(str(time.time()))
+            except OSError:
+                pass
+            _, lp = _cmd_for(unit)
+            tail = _tail(lp)
+            _diag("后台服务退出", "失败", unit,
+                  "进程异常退出，1 秒后由 systemctl 兼容层重启；输出: %s"
+                  % (tail or "无输出"),
+                  error="后台服务异常退出（退出码 %s）" % rc, rc=rc)
+        try:
+            os.write(2, ("fnos-tv-service[%s]: exit rc=%s, restarting\n"
+                         % (unit, rc)).encode())
+        except OSError:
+            pass
         time.sleep(1.0)
 
 def main(argv):
@@ -614,6 +714,18 @@ def desktop_state_file(rt):
     return os.path.join(control_dir(rt), "desktop.json")
 
 
+def desktop_session_ready(rt):
+    """桌面是否真的可用：Xwayland 已经创建 DISPLAY :0 的 socket。
+
+    cage 0.1.4 在 wlroots renderer 初始化失败时并不退出（父进程 do_wait、
+    子进程卡在 poll），只看 bwrap/cage 进程存活会把「黑屏卡死」误报成
+    「桌面运行中」。Xwayland 只有在会话真正连上 DISPLAY 后才会创建 X0；
+    renderer 失败时不存在这个 socket，launcher 退出后 Xwayland 也会把它
+    清理掉。因此把 X0 作为就绪/存活探针，不依赖具体 cage 版本的退出行为。
+    """
+    return os.path.exists(os.path.join(rt, "tmp", ".X11-unix", "X0"))
+
+
 def read_desktop_state(rt):
     try:
         with open(desktop_state_file(rt), encoding="utf-8") as fh:
@@ -625,14 +737,19 @@ def read_desktop_state(rt):
 
 def desktop_running(rt):
     st = read_desktop_state(rt)
+    if st.get("running") is False:
+        return False
     pid = int(st.get("pid") or 0)
     if not pid:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    # 新版状态会带 session_ready；老版本没有该字段时仍按 pid 兼容。
+    if st.get("session_ready") is False:
+        return False
+    return True
 
 
 def request_control(action, timeout=20.0, extra=None):
@@ -737,23 +854,41 @@ def bootstrap_inside():
             changed = True
         if changed:
             P.write_conf(conf)
+        diag.event("初始化运行时配置", "成功", component="bootstrap",
+                   detail="已归一=%s user=%s de=tv root_login=0 stop_deps=0"
+                   % (changed, P.BUNDLE_USER))
     except Exception as exc:                       # noqa: BLE001
         _log("配置归一失败：%r" % (exc,))
+        diag.event("初始化运行时配置", "失败", component="bootstrap",
+                   error=repr(exc))
     try:
         ok = P.ensure_tv_session()
         _log("ensure_tv_session=%s" % ok)
+        diag.event("生成 TV 会话入口", "成功" if ok else "失败",
+                   component="bootstrap", command="ensure_tv_session()",
+                   error="" if ok else "ensure_tv_session 返回 False")
     except Exception as exc:                       # noqa: BLE001
         _log("ensure_tv_session 异常：%r" % (exc,))
+        diag.event("生成 TV 会话入口", "失败", component="bootstrap",
+                   command="ensure_tv_session()", error=repr(exc))
     try:
         P.atomic_write(P.TV_SESSION, PACKAGE_TV_SESSION, mode=0o755)
+        diag.event("写入包用户会话脚本", "成功", component="bootstrap",
+                   target=P.TV_SESSION)
     except Exception as exc:                       # noqa: BLE001
         _log("写 package session 失败：%r" % (exc,))
+        diag.event("写入包用户会话脚本", "失败", component="bootstrap",
+                   target=P.TV_SESSION, error=repr(exc))
     for fn in ("ensure_tv_apps_conf", "ensure_live_native", "ensure_media_tv",
                "ensure_music_tv"):
         try:
             getattr(P, fn)()
+            diag.event("初始化内置资源", "成功", component="bootstrap",
+                       target=fn)
         except Exception as exc:                   # noqa: BLE001
             _log("%s 异常：%r" % (fn, exc))
+            diag.event("初始化内置资源", "失败", component="bootstrap",
+                       target=fn, error=repr(exc))
     try:
         if P.get_state().get("state") != "done":
             P.set_state("done", "全部完成", 100)
@@ -770,7 +905,13 @@ def bootstrap_inside():
                        json.dumps(marker, ensure_ascii=False), mode=0o644)
     except Exception as exc:                       # noqa: BLE001
         _log("写 bootstrap 标记失败：%r" % (exc,))
+        diag.event("写入 bootstrap 标记", "失败", component="bootstrap",
+                   error=repr(exc))
     _log("bootstrap 完成 version=%s" % marker["version"])
+    diag.event("包用户运行时初始化完成", "成功", component="bootstrap",
+               target="version=%s" % marker["version"],
+               command="panel.py install-now",
+               detail="appdest=%s runtime=%s" % (appdest, rt))
     return True
 
 
@@ -781,6 +922,9 @@ class Supervisor:
         self.appdest, self.pkgvar, self.pkgconf = app_paths()
         self.rt = runtime_root(self.pkgvar)
         self.logpath = os.path.join(self.rt, "logs", "supervisor.log")
+        # 面板/守护/命令共用同一份结构化诊断日志
+        os.environ.setdefault("FNOS_TV_DIAG_LOG",
+                              os.path.join(self.rt, "logs", "diag.log"))
         self.pw = package_user()
         self.uid = self.pw.pw_uid
         self.pidfile = os.path.join(self.rt, "supervisor.pid")
@@ -800,6 +944,11 @@ class Supervisor:
         self.last_panel_start = 0.0
         self.panel_restart_at = 0.0
         self.desktop_restart_at = 0.0
+        self.desktop_ready_state = False
+        self.desktop_started_at = 0.0
+        self.desktop_log_off = 0
+        self.prefer_software = False
+        self.desktop_renderer = "gles2"
         self.panel_ready = False
         self.control_seq = 0
 
@@ -852,11 +1001,21 @@ class Supervisor:
         if self.panel_proc and self.panel_proc.poll() is None:
             return
         argv, env = self._panel_cmd()
+        t0 = time.monotonic()
         log = open(os.path.join(self.pkgvar, "panel.log"), "ab", buffering=0)
         try:
             self.panel_proc = subprocess.Popen(
                 argv, env=env, stdin=subprocess.DEVNULL, stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+        except Exception as exc:                   # noqa: BLE001
+            self.panel_proc = None
+            self.panel_restart_at = time.time() + 3.0
+            self.log("panel 启动失败：%r" % (exc,))
+            diag.event("启动面板服务", "失败", component="supervisor",
+                       command="bwrap … panel.py serve --port %s" % env.get("TRIM_SERVICE_PORT"),
+                       duration_ms=(time.monotonic() - t0) * 1000,
+                       error="启动进程异常：%r" % (exc,))
+            return
         finally:
             try:
                 log.close()
@@ -866,10 +1025,18 @@ class Supervisor:
         self.panel_restart_at = 0.0
         self.panel_ready = False
         self.log("panel 已启动 pid=%s" % self.panel_proc.pid)
+        diag.event("启动面板服务", "成功", component="supervisor",
+                   target="pid=%s port=%s" % (self.panel_proc.pid, env.get("TRIM_SERVICE_PORT")),
+                   command="bwrap … panel.py serve --port %s" % env.get("TRIM_SERVICE_PORT"),
+                   duration_ms=(time.monotonic() - t0) * 1000,
+                   detail="uid=%s package_mode=1" % self.uid)
 
-    def _write_desktop_state(self, running, error=""):
+    def _write_desktop_state(self, running, error="", starting=False):
         state = {"running": bool(running), "pid": 0, "error": error,
-                 "at": time.time()}
+                 "at": time.time(), "renderer": self.desktop_renderer,
+                 "session_ready": bool(running)}
+        if starting:
+            state["starting"] = True
         if running and self.desktop_proc:
             state["pid"] = self.desktop_proc.pid
         try:
@@ -887,18 +1054,35 @@ class Supervisor:
         cage_bin = os.path.join(vendor, "bin", "cage")
         if not os.path.isfile(cage_bin):
             self._write_desktop_state(False, "缺少运行时 cage：%s" % cage_bin)
+            diag.event("启动桌面", "失败", component="supervisor",
+                       target="renderer=%s" % self.desktop_renderer,
+                       command=cage_bin, error="缺少运行时 cage：%s" % cage_bin)
             return
-        # 清掉上次异常退出留下的 X socket
+        # 清掉上次异常退出留下的 X socket 与 cage 控制 socket，避免旧的
+        # X0 让新启动的 cage 被误判为已就绪。
         for name in ("X0", "X1"):
             try:
                 os.unlink(os.path.join(self.rt, "tmp", ".X11-unix", name))
             except OSError:
                 pass
+        try:
+            os.unlink(os.path.join(self.rt, "run", "fntv", "cage-ctl.sock"))
+        except OSError:
+            pass
         env = package_env(self.appdest, self.pkgvar, self.pkgconf,
                           uid=self.uid, user=self.pw.pw_name)
         # wlroots 看到 DISPLAY 会误选 X11 后端；cage 必须直接走 DRM/KMS。
         env.pop("DISPLAY", None)
         env.pop("WAYLAND_DISPLAY", None)
+        if self.prefer_software:
+            # 硬件 GLES2 初始化失败后的兜底：pixman 直接 CPU 合成，
+            # 不依赖目标机任何 EGL/DRI 驱动；真 GPU 不会走到这里。
+            env["WLR_RENDERER"] = "pixman"
+            env["WLR_RENDERER_ALLOW_SOFTWARE"] = "1"
+            env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+            self.desktop_renderer = "pixman"
+        else:
+            self.desktop_renderer = str(env.get("WLR_RENDERER") or "gles2")
         card = _find_display_card()
         if card:
             env["WLR_DRM_DEVICES"] = card
@@ -907,26 +1091,157 @@ class Supervisor:
         env["FNTV_CAGE_CTL"] = "/run/fntv/cage-ctl.sock"
         inner = [cage_bin, "-d", "--", "/usr/local/bin/fnos-tv-session"]
         argv = build_bwrap_argv(self.appdest, self.pkgvar) + inner
-        log = open(os.path.join(self.rt, "logs", "desktop.log"), "ab", buffering=0)
+        logpath = os.path.join(self.rt, "logs", "desktop.log")
+        try:
+            self.desktop_log_off = os.path.getsize(logpath)
+        except OSError:
+            self.desktop_log_off = 0
+        log = open(logpath, "ab", buffering=0)
+        t0 = time.monotonic()
         try:
             self.desktop_proc = subprocess.Popen(
                 argv, env=env, stdin=subprocess.DEVNULL, stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+        except Exception as exc:                   # noqa: BLE001
+            self._write_desktop_state(False, "桌面启动异常：%r" % (exc,))
+            self.log("desktop 启动异常：%r" % (exc,))
+            diag.event("启动桌面", "失败", component="supervisor",
+                       target="renderer=%s DRM=%s" % (self.desktop_renderer, card or "auto"),
+                       command="%s -d -- /usr/local/bin/fnos-tv-session" % cage_bin,
+                       duration_ms=(time.monotonic() - t0) * 1000,
+                       error="启动进程异常：%r" % (exc,))
+            return
         finally:
             try:
                 log.close()
             except Exception:
                 pass
-        self._write_desktop_state(True)
+        self.desktop_ready_state = False
+        self.desktop_started_at = time.time()
         self.desktop_restart_at = 0.0
-        self.log("desktop 已启动 pid=%s DRM=%s" % (self.desktop_proc.pid, card or "auto"))
+        self._write_desktop_state(False, "桌面启动中", starting=True)
+        self.log("desktop 已启动 pid=%s DRM=%s renderer=%s" %
+                 (self.desktop_proc.pid, card or "auto", self.desktop_renderer))
+        diag.event("启动桌面", "开始", component="supervisor",
+                   target="pid=%s renderer=%s DRM=%s" % (
+                       self.desktop_proc.pid, self.desktop_renderer, card or "auto"),
+                   command="%s -d -- /usr/local/bin/fnos-tv-session" % cage_bin,
+                   duration_ms=(time.monotonic() - t0) * 1000,
+                   detail="cage+bwrap 启动，等待 Xwayland X0 就绪")
+
+    def _desktop_new_log(self):
+        """读取本次启动后写入 desktop.log 的新增内容（不重扫历史日志）。"""
+        path = os.path.join(self.rt, "logs", "desktop.log")
+        try:
+            size = os.path.getsize(path)
+            if size < self.desktop_log_off:
+                self.desktop_log_off = 0
+            if size == self.desktop_log_off:
+                return ""
+            with open(path, "rb") as fh:
+                fh.seek(self.desktop_log_off)
+                data = fh.read(65536)
+            self.desktop_log_off += len(data)
+            return data.decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def _desktop_startup_failure(self):
+        text = self._desktop_new_log()
+        for marker in _DESKTOP_FATAL_MARKERS:
+            if marker in text:
+                return "cage 渲染器初始化失败：%s" % marker
+        if not desktop_session_ready(self.rt) and                 time.time() - self.desktop_started_at > _DESKTOP_READY_TIMEOUT:
+            return "等待 Xwayland 就绪超时"
+        return ""
+
+    def _desktop_running_now(self):
+        return bool(self.desktop_proc and self.desktop_proc.poll() is None
+                    and self.desktop_ready_state)
+
+    def _tick_desktop(self, now):
+        """推进桌面就绪检测 / 失败回退；返回当前是否已有可用桌面。"""
+        proc = self.desktop_proc
+        if proc is None or proc.poll() is not None:
+            if proc is not None:
+                rc = proc.returncode
+                tail = self._desktop_new_log()
+                self.desktop_proc = None
+                self.desktop_ready_state = False
+                killed = self._kill_service_pids()
+                self._write_desktop_state(False, "桌面进程异常退出")
+                self.desktop_restart_at = now + 2.0
+                self.log("desktop 进程退出 code=%s，准备重启" % rc)
+                diag.event("桌面进程退出", "失败", component="supervisor",
+                           target="renderer=%s 已运行=%.1fs" % (
+                               self.desktop_renderer,
+                               max(0.0, time.time() - self.desktop_started_at)),
+                           command="cage + fnos-tv-session",
+                           rc=rc, error="桌面进程异常退出（退出码 %s）" % rc,
+                           detail="已清理服务=%s | desktop.log: %s" % (
+                               killed or "无", (tail or "无新增输出")[-900:]))
+            return False
+        if self.desktop_ready_state:
+            if not desktop_session_ready(self.rt):
+                # Xwayland 没了说明会话实际已结束，不能继续报运行中；
+                # 主动清理残留 cage，让下一轮按正常流程重启。
+                self.log("desktop 会话探针 X0 消失，按异常退出处理")
+                diag.event("桌面会话消失", "失败", component="supervisor",
+                           target="Xwayland X0 探针消失",
+                           command="check desktop_session_ready",
+                           error="Xwayland X0 socket 不存在，会话已结束")
+                self._stop_desktop("Xwayland 已退出")
+                self.desktop_restart_at = now + 2.0
+                return False
+            return True
+        reason = self._desktop_startup_failure()
+        if reason:
+            tail = self._desktop_new_log()
+            self.log("desktop 启动失败（renderer=%s）：%s" %
+                     (self.desktop_renderer, reason))
+            diag.event("启动桌面", "失败", component="supervisor",
+                       target="pid=%s renderer=%s" % (
+                           proc.pid, self.desktop_renderer),
+                       command="cage + fnos-tv-session",
+                       duration_ms=max(0.0, time.time() - self.desktop_started_at) * 1000,
+                       error=reason,
+                       detail="desktop.log: %s" % ((tail or "无新增输出")[-900:]))
+            self._stop_desktop(reason)
+            if not self.prefer_software:
+                self.prefer_software = True
+                self.desktop_restart_at = 0.0
+                self.log("启用软件渲染（pixman）自动重试")
+                diag.event("桌面渲染降级", "开始", component="supervisor",
+                           target="gles2 → pixman",
+                           detail="硬件 GLES2 启动失败，自动切换软件渲染重试")
+                self._start_desktop()
+            else:
+                self.desired = False
+                self.log("软件渲染仍无法启动桌面，停止自动重试以免刷屏")
+                diag.event("桌面自动重试停止", "失败", component="supervisor",
+                           target="renderer=pixman",
+                           error="软件渲染仍无法启动桌面，已停止自动重试")
+            return False
+        if desktop_session_ready(self.rt):
+            self.desktop_ready_state = True
+            self._write_desktop_state(True)
+            self.log("desktop 已就绪 pid=%s renderer=%s" %
+                     (self.desktop_proc.pid, self.desktop_renderer))
+            diag.event("启动桌面", "成功", component="supervisor",
+                       target="pid=%s renderer=%s" % (
+                           self.desktop_proc.pid, self.desktop_renderer),
+                       command="等待 Xwayland X0 就绪",
+                       duration_ms=max(0.0, time.time() - self.desktop_started_at) * 1000,
+                       detail="X0 socket 已就绪，桌面可操作")
+            return True
+        return False
 
     def _kill_service_pids(self):
         svc_dir = os.path.join(self.rt, "services")
         try:
             names = os.listdir(svc_dir)
         except OSError:
-            return
+            names = []
         pids = []
         for name in names:
             if not name.endswith(".pid"):
@@ -941,7 +1256,9 @@ class Supervisor:
                 os.unlink(os.path.join(svc_dir, name))
             except OSError:
                 pass
+        killed = []
         for pid in pids:
+            before = pid
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 try:
                     os.killpg(pid, sig)
@@ -951,14 +1268,117 @@ class Supervisor:
                     except OSError:
                         break
                 time.sleep(0.05 if sig == signal.SIGKILL else 0.12)
+            killed.append(str(before))
+        audio = self._kill_audio_server()
         # 清理残留控制 socket
         try:
             os.unlink(os.path.join(self.rt, "tmp", ".X11-unix", "X0"))
         except OSError:
             pass
+        return "服务pid=%s 音频pid=%s" % (
+            ",".join(killed) or "无", ",".join(str(x) for x in (audio or [])) or "无")
 
-    def _stop_desktop(self):
+    @staticmethod
+    def _proc_cmdline(pid):
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                return fh.read().replace(b"\0", b" ").decode(
+                    "utf-8", "replace").strip()
+        except OSError:
+            return ""
+
+    def _kill_audio_server(self):
+        """停止随包 PulseAudio：它用 --daemonize=yes 脱离桌面进程组。
+
+        不能只杀 cage 进程组，也不依赖 launcher 退出时自动带走（daemonize
+        后 PPID=1 且独立会话）。优先读 PulseAudio 自己写的 pid 文件，再按
+        当前包用户 + 随包 vendor 路径扫 /proc 兜底，避免误杀系统级 PulseAudio。
+        """
+        pulse_dir = os.path.join(self.rt, "run", "user", str(self.uid), "pulse")
+        cand = set()
+        pid_path = os.path.join(pulse_dir, "pid")
+        try:
+            pid = int(open(pid_path, encoding="utf-8").read().strip())
+            if pid > 1:
+                cand.add(pid)
+        except (OSError, ValueError):
+            pass
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            names = []
+        for name in names:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            try:
+                if os.stat("/proc/%d" % pid).st_uid != self.uid:
+                    continue
+            except OSError:
+                continue
+            cmd = self._proc_cmdline(pid)
+            if cmd.split(" ", 1)[0].endswith("/vendor/libexec/pulseaudio"):
+                cand.add(pid)
+        pids = []
+        for pid in cand:
+            if pid == os.getpid():
+                continue
+            cmd = self._proc_cmdline(pid)
+            if not cmd.split(" ", 1)[0].endswith("/vendor/libexec/pulseaudio"):
+                continue
+            try:
+                if os.stat("/proc/%d" % pid).st_uid != self.uid:
+                    continue
+            except OSError:
+                continue
+            pids.append(pid)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        if pids:
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                alive = []
+                for pid in pids:
+                    try:
+                        os.kill(pid, 0)
+                        alive.append(pid)
+                    except OSError:
+                        pass
+                if not alive:
+                    break
+                time.sleep(0.05)
+            for pid in pids:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    continue
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            self.log("已停止随包 PulseAudio pid=%s" %
+                     ",".join(str(x) for x in pids))
+            diag.event("停止随包 PulseAudio", "成功", component="supervisor",
+                       target="pid=%s" % ",".join(str(x) for x in pids),
+                       command="SIGTERM/SIGKILL vendor/libexec/pulseaudio",
+                       detail="已清理 pulse native socket 与 pid 文件")
+        # PulseAudio 被终止后可能留下旧 native socket/pid，不清理会让面板
+        # 音频监听误以为服务仍在而反复空转。
+        for name in ("native", "pid"):
+            try:
+                os.unlink(os.path.join(pulse_dir, name))
+            except OSError:
+                pass
+        return pids
+
+    def _stop_desktop(self, error=""):
+        t0 = time.monotonic()
         proc = self.desktop_proc
+        pid = proc.pid if proc else 0
+        forced = False
         if proc and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -969,15 +1389,25 @@ class Supervisor:
             while time.time() < deadline and proc.poll() is None:
                 time.sleep(0.1)
             if proc.poll() is None:
+                forced = True
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except OSError:
                     try: proc.kill()
                     except OSError: pass
+        rc = proc.returncode if proc else None
         self.desktop_proc = None
-        self._kill_service_pids()
-        self._write_desktop_state(False)
-        self.log("desktop 已停止")
+        self.desktop_ready_state = False
+        killed = self._kill_service_pids()
+        self._write_desktop_state(False, error)
+        self.log("desktop 已停止" + (("：%s" % error) if error else ""))
+        diag.event("停止桌面", "成功", component="supervisor",
+                   target="pid=%s" % (pid or "无"),
+                   command="SIGTERM/SIGKILL cage 进程组 + 清理服务/音频",
+                   rc=rc, duration_ms=(time.monotonic() - t0) * 1000,
+                   detail="触发原因=%s | 强制SIGKILL=%s | 清理=%s" % (
+                       error or "用户/守护请求停止",
+                       "是" if forced else "否", killed))
 
     def _panel_reachable(self):
         port = int(os.environ.get("TRIM_SERVICE_PORT") or str(_PORTS.PANEL))
@@ -1000,6 +1430,7 @@ class Supervisor:
         except OSError:
             pass
         action = str(req.get("action") or "")
+        t0 = time.monotonic()
         ok, err = True, ""
         if action == "start":
             self.desired = True
@@ -1023,13 +1454,21 @@ class Supervisor:
             else:
                 self._stop_desktop()
         elif action == "status":
-            ok = self.desktop_proc is not None and self.desktop_proc.poll() is None
+            ok = self._desktop_running_now()
         else:
             ok, err = False, "未知动作：%s" % action
+        running_now = self._desktop_running_now()
         resp = {"id": req.get("id"), "ok": ok, "error": err,
-                "desktop_running": bool(self.desktop_proc and
-                                        self.desktop_proc.poll() is None),
+                "desktop_running": running_now,
                 "at": time.time()}
+        diag.event("处理桌面控制请求", "成功" if ok else "失败",
+                   component="supervisor",
+                   target="action=%s" % action,
+                   command="控制文件 %s" % req_path, rc=0 if ok else 1,
+                   duration_ms=(time.monotonic() - t0) * 1000,
+                   error=err,
+                   detail="desired=%s desktop_running=%s" % (
+                       self.desired, running_now))
         try:
             tmp = os.path.join(cdir, ".resp.tmp")
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -1055,35 +1494,57 @@ class Supervisor:
         signal.signal(signal.SIGINT, self._on_signal)
         self.desired = self._autostart_conf()
         self.log("supervisor 启动 uid=%s autostart=%s" % (self.uid, self.desired))
+        diag.event("守护进程启动", "成功", component="supervisor",
+                   target="uid=%s autostart=%s" % (self.uid, self.desired),
+                   command="fnos-tv-bundle serve",
+                   detail="runtime=%s log=%s" % (self.rt, diag.diag_path()))
         self._start_panel()
         while not self.stopping:
             now = time.time()
             # 面板保活
             if self.panel_proc is None or self.panel_proc.poll() is not None:
                 if self.panel_restart_at <= 0.0:
+                    rc = self.panel_proc.returncode if self.panel_proc is not None else None
+                    tail = ""
+                    try:
+                        with open(os.path.join(self.pkgvar, "panel.log"), "rb") as fh:
+                            fh.seek(0, os.SEEK_END)
+                            end = fh.tell()
+                            fh.seek(max(0, end - 700))
+                            tail = fh.read().decode("utf-8", "replace")
+                    except OSError:
+                        pass
                     self.panel_restart_at = now + 3.0
                     self.panel_ready = False
                     self.log("panel 已退出，3 秒后重启")
+                    diag.event("面板进程退出", "失败", component="supervisor",
+                               target="pid=%s" % (
+                                   self.panel_proc.pid if self.panel_proc else "无"),
+                               command="bwrap … panel.py serve",
+                               rc=rc,
+                               error="面板进程退出（退出码 %s），3 秒后重启" % rc,
+                               detail="panel.log 尾部: %s" % (tail or "无输出"))
                 elif now >= self.panel_restart_at:
                     self._start_panel()
             elif not self.panel_ready and self._panel_reachable():
                 self.panel_ready = True
                 self.log("panel 端口已就绪")
+                diag.event("面板端口就绪", "成功", component="supervisor",
+                           target="pid=%s port=%s" % (
+                               self.panel_proc.pid if self.panel_proc else "未知",
+                               os.environ.get("TRIM_SERVICE_PORT") or str(_PORTS.PANEL)),
+                           duration_ms=max(0.0, time.time() - self.last_panel_start) * 1000,
+                           detail="127.0.0.1 端口探测成功，代理/网关可用")
             # 处理面板控制请求
             self._handle_control()
-            # 桌面状态与启动
+            # 桌面状态与启动：就绪由 X0 socket 确认；启动失败（cage 卡死、
+            # 渲染器报错）由 _tick_desktop 自动降级/清理，不再只看进程存活。
             boot_ok = os.path.exists(os.path.join(self.rt, "bootstrap.done"))
-            if self.desktop_proc is not None and self.desktop_proc.poll() is not None:
-                rc = self.desktop_proc.returncode
-                self.desktop_proc = None
-                self._kill_service_pids()
-                self._write_desktop_state(False, "桌面进程异常退出")
-                self.desktop_restart_at = now + 2.0
-                self.log("desktop 进程退出 code=%s，准备重启" % rc)
-            running = self.desktop_proc is not None and self.desktop_proc.poll() is None
-            if self.desired and boot_ok and (not running) and now >= self.desktop_restart_at:
+            self._tick_desktop(now)
+            if self.desired and boot_ok and self.desktop_proc is None and \
+                    now >= self.desktop_restart_at:
                 self._start_desktop()
-            elif (not self.desired) and running:
+            elif (not self.desired) and self.desktop_proc is not None:
                 self._stop_desktop()
             time.sleep(0.25)
         self.log("supervisor 收尾中")

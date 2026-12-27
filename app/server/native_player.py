@@ -945,9 +945,8 @@ class OverlayPlayer(QObject):
                 "--watch-later-directory=" + WATCH_LATER,
                 "--input-ipc-server=" + self._sock,
                 "--msg-level=all=warn"]
-        # 这台机器的 HDMI 接在 Intel HD500 上。AMD Oland 没有 HEVC 解码器；
-        # Intel 直解在 X11 下 iHD 没有 VA display，会静默回退软解。
-        # 唯一稳定的硬解是 Intel vaapi-copy（核显解码 + 拷回内存）。
+        # 按显示器所在 GPU 选择解码设备；VAAPI 栈由目标机 mediasrv 的
+        # libva + 驱动运行时组装，配自建 libva-x11 垫片走零拷贝 vaapi。
         dec = select_decoder()
         args.append("--hwdec=" + dec["hwdec"])
         args.append("--vaapi-device=" + dec["device"])

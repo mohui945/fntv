@@ -29,8 +29,8 @@ import subprocess
 import time
 
 from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import (QColor, QFontMetrics, QLinearGradient, QPainter, QPen,
-                         QPixmap, QRegion)
+from PyQt6.QtGui import (QColor, QFontMetrics, QLinearGradient, QPainter, QPainterPath,
+                         QPen, QPixmap, QRegion)
 from PyQt6.QtWidgets import QWidget
 
 from ui import async_bg, theme as T
@@ -381,24 +381,36 @@ class VideoWidget(QWidget):
 
 
 class ToastBox(QWidget):
-    """屏幕中部的提示条（独立原生窗口，OSD 隐藏时提示也能看见）。"""
+    """屏幕中部的提示条（独立原生窗口，OSD 隐藏时提示也能看见）。
+
+    原生子窗口必须声明为整窗不透明，并用圆角 mask 裁边：cage/Xwayland 没有
+    合成器，半透明/未初始化的圆角像素会透出下层视频，播放中看起来像提示在闪。
+    """
 
     def __init__(self, page, parent=None):
         super().__init__(parent)
         self.page = page
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setAutoFillBackground(False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.hide()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        try:
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(0, 0, max(1, self.width()), max(1, self.height())),
+                                T.S(8), T.S(8))
+            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+        except Exception:
+            pass
 
     def paintEvent(self, ev):
         try:
             p = QPainter(self)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            w, h = self.width(), self.height()
-            p.setBrush(QColor(78, 84, 92))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(QRectF(0, 0, w, h), T.S(8), T.S(8))
+            p.fillRect(self.rect(), QColor(78, 84, 92))
             draw_text(p, self.rect(), self.page.toast_text, T.F_normal(26), T.TEXT,
                       Qt.AlignmentFlag.AlignCenter)
             p.end()
@@ -770,6 +782,10 @@ class PlayerPage(Page):
         self._fail("无法播放：%s" % msg)
 
     def _fail(self, msg):
+        try:
+            print("[play] 失败：%s" % msg, flush=True)
+        except Exception:
+            pass
         self.loading = False
         self.failed = True
         self._switching = False
@@ -822,12 +838,19 @@ class PlayerPage(Page):
                     # 清楚原因，别让用户对着一片安静的画面猜。
                     self.audio_spdif = False
                     self.toast("当前输出不支持源码直通（显示器/功放没声明 AC3/DTS），已按 PCM 输出", 3200)
+            # 起播进度必须交给 mpv 启动参数：刚连上 IPC 时 mpv 还没加载
+            # 文件，这时再发 seek 会被 mpv 以 "error running command" 拒绝，
+            # 于是「继续播放」每次都从 0 开始。--start= 在加载前就生效。
+            start = self.position if self.position > 1.0 else None
+            # mpv 固定在底层 video 宿主的子窗口里；加载/OSD/暂停/提示浮层
+            # 只在从隐藏变显示时 raise 一次，避免视频帧更新把浮层盖住或
+            # 反复重排兄弟叠层导致闪烁（与直播的 video_host 分层保持一致）。
+            self.video.show()
+            self.video.lower()
             self.mpv = MpvPlayer(int(self.video.winId()), self.play_url,
                                  self.ctx.api.token, hwdec="vaapi" if hw else "no",
-                                 extra_args=extra or None)
+                                 extra_args=extra or None, start=start)
             self.mpv.start()
-            if self.position > 5:
-                self.mpv.seek_absolute(self.position)
             try:
                 self.mpv.set_speed(self.speed)
             except MpvError:
@@ -1164,12 +1187,13 @@ class PlayerPage(Page):
             if active:
                 print("[play] 解码方式：硬件解码（%s）" % cur, flush=True)
             elif self._hw_enabled() and not self._intel_tried:
-                # 请求硬解却拿到 no：典型是 AMD Oland 没有 HEVC 解码器。
-                # 1.9.77 的原始做法是当场换 Intel 核显 vaapi-copy 再起一次；
-                # 1.9.80 我把这段删了，结果影视TV 的 HEVC 片源永远软解。
+                # 请求硬解却拿到 no：典型是显示器 GPU 没有当前编码的解码器。
+                # 历史上 1.9.77 会切 Intel 核显 vaapi-copy；现在产品规则是
+                # 不跨卡，switch_to_intel_copy() 保留兼容但直接返回 False，
+                # 解不了就明确落软解。
                 self._intel_tried = True
                 if self.mpv is not None and self.mpv.switch_to_intel_copy():
-                    print("[play] 显示 GPU 不支持，已切 Intel 核显 vaapi-copy", flush=True)
+                    print("[play] 显示 GPU 不支持，已切 Intel 核显硬解", flush=True)
                     self.toast("已切换 Intel 核显解码", 2200)
                     self._hw_probed = False
                     QTimer.singleShot(1600, self._probe_hwdec)
@@ -1320,8 +1344,10 @@ class PlayerPage(Page):
             if visible:
                 self._refresh_buttons()
                 self._layout_osd()
-                self.osd.show()
-                self.osd.raise_()
+                if not self.osd.isVisible():
+                    self.video.lower()
+                    self.osd.show()
+                    self.osd.raise_()
                 self.osd.update()
                 self._sync_pause_overlay()
                 self._sync_info_overlay()
@@ -1341,8 +1367,10 @@ class PlayerPage(Page):
             show = bool(self.paused) and not self.failed and not self.loading
             if show:
                 self._layout_osd()
-                self.pause_box.show()
-                self.pause_box.raise_()
+                if not self.pause_box.isVisible():
+                    self.video.lower()
+                    self.pause_box.show()
+                    self.pause_box.raise_()
                 self.pause_box.update()
             else:
                 self.pause_box.hide()
@@ -1354,8 +1382,10 @@ class PlayerPage(Page):
             show = bool(self.show_info) and self.osd_visible and not self.failed and not self.loading
             if show:
                 self._layout_osd()
-                self.info_box.show()
-                self.info_box.raise_()
+                if not self.info_box.isVisible():
+                    self.video.lower()
+                    self.info_box.show()
+                    self.info_box.raise_()
                 self.info_box.update()
             else:
                 self.info_box.hide()
@@ -1389,8 +1419,12 @@ class PlayerPage(Page):
             if self.osd_visible:
                 self.osd.update()
             self._layout_osd()
-            self.toast_box.show()
-            self.toast_box.raise_()
+            # 只在从隐藏变为显示时调整一次兄弟叠层；已经可见时重复 show/raise
+            # 在 cage/Xwayland 下会触发整窗重合成，表现为提示文字一直闪。
+            if not self.toast_box.isVisible():
+                self.video.lower()
+                self.toast_box.show()
+                self.toast_box.raise_()
             self.toast_box.update()
         except Exception:
             pass

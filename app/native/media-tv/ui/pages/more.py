@@ -21,7 +21,7 @@ from ui.widgets import Focusable, draw_text
 # ---------------------------------------------------------------- 设计稿尺寸（1920x1080）
 MARGIN_X = 114
 TITLE_Y = 76
-TITLE_F = 48
+TITLE_F = T.role("heading")
 CARD_W = 359
 CARD_H = 351
 CARD_TOP = 176
@@ -244,7 +244,7 @@ class MoreCard(Focusable):
 class _SubView(QWidget):
     """关于飞牛 / 帮助中心 / 意见反馈：整屏子视图（含二维码占位与页内 toast）。"""
 
-    TITLE_F = 48
+    TITLE_F = T.role("heading")
 
     def __init__(self, page, parent=None):
         super().__init__(parent or page)

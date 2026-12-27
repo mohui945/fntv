@@ -529,14 +529,14 @@ def sync_baseline(repo_root=None, vendor_dir=None):
                 meta["license_file"] = os.path.relpath(dst, root)
                 meta["license_raw"] = "MIT (Expat)"
                 meta.pop("license_override_text", None)
-            elif cid == "libva":
-                src = "/usr/share/doc/libva2/copyright"
+            elif cid == "fnos-tv-va-shim":
+                src = os.path.join(root, "tools", "vendor-prebuilt", "LICENSE")
                 if not os.path.isfile(src):
-                    raise RuntimeError("缺少 libva copyright: " + src)
-                dst = os.path.join(lic_root, "debian", "libva.txt")
+                    raise RuntimeError("缺少 VA 显示垫片 LICENSE: " + src)
+                dst = os.path.join(lic_root, "custom", "fnos-tv-va-shim-LICENSE.txt")
                 shutil.copy2(src, dst)
                 meta["license_file"] = os.path.relpath(dst, root)
-                meta["license_raw"] = "Expat"
+                meta["license_raw"] = "MIT"
                 meta["license"] = "MIT"
             else:
                 raise RuntimeError("未知自定义组件: " + cid)
@@ -815,7 +815,7 @@ def _write_notice(root, baseline, manifest):
         ("bwrap", "bubblewrap", ["bubblewrap"]),
         ("alsa", "ALSA 工具与库", ["alsa-utils", "libasound2"]),
         ("espeak", "espeak-ng（语音兜底）", ["espeak-ng", "espeak-ng-data", "libespeak-ng1"]),
-        ("libva", "libva（fnOS mediasrv 2.25.0 副本）", ["libva"]),
+        ("va-shim", "VAAPI 显示入口垫片（项目自建）", ["fnos-tv-va-shim"]),
     ]
     for _key, label, ids in noted:
         for cid in ids:

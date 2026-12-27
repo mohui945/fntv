@@ -28,10 +28,14 @@ class MpvError(Exception):
 
 class MpvPlayer:
     def __init__(self, wid: int, url: str, token: str = "", hwdec: str = "vaapi",
-                 log_path: str | None = None, extra_args: list | None = None):
+                 log_path: str | None = None, extra_args: list | None = None,
+                 start: float | None = None):
         self.wid = wid
         self.url = url
         self.token = token
+        # 不能叫 self.start：会覆盖 MpvPlayer.start() 方法，随后 mpv.start()
+        # 变成调用 float → 'float' object is not callable。
+        self.start_pos = start
         self.sock_path = "/tmp/fn-media-tv-mpv-%d.sock" % os.getpid()
         # 日志按用户隔离：早期 root 调试留下的 /tmp/fn-media-tv-mpv.log 会让普通用户启动 mpv 时 EACCES
         self.log_path = log_path or "/tmp/fn-media-tv-mpv-%d.log" % os.getuid()
@@ -79,9 +83,9 @@ class MpvPlayer:
             # estimated-display-fps 只有 0.95），表现为「软解 PPT」。关掉它并
             # 不等垂直同步后，同样文件 1080p60 可满帧。
             *present_args(),
-            # 请求硬解时按 render node 选真正的解码卡：显示器在 AMD 上，
-            # 但 HEVC 只有 Intel 核显能解，走 vaapi-copy；只写 auto-safe
-            # 会让 mpv 选 AMD，然后对 HEVC 静默回退软解。
+            # 请求硬解时按 render node 选真正的解码卡：显示器在 Intel 上，
+            # HEVC 走 vaapi 零拷贝；只写 auto-safe 会让 mpv 选别的卡，
+            # 然后对 HEVC 静默回退软解。
             "--hwdec=" + (self._decoder["hwdec"] if self._hwdec not in ("no", "")
                           else "no"),
             "--video-sync=audio",
@@ -105,6 +109,10 @@ class MpvPlayer:
             args.append("--vaapi-device=" + self._decoder["device"])
         if self.token:
             args.append("--http-header-fields=Authorization: %s" % self.token)
+        # 起播定位交给 --start：等价于加载文件前就 seek，避免起播后立刻
+        # 发 seek 时文件还没加载完而被 mpv 拒绝（续播从头开始）。
+        if self.start_pos is not None and self.start_pos > 1.0:
+            args.append("--start=%.3f" % float(self.start_pos))
         args += self._extra_args
         args.append(self.url)
         return args

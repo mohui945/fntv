@@ -6,7 +6,14 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
+import time
+
 __all__ = ['_path_exists', 'bundle_manifest_entries', 'verify_bundle_debs', 'de_runtime_missing', '_owner_pkg_of', 'precheck_de_install', 'repair_de_runtime', 'de_session_ready', 'de_session_id', 'session_runtime_ok', 'bundle_debs', '_deb_name_version', 'installed_versions', 'bundle_pending', 'install_bundle_debs', 'tail_log', 'apt_update', '_explain_apt_failure', 'apt_install', 'dpkg_state_installed', 'pkg_files_intact', 'dpkg_status_abbrev', 'pkg_unconfigured', 'pkg_installed', '_pkg_foreign_dependents', 'purge_legacy_optional', '_legacy_unit_is_ours', 'purge_legacy_remote_units', '_path_owner', 'find_file_conflicts', 'hold_conflicts', 'release_stale_holds', 'ensure_default_locale', 'ensure_locale', 'user_home_writable', 'ensure_user_home', 'ensure_user_xdg_dirs', 'ensure_xdg_env', 'ensure_user_files', 'ensure_root_audio_quiet', '_pid_alive', '_read_ops_raw', 'get_ops', '_spawn_priv_task', 'desktop_action_async', 'cmd_desktop_op', '_hw_idle', 'get_hw_state', 'hw_action_async', 'cmd_hw_op', 'ensure_hw_drivers', 'start_install_async', '_proc_cmdline', 'desktop_running', 'wait_desktop_up', 'lightdm_last_words', 'install_now', 'cmd_splash', 'cmd_purge_plan', 'stop_all_fntv_user_sessions', 'remove_privileged_integration', 'purge', 'setup', 'fix_runtime_ownership', 'ensure_live_native', 'ensure_tv_assets', 'sync_icons_now', 'ensure_media_tv', '_write_media_tv_user_config', 'ensure_music_tv', '_write_music_tv_user_config', 'migrate_music_tv_cmd', 'media_tv_state', 'media_tv_login', 'media_tv_login_via_helper', 'record_ship_paths', 'start_vosk_ensure_async', 'start_sense_ensure_async', 'cmd_voice_vosk_ensure']
+
+def _diag():
+    """延迟取面板模块的诊断日志模块（避免增加本模块大量 _P 引用）。"""
+    return _P.diag
+
 
 def _path_exists(pattern):
     """支持 glob 的存在性判断（部分组件装在私有目录，如 xfconfd）。
@@ -1267,6 +1274,10 @@ def desktop_action_async(action):
     """启停桌面放到后台跑：systemctl stop 最坏要 2 分钟，不能堵住 HTTP。"""
     ops = _P.get_ops()
     if ops.get("running"):
+        _diag().event("提交桌面操作", "失败", component="panel",
+                      target="action=%s" % action,
+                      command="desktop_action_async(%s)" % action,
+                      error="上一个桌面操作还在进行中，请稍候")
         return False, "上一个桌面操作还在进行中，请稍候"
     _P.atomic_write(_P.OPS_PATH, _P.json.dumps(
         {"action": action, "running": True, "ok": False, "error": "",
@@ -1281,6 +1292,10 @@ def desktop_action_async(action):
             _P.atomic_write(_P.OPS_PATH, _P.json.dumps(cur, ensure_ascii=False))
         except OSError:
             pass
+    _diag().event("提交桌面操作", "成功", component="panel",
+                  target="action=%s pid=%s" % (action, proc.pid),
+                  command="panel.py desktop-op %s" % action, rc=0,
+                  detail="后台任务已创建，正在执行")
     return True, ""
 
 
@@ -1290,10 +1305,16 @@ def cmd_desktop_op(args):
     _P.atomic_write(_P.OPS_PATH, _P.json.dumps(
         {"action": args.action, "running": True, "pid": _P.os.getpid(),
          "ok": False, "error": "", "ts": int(_P.time.time())}, ensure_ascii=False))
+    t0 = time.monotonic()
     ok, issue = _P.desktop_action(args.action)
     _P.atomic_write(_P.OPS_PATH, _P.json.dumps(
         {"action": args.action, "running": False, "ok": ok, "error": issue,
          "ts": int(_P.time.time())}, ensure_ascii=False))
+    _diag().event("后台桌面操作完成", "成功" if ok else "失败", component="panel",
+                  target="action=%s" % args.action,
+                  command="panel.py desktop-op %s" % args.action,
+                  duration_ms=(time.monotonic() - t0) * 1000,
+                  error=issue, detail="结果已写入 desktop_ops.json")
     return 0 if ok else 1
 
 
@@ -1348,26 +1369,33 @@ def hw_action_async(action):
 
 def cmd_hw_op(action):
     """后台执行驱动动作，结束后把结论写进 hw.state 供面板读取。"""
-    _P.atomic_write(_P.HW_STATE_PATH, _P.json.dumps(
-        {"action": action, "running": True, "pid": _P.os.getpid(), "ok": False,
-         "msg": "", "error": "", "ts": int(_P.time.time())}, ensure_ascii=False))
+    t0 = time.monotonic()
+    P = _P
+    P.atomic_write(P.HW_STATE_PATH, P.json.dumps(
+        {"action": action, "running": True, "pid": P.os.getpid(), "ok": False,
+         "msg": "", "error": "", "ts": int(P.time.time())}, ensure_ascii=False))
     ok, msg = False, "未知动作：%s" % action
     try:
         if action == "install":
-            ok, msg, _details = _P.hw_driver.repair()
+            ok, msg, _details = P.hw_driver.repair()
         elif action == "rollback":
-            ok, msg = _P.hw_driver.rollback()
+            ok, msg = P.hw_driver.rollback()
         elif action == "check":
-            data = _P.hw_driver.detect(force=True)
+            data = P.hw_driver.detect(force=True)
             ok = bool(data.get("ok"))
             msg = "体检完成：%s" % ("视频与音频驱动都正常" if ok else "发现问题，见下表")
     except Exception as exc:                     # noqa: BLE001
         ok, msg = False, "执行失败：%r" % (exc,)
-        _P.log("[驱动] 动作 %s 异常：%r" % (action, exc))
-    _P.atomic_write(_P.HW_STATE_PATH, _P.json.dumps(
+        P.log("[驱动] 动作 %s 异常：%r" % (action, exc))
+    P.atomic_write(P.HW_STATE_PATH, P.json.dumps(
         {"action": action, "running": False, "ok": ok, "msg": msg,
-         "error": "" if ok else msg, "ts": int(_P.time.time())}, ensure_ascii=False))
-    _P.log("[驱动] %s 结束：%s %s" % (action, "成功" if ok else "失败", msg))
+         "error": "" if ok else msg, "ts": int(P.time.time())}, ensure_ascii=False))
+    P.log("[驱动] %s 结束：%s %s" % (action, "成功" if ok else "失败", msg))
+    _diag().event("驱动检查/安装/回滚", "成功" if ok else "失败",
+                  component="hw", target="action=%s" % action,
+                  command="panel.py hw-op %s" % action,
+                  duration_ms=(time.monotonic() - t0) * 1000,
+                  error="" if ok else msg, detail=msg)
     return 0 if ok else 1
 
 
@@ -1546,18 +1574,37 @@ def lightdm_last_words(n=6):
 
 def install_now():
     if _P.PACKAGE_MODE:
+        t0 = time.monotonic()
         try:
+            _diag().event("安装/修复流程开始", "开始", component="install",
+                          target="包用户运行时初始化",
+                          command="panel.py install-now")
             _P.set_state("running", "初始化包用户运行时 ...", 20)
             import fnos_tv_bundle as _bundle
             _bundle.bootstrap_inside()
             _P.set_state("done", "全部完成", 100)
             conf = _P.read_conf()
+            started = False
             if str(conf.get("autostart") or "1") == "1":
-                _bundle.request_control("start", timeout=10)
+                started, why = _bundle.request_control("start", timeout=10)
+                if not started:
+                    _diag().event("启动桌面", "失败", component="install",
+                                  target="autostart=1",
+                                  command="supervisor control start",
+                                  error=why or "控制请求失败")
+            _diag().event("安装/修复流程结束", "成功", component="install",
+                          target="包用户运行时初始化",
+                          duration_ms=(time.monotonic() - t0) * 1000,
+                          detail="桌面启动请求=%s 进度=100%%"
+                          % ("已提交" if started else ("未要求" if str(conf.get("autostart") or "1") != "1" else "失败")))
             return 0
         except Exception as exc:                   # noqa: BLE001
             _P.set_state("failed", "包用户初始化失败：%s" % exc, 100)
             _P.log("包用户初始化失败：%r" % (exc,))
+            _diag().event("安装/修复流程失败", "失败", component="install",
+                          target="包用户运行时初始化",
+                          duration_ms=(time.monotonic() - t0) * 1000,
+                          error=repr(exc), detail="状态已标记 failed")
             return 1
     conf = _P.read_conf()
     _P.os.makedirs(_P.PKGVAR, exist_ok=True)
@@ -1869,21 +1916,43 @@ def setup(values, progress_base=0, progress_span=100):
         # 更新源失败不致命，继续尝试安装
         _P.log("apt 源更新异常，继续尝试安装。")
 
+    setup_t0 = time.monotonic()
+    _diag().event("安装流程开始", "开始", component="install",
+                  target="共 %d 个步骤" % total,
+                  command="panel.py install-now", detail="进度范围 %d%%-%d%%"
+                  % (progress_base, progress_base + progress_span))
     for idx, (title, action) in enumerate(steps):
         pct = progress_base + int(progress_span * idx / total)
         _P.set_state("running", title, pct)
         _P.log("--- 步骤 %d/%d：%s ---" % (idx + 1, total, title))
+        step_t0 = time.monotonic()
+        err_text = ""
         try:
             ok = action()
         except Exception as exc:  # noqa: BLE001
             ok = False
+            err_text = "步骤异常：%r" % (exc,)
             _P.log("步骤异常：%s" % exc)
+        elapsed = (time.monotonic() - step_t0) * 1000
         if ok is False:
+            reason = err_text or "步骤返回失败：%s" % title
+            _diag().event("安装步骤", "失败", component="install",
+                          target="%d/%d %s" % (idx + 1, total, title),
+                          duration_ms=elapsed, error=reason,
+                          detail="已停在进度 %d%%；详见 %s" % (pct, _P.LOG_PATH))
             _P.set_state("failed", title, pct, "步骤失败：%s" % title)
             return False, "步骤失败：%s（详见 %s）" % (title, _P.LOG_PATH)
+        _diag().event("安装步骤", "成功", component="install",
+                      target="%d/%d %s" % (idx + 1, total, title),
+                      duration_ms=elapsed, detail="进度更新到 %d%%"
+                      % (progress_base + int(progress_span * (idx + 1) / total)))
         _P.set_state("running", title, progress_base + int(progress_span * (idx + 1) / total))
 
     _P.set_state("done", "全部完成", 100)
+    _diag().event("安装流程结束", "成功", component="install",
+                  target="全部 %d 个步骤完成" % total,
+                  duration_ms=(time.monotonic() - setup_t0) * 1000,
+                  detail="进度 100%% 状态=done")
     return True, ""
 
 
@@ -2110,17 +2179,12 @@ def ensure_media_tv():
         return False
 
 
-def _write_media_tv_user_config(force=False):
+def _write_media_tv_user_config():
     """给桌面用户写影视TV 的每机配置（0600、属主为本人）。
 
-    审计 2026-11-24：默认配置里不允许再带任何凭据/服务器地址。
-    影视TV 运行在本机，影视后端（trim.media）默认监听 127.0.0.1:8005，
-    所以这里按「本机地址 + 面板已保存的 NAS 账号」生成用户级配置：
-      - 默认只补缺失/空字段（用户在影视TV 里改过服务器不会被覆盖）；
-      - force=True 用于面板「NAS 账号」明确保存时，同步覆盖账号口令并
-        清掉旧 token（2.7.163 momo：首次部署早于填账号，影视配置里
-        username/password 一直是空串，面板保存只写了相册凭据）；
-      - 文件放 ~/.config/fn-media-tv/config.json，0700 目录 + 0600 文件。
+    影视TV 有自己的登录入口和账号配置（~/.config/fn-media-tv/config.json），
+    面板「相册」账号不会写入或覆盖这里。安装/升级只补默认值（随包网关地址、
+    设备名等），已有的服务器、账号、密码、token 原样保留。
     """
     conf = _P.read_conf()
     user = conf.get("user") or _P.detect_user()
@@ -2142,36 +2206,25 @@ def _write_media_tv_user_config(force=False):
     if not cur_server:
         data["server"] = gw
     elif _P._is_legacy_media_port(cur_server):
-        # 1.11.130 前注入的是 127.0.0.1:8005，只能看到本地库（真机上是 1 个库 2 条），
-        # 在线扩展的在线库一个都不出现，表现为「同一个账号换台机器内容就少一大截」。
+        # 1.11.130 前注入的是 127.0.0.1:8005，只能看到本地库；改为 fnOS 网关
         _P.log("影视TV 服务器地址从旧的 8005 直连改为 fnOS 网关：%s -> %s"
             % (cur_server, gw))
         data["server"] = gw
-    old_user = str(data.get("username") or "").strip()
-    old_pass = str(data.get("password") or "")
-    new_user = str(conf.get("nas_user") or "").strip()
-    new_pass = str(conf.get("nas_pass") or "")
-    if force or not old_user:
-        data["username"] = new_user or old_user
-    if force or not old_pass:
-        data["password"] = new_pass or old_pass
-    if (old_user != str(data.get("username") or "").strip()
-            or old_pass != str(data.get("password") or "")):
-        # 凭据变了，旧 token 必然失效；留空让影视TV 用新口令重新登录。
-        data["token"] = ""
+    data.setdefault("username", "")
+    data.setdefault("password", "")
+    data.setdefault("token", "")
     data.setdefault("device_name", "fnos-tv-native")
     data.setdefault("quality", "auto")
     data.setdefault("subtitle_language", "zh-CN")
     data.setdefault("audio_language", "zh-CN")
     try:
-        # 审计 2026-12-09（F-07）：父目录 ~/.config/fn-media-tv 以前是
-        # makedirs + 直接 chown/chmod，链接会被跟随。改走 safe_paths。
+        # 审计 2026-12-09（F-07）：父目录 ~/.config/fn-media-tv 走 safe_paths
         pw = _P.pwd.getpwnam(user)
         body = _P.json.dumps(data, ensure_ascii=False, indent=2)
         _P.safe_paths.write_file(path, body, mode=0o600,
                               uid=pw.pw_uid, gid=pw.pw_gid, dir_mode=0o700,
                               log=_P.log)
-        _P.log("影视TV 用户配置已写入：%s（server=%s）"
+        _P.log("影视TV 用户配置已写入：%s（server=%s，保留应用自己的账号/登录态）"
             % (path, data.get("server") or "未设置"))
         return True
     except _P.safe_paths.UnsafePath as exc:
@@ -2305,16 +2358,35 @@ def media_tv_state():
     return _P.media_tv_public()
 
 
+def _media_tv_normalize_server(value):
+    """只填 IP/主机时补全 http://<IP>:5666；去掉 /v 和尾斜杠。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        scheme, rest = s.split("://", 1)
+    else:
+        scheme, rest = "http", s
+    hostport, sep, path = rest.partition("/")
+    if hostport and scheme.lower() == "http":
+        has_port = ("]:" in hostport) if hostport.startswith("[") else (":" in hostport)
+        if not has_port:
+            if hostport.count(":") > 1 and not hostport.startswith("["):
+                hostport = "[" + hostport + "]"
+            hostport += ":5666"
+    s = "%s://%s%s%s" % (scheme, hostport, sep, path)
+    s = s.rstrip("/")
+    if s.endswith("/v"):
+        s = s[:-2].rstrip("/")
+    return s
+
+
 def media_tv_login(server, username, password):
     """按影视TV 自己的登录方式换 token：v2 loginByPassword + sha256(口令)。"""
     import urllib.request
-    base = str(server or "").strip().rstrip("/")
-    if base.endswith("/v"):
-        base = base[:-2].rstrip("/")
+    base = _media_tv_normalize_server(server)
     if not base:
-        raise RuntimeError("先填服务器地址，例如 http://127.0.0.1:5666")
-    if "://" not in base:
-        base = "http://" + base
+        raise RuntimeError("先填服务器地址，例如 192.168.5.17")
     sha = _P.hashlib.sha256(str(password or "").encode("utf-8")).hexdigest()
     payload = _P.json.dumps({"username": username, "password": sha,
                           "app_name": "trimemedia-web"}).encode("utf-8")

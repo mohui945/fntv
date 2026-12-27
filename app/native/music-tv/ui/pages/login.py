@@ -1,6 +1,6 @@
 """连接/登录页：服务器地址 + 账号 + 密码，自绘虚拟键盘（遥控器可用）。
 
-正常情况下不用在这里输入：先在老米TV桌面面板「影视 / 音乐TV」页签配好，
+正常情况下不用在这里输入：先在老米TV桌面面板「影视 / 相册 / 音乐TV」页签配好，
 应用启动时直接是已登录状态。这一页只作兜底（面板还没配或临时换服务器）。
 登录成功：保存 token/账号到配置，navigate("home")。
 """
@@ -10,12 +10,13 @@ from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtGui import QColor, QFont, QPainter
 
 from core.api import MusicApiError
+from core.config import normalize_server
 from ui import theme as T
 from ui.async_bg import run_bg
 from ui.pages.base import Page
 
 FIELDS = [
-    ("server", "服务器地址", "<NAS-IP>:5666/music"),
+    ("server", "服务器地址", "填 IP，自动补全"),
     ("username", "用户名", ""),
     ("password", "密码", ""),
 ]
@@ -137,14 +138,13 @@ class LoginPage(Page):
             self.message = "请填写服务器地址、用户名和密码"
             self.update()
             return
-        if not server.startswith("http://") and not server.startswith("https://"):
-            server = "http://" + server
+        server = normalize_server(server)
         self.busy = True
         self.message = "正在连接…"
         self.update()
         cfg = self.ctx.config
         cfg.set("server", server)
-        self.ctx.api.base = server.rstrip("/")
+        self.ctx.api.base = server
 
         def work():
             info = self.ctx.provider.server_info()
@@ -257,7 +257,7 @@ class LoginPage(Page):
             p.setPen(QColor("#f26a3d"))
             p.drawText(QRect(x, h - T.S(44), card_w, T.S(26)),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                       "不想用遥控器输入？请在老米TV桌面面板「影视 / 音乐TV」配置")
+                       "不想用遥控器输入？请在老米TV桌面面板「影视 / 相册 / 音乐TV」配置")
         p.end()
 
     def _paint_keyboard(self, p: QPainter, w: int, h: int):

@@ -110,24 +110,7 @@ def login(nas_url, user, password, timeout=10.0):
         return ""
     return "ost=%s" % token
 
-# ---------------------------------------------------------------- 应用级 token
-#
-# 影视（trimemedia）和音乐各自还有一层自己的 token，跟 NAS 的 ost 不是一回事：
-#
-#   影视：POST /v/api/v2/user/loginByPassword
-#         {"username": u, "password": sha256(pwd), "app_name": "trimemedia-web"}
-#         → {"data": {"token": "..."}}   → cookie  Trim-MC-token
-#
-#   音乐：POST /music/api/v1/user/password-login
-#         {"username": u, "password": sha256(pwd), "deviceId": "<uuid>"}
-#         → {"data": {"userToken": "..."}} → cookie  music-token
-#
-# 两个都是纯 HTTP，实测 0.2 秒内完成，不需要浏览器。
-
-
-def _sha256_hex(text):
-    import hashlib
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+# 通用带 TLS 指纹固定的 JSON POST（审计 FNTV-04 回归保留；不再用于代取其他应用 token）
 
 
 def _post_json(url, payload, timeout=10.0):
@@ -144,44 +127,3 @@ def _post_json(url, payload, timeout=10.0):
         headers={"Content-Type": "application/json"}, method="POST")
     with opener.open(req, timeout=timeout) as resp:
         return json.loads(resp.read())
-
-
-def media_token(nas_url, user, password):
-    """影视的 Trim-MC-token；失败返回空串。"""
-    if not user or not password:
-        return ""
-    try:
-        data = _post_json(nas_url.rstrip("/") + "/v/api/v2/user/loginByPassword",
-                          {"username": user, "password": _sha256_hex(password),
-                           "app_name": "trimemedia-web"})
-    except Exception:
-        return ""
-    return ((data or {}).get("data") or {}).get("token") or ""
-
-
-def music_token(nas_url, user, password, device_id=""):
-    """音乐的 music-token；失败返回空串。"""
-    if not user or not password:
-        return ""
-    import uuid
-    if not device_id:
-        device_id = str(uuid.uuid4()).replace("-", "")
-    try:
-        data = _post_json(nas_url.rstrip("/") + "/music/api/v1/user/password-login",
-                          {"username": user, "password": _sha256_hex(password),
-                           "deviceId": device_id})
-    except Exception:
-        return ""
-    return ((data or {}).get("data") or {}).get("userToken") or ""
-
-
-def app_cookies(nas_url, user, password):
-    """返回影视/音乐需要的 cookie 字典（值为空的不返回）。"""
-    out = {}
-    mt = media_token(nas_url, user, password)
-    if mt:
-        out["Trim-MC-token"] = mt
-    mu = music_token(nas_url, user, password)
-    if mu:
-        out["music-token"] = mu
-    return out

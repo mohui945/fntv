@@ -7,7 +7,7 @@
 
 本项目以 fnOS 应用包（`.fpk`）形式发布，安装后出现在飞牛桌面的应用列表里。
 
-> **版本**：最新 **v0.0.19**（2026-12-25），对应桌面本体内部版本 **2.7.220**（应用显示名「老米TV桌面」，技术包名 `fnos-desktop` 不变）。
+> **版本**：最新 **v0.0.20**（2026-12-27），对应桌面本体内部版本 **2.7.270**（应用显示名「老米TV桌面」，技术包名 `fnos-desktop` 不变）。
 > 仓库里的源码沿用内部版本号，两者是「发布线」与「开发线」的关系：对外发布按 0.0.x 起算，内部迭代照旧 2.x。
 
 ## 功能
@@ -22,6 +22,19 @@
 - **只装一个桌面**：应用包只提供 TV 电视桌面，以 `run-as=package` 包用户（`fnos-desktop`）运行 cage + XWayland + Qt6 WebEngine；不依赖宿主的 Xorg / lightdm / openbox / systemd 服务，也不装输入法、系统浏览器、VNC。运行时依赖随包提供，清单、基线版本与自检方式见 `docs/dependencies.md`（`panel.py deps` 可一键检查）。
 
 ## 更新日志
+
+### v0.0.20（2026-12-27）对比 v0.0.19
+
+本体从 2.7.220 升到 2.7.270（跨越 2.7.221–2.7.270）。主线是影视 / 相册 / 音乐TV 三套账号彻底解耦、管理面板结构化诊断日志、卸载与关闭桌面残留清理，以及播放 / 息屏 / 音频 / 语音 / 无 GPU 兼容的一批修复。
+
+- **三套媒体应用账号独立（2.7.269–2.7.270）**：管理面板页签改名「影视 / 相册 / 音乐TV」；相册卡片固定连接本机 NAS、只保存相册自己的凭据，不再同步或覆盖影视TV 配置，也不再代取影视 / 音乐 token 或代续会话；影视TV、音乐TV、相册各自登录，不再误报「共用 NAS 账号」。
+- **面板结构化诊断日志（2.7.266–2.7.268）**：新增诊断日志模块，统一记录面板接口、命令执行、安装 / 修复、桌面启停与后台服务成功 / 失败、退出码、耗时和脱敏输出尾部；诊断页支持刷新与一键复制全部日志，并屏蔽高频只读轮询噪声。
+- **桌面开关与卸载清理（2.7.263–2.7.265）**：面板「开启桌面 / 关闭桌面」合并为随状态切换的单个按钮；关闭桌面时停止随包 PulseAudio 并回收 `pactl subscribe` 子进程；卸载时清理残留进程、运行目录与配置缓存（保留红果短剧 TV 数据），重装恢复首次使用状态。
+- **无 GPU / 虚拟机兼容（2.7.262）**：cage 允许软件渲染，Supervisor 以 Xwayland socket 判定桌面就绪并在超时后降级 pixman 重试；面板显示「启动中」与真实失败原因；bochs 显卡改报「软件解码」，清理旧 root / LightDM 向导文案。
+- **音频设备与热插拔（2.7.246–2.7.248）**：面板录音输出隐藏蜂鸣器 / 回声消除 / loopback 等虚拟设备，只保留真实声卡；音频热插拔改为 PulseAudio 订阅 + udev + evdev 事件驱动，移除 5 秒轮询，插上 USB 麦克风立即重同步；修复包用户模式面板误报「桌面声音未就绪」。
+- **播放、息屏与语音（2.7.254–2.7.261）**：影视TV 续播进度改由 mpv `--start` 传入，修复每次从头播放；息屏改为向实际承载媒体的 mpv 查询空闲 / 暂停 / 播完状态，只有真正在播才保持亮屏；修复返回提示闪烁、语音点歌后看门狗 NameError 导致桌面重启、在音乐TV里说「打开相册」被当成搜歌。
+- **AI 助手与面板体验（2.7.242–2.7.245）**：AI 助手接入内置开源 AI Character Engine 1.6.0，默认 Kilo 网关自动测速选模型，服务端统一维护 32K 上下文并在超限时摘要；面板音乐TV / 影视TV 服务器地址支持只填 IP 自动补全；新增公共字号契约与桌宠豆芽围巾 / 磁贴高亮修复。
+- **硬件解码与配套附件（2.7.227–2.7.229）**：随包 GPU 栈改为跟随目标机 Mesa 与 libva 2.25，修复新装设备回退 CPU 软渲染与 4K60 10-bit 换片卡顿。红果短剧 TV 1.4.14、夸克网盘 1.13.32、光鸭云盘 TV 2.9.7 与 v0.0.19 相同，本版重新挂到 v0.0.20 方便一处下载。
 
 ### v0.0.19（2026-12-25）对比 v0.0.18
 
@@ -529,8 +542,8 @@ AI 助手按次花钱、装机链路不再假成功」。
 ## 安装
 
 图形界面：飞牛桌面 → 应用中心 → 设置 → 手动安装应用 → 选择
-[fnos-tv-desktop_2.7.220_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/fnos-tv-desktop_2.7.220_x86.fpk)
-（在 [Releases](https://github.com/mohui945/fntv/releases/tag/v0.0.19) 下载；也可用 `tools/build_fpk.sh` 自行构建）。
+[fnos-tv-desktop_2.7.270_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.20/fnos-tv-desktop_2.7.270_x86.fpk)
+（在 [Releases](https://github.com/mohui945/fntv/releases/tag/v0.0.20) 下载；也可用 `tools/build_fpk.sh` 自行构建）。
 
 命令行（向导字段必须用 `-e` 传入）：
 
@@ -551,7 +564,7 @@ app/native/music-tv/  音乐TV（2.7.106 起随桌面包分发）
 app/vendor/           随包运行时依赖（cage/Xwayland、ffmpeg、Python 库等）
 app/bin/              随包可执行入口（语音浮层等）
 server/               应用包配置与权限声明（config/privilege、udev 模板等）
-app/lib/fntv_contracts/ 公共契约（端口、路由权限表、包用户路径与依赖契约）
+app/lib/fntv_contracts/ 公共契约（端口、路由权限表、包用户路径、依赖与全系统字号契约）
 architecture.json      一方模块清单、显式依赖和存量防退化基线
 app/www/              相册 / 文件管理 / TV 网页资源
 app/ui/               桌面图标与入口配置
@@ -602,6 +615,13 @@ python3 tools/check_architecture.py  # 一方模块架构边界与存量防退�
 ./tests/run.sh e2e        # L2 端到端（Xvfb + openbox + 真实 X 按键）
 ./tests/run.sh all        # L0 + L1 + L2
 ```
+
+### 界面字号契约
+
+全系统字号统一定义在 `app/lib/fntv_contracts/typography.py`：基准 1920×1080、按屏幕高度缩放（0.6–4.0），
+角色阶梯为 caption 16 / label 18 / body 22 / subtitle 26 / title 30 / heading 40 / display 46（1080p 设计稿 px）。
+影视/音乐原生主题、直播侧栏、启动器浮层、音量 OSD、相册与文件网页、注入脚本都从这份契约取字号/缩放，
+禁止各应用再写一套 `height / 1080` 公式或裸字号；门禁测试见 `tests/test_typography_contract.py`。
 
 新增生产模块必须先在 `architecture.json` 登记层级、显式本地依赖和隔离测试；不得导入 panel/launcher、
 使用 `_P`/模块全局服务定位器或复用私有接口。旧模块的 `_P`、依赖边、动态加载与主文件行数只能减少
@@ -654,20 +674,20 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 ## 下载安装包
 
 所有公开安装包都挂在 [Releases](https://github.com/mohui945/fntv/releases) 的附件里：
-最新公开版 [v0.0.19](https://github.com/mohui945/fntv/releases/tag/v0.0.19)（老米TV桌面 2.7.220，修复只读状态轮询导致的自动亮屏/不再息屏 + 一方模块架构门控；可复现构建 + 发布级 SBOM + Ed25519 Release 签名；配套红果短剧TV 1.4.14、夸克网盘 1.13.32、光鸭云盘 TV 2.9.7 同在本版；音乐TV 已并入本体随桌面分发，不再单独发包）。
+最新公开版 [v0.0.20](https://github.com/mohui945/fntv/releases/tag/v0.0.20)（老米TV桌面 2.7.270，影视 / 相册 / 音乐TV 三套账号独立 + 面板结构化诊断日志与一键复制 + 卸载/关闭桌面残留清理 + 播放/息屏/音频/无 GPU 兼容修复；可复现构建 + 发布级 SBOM + Ed25519 Release 签名；配套红果短剧TV 1.4.14、夸克网盘 1.13.32、光鸭云盘 TV 2.9.7 同在本版；音乐TV 已并入本体随桌面分发，不再单独发包）。
 仓库本身只放源码，不提交二进制（避免仓库随每次发版无限膨胀）。
 
-> 请只下最新公开 Release。旧版（v0.0.2 2.5.49 / v0.0.3 2.7.17 / v0.0.4 2.7.45 / v0.0.5 2.7.49 / v0.0.6 2.7.75 / v0.0.8 2.7.92 / v0.0.10 2.7.94 / v0.0.11 2.7.105 / v0.0.16 2.7.137 / v0.0.17 2.7.217 / v0.0.18 2.7.218）
-> 还挂在旧 Release 里，装旧包会遇到已经修掉的入口、连接、语音点歌等问题；桌面本体直接用 v0.0.19。
-> 2.7.106+ 起音乐TV 已并入桌面本体、18631 设置服务退役，不再提供独立音乐TV 包；2.7.137 起应用显示名改为「老米TV桌面」，包名 `fnos-desktop` 不变；2.7.144 起改为应用包用户运行并随包提供运行依赖（约 257 MB）；2.7.218 起发布包附带 SBOM、文件清单与 Ed25519 分离签名（`.sig`），可用 `python3 tools/release_artifact.py verify --fpk <包> --require-signature` 离线验签；2.7.220 起模块架构边界纳入 L0/CI 门控。
+> 请只下最新公开 Release。旧版（v0.0.2 2.5.49 / v0.0.3 2.7.17 / v0.0.4 2.7.45 / v0.0.5 2.7.49 / v0.0.6 2.7.75 / v0.0.8 2.7.92 / v0.0.10 2.7.94 / v0.0.11 2.7.105 / v0.0.16 2.7.137 / v0.0.17 2.7.217 / v0.0.18 2.7.218 / v0.0.19 2.7.220）
+> 还挂在旧 Release 里，装旧包会遇到已经修掉的入口、连接、语音点歌等问题；桌面本体直接用 v0.0.20。
+> 2.7.106+ 起音乐TV 已并入桌面本体、18631 设置服务退役，不再提供独立音乐TV 包；2.7.137 起应用显示名改为「老米TV桌面」，包名 `fnos-desktop` 不变；2.7.144 起改为应用包用户运行并随包提供运行依赖（约 257 MB）；2.7.218 起发布包附带 SBOM、文件清单与 Ed25519 分离签名（`.sig`），可用 `python3 tools/release_artifact.py verify --fpk <包> --require-signature` 离线验签；2.7.220 起模块架构边界纳入 L0/CI 门控；2.7.270 起影视 / 相册 / 音乐TV 账号各自独立，面板支持结构化诊断日志一键复制。
 
 | 包 | 应用 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [fnos-tv-desktop_2.7.220_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/fnos-tv-desktop_2.7.220_x86.fpk) | 老米TV桌面（本体） | 2.7.220 | 电视桌面 + 面板 + 内置入口；应用包用户运行、依赖随包（约 231 MB）；修复状态轮询导致的自动亮屏/不再息屏；一方模块架构门控；可复现构建、发布级 SBOM、Ed25519 Release 签名 |
+| [fnos-tv-desktop_2.7.270_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.20/fnos-tv-desktop_2.7.270_x86.fpk) | 老米TV桌面（本体） | 2.7.270 | 电视桌面 + 面板 + 内置入口；应用包用户运行、依赖随包（约 232 MB）；影视 / 相册 / 音乐TV 账号独立；面板结构化诊断日志；播放 / 息屏 / 音频 / 无 GPU 兼容修复；可复现构建、发布级 SBOM、Ed25519 Release 签名 |
 | [fn-music-tv_1.1.21_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.11/fn-music-tv_1.1.21_x86.fpk) | 音乐TV（公开版独立包） | 1.1.21 | 音乐播放，对接 fnOS 音乐库；2.7.106+ 已并入桌面本体，仅留作旧版参考 |
-| [fn-hongguo-tv_1.4.14_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/fn-hongguo-tv_1.4.14_x86.fpk) | 红果短剧 TV | 1.4.14 | 短剧浏览与播放，随包 mpv/FFmpeg 支持 VVC（bytevc2）硬解播放；已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
-| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
-| [guangyapan-tv_2.9.7_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.19/guangyapan-tv_2.9.7_x86.fpk) | 光鸭云盘 TV | 2.9.7 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
+| [fn-hongguo-tv_1.4.14_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.20/fn-hongguo-tv_1.4.14_x86.fpk) | 红果短剧 TV | 1.4.14 | 短剧浏览与播放，随包 mpv/FFmpeg 支持 VVC（bytevc2）硬解播放；已接入桌面语音注册；设置页 `http://<NAS>:18632/` 可扫码登录 |
+| [quarkdrive_1.13.32_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.20/quarkdrive_1.13.32_x86.fpk) | 夸克网盘 | 1.13.32 | 文件管理 / HLS 播放 / 下载到 NAS，应用中心「停止」会连电视端一起关 |
+| [guangyapan-tv_2.9.7_x86.fpk](https://github.com/mohui945/fntv/releases/download/v0.0.20/guangyapan-tv_2.9.7_x86.fpk) | 光鸭云盘 TV | 2.9.7 | 云盘浏览 / 海报墙 / 原生播放，网页设置页含扫码登录 |
 | [fnos-tv-remote_0.3-m12_debug.apk](https://github.com/mohui945/fntv/releases/download/v0.0.2/fnos-tv-remote_0.3-m12_debug.apk) | 安卓遥控器 | 0.3-m12 | 手机当遥控器（debug 签名，安装时需允许未知来源） |
 
 安装方式同上：应用中心「手动安装应用」选对应的 `.fpk`。这些配套应用都依赖本仓库的 TV 桌面提供磁贴与焦点/返回约定，
@@ -699,7 +719,7 @@ e2e 需要 `Xvfb`、`openbox`、`xdotool`、`scrot`，端口 9333 空闲。
 - `app/vendor/VENDOR_MANIFEST.json`：本次随包文件清单与来源（构建时生成）。
 - `app/vendor/SBOM.cdx.json`：CycloneDX 1.5 软件物料清单（组件、许可证、purl、源码链接）。
 - `app/vendor-licenses/`：每个 Debian 组件的 copyright/许可证原文、Debian 通用许可证全文
-  与项目自建组件（cage、libva）许可证；包内根目录同时带 `THIRD_PARTY_NOTICES.md` 与
+  与项目自建组件（cage、fnos-tv-va-shim）许可证；包内根目录同时带 `THIRD_PARTY_NOTICES.md` 与
   `vendor-baseline.json` 副本。
 - `deps.lock.json`：统一依赖锁，绑定 vendor 基线、语音资源许可、开发依赖 wheel sha256、构建工具版本。
 - `requirements-dev.lock`：pytest / PyQt6 / requests 及传递依赖的版本与 sha256 锁。

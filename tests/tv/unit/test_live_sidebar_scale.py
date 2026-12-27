@@ -4,7 +4,7 @@
 真机是 3840×2160：侧栏宽度按比例算出来 1000+px，字号却写死 30px，
 电视上看到的就是「框很宽、字很小」，右侧五行设置只占顶上一条。
 这里钉住三件事：
-1. `ui_scale()` 以 1080p 为 1.0，4K 为 2.0，小屏不缩小（下限 1.0）；
+1. `ui_scale()` 走公共字号契约：1080p 为 1.0，4K 为 2.0，下限 0.6；
 2. `_px()` 按系数取整，字号/内边距全部走它；
 3. 侧栏控件真的用上了缩放后的字号，且列表不显示滚动条。
 """
@@ -15,15 +15,16 @@ from PyQt6.QtWidgets import QLabel
 
 
 @pytest.mark.parametrize("h,want", [(1080, 1.0), (2160, 2.0), (1440, 4 / 3),
-                                    (720, 1.0), (0, 1080 / 1080)])
+                                    (720, 2 / 3), (0, 1080 / 1080)])
 def test_ui_scale_reference(h, want):
     assert abs(L.ui_scale(h) - want) < 1e-9
 
 
-def test_ui_scale_never_below_one():
-    """小屏（<1080p）不缩小：字再小就真看不清了。"""
-    for h in (480, 600, 720, 900):
-        assert L.ui_scale(h) == 1.0
+def test_ui_scale_uses_contract_floor():
+    """小屏按契约同步缩小，最低 0.6；不再单独钳到 1.0。"""
+    assert L.ui_scale(900) == pytest.approx(900 / 1080)
+    for h in (100, 300, 480, 600):
+        assert L.ui_scale(h) == 0.6
 
 
 @pytest.mark.parametrize("v,h,want", [(30, 2160, 60), (34, 2160, 68),

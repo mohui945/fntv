@@ -51,9 +51,25 @@ def test_baseline_host_and_schema_locked():
 def test_baseline_components_files_and_licenses_complete():
     b = _baseline()
     assert len(b["packages"]) >= 300
-    assert set(b["components"]) == {"fnos-tv-cage", "libva"}
-    assert len(b["files"]) == 1466
-    assert sum(1 for v in b["files"].values() if v.startswith("link:")) == 306
+    assert set(b["components"]) == {"fnos-tv-cage", "fnos-tv-va-shim"}
+    assert len(b["files"]) == 1454
+    assert sum(1 for v in b["files"].values() if v.startswith("link:")) == 300
+    # 真实 libva/libva-drm/libgbm/libdrm 跟随目标机 fnOS，不能随包构建机版本
+    for gone in ("lib/libva.so.2", "lib/libva-drm.so.2", "lib/libgbm.so.1",
+                 "lib/libdrm.so.2"):
+        assert gone not in b["files"], gone
+    for pkg in ("libgbm1", "libdrm2", "libva2", "libva-drm2",
+                "libva-x11-2", "libva-wayland2"):
+        assert pkg not in b["packages"], pkg
+    # 只打包自建 VA 显示入口垫片（无 libva 内部 ABI 依赖）
+    assert b["files"]["lib/libva-x11.so.2"] == (
+        "61dc8e36abaa635232e3099ae163bc23e72187e9e77c56f2595f02ae44d8c2cc")
+    assert b["files"]["lib/libva-wayland.so.2"] == (
+        "a775473c74bbe984e6d6ad354ccde243797b00ff2eedcac86f55bc5e60ed395f")
+    assert os.path.isfile(os.path.join(ROOT, "tools", "vendor-prebuilt",
+                                       "libva-x11.so.2"))
+    assert os.path.isfile(os.path.join(ROOT, "tools", "vendor-prebuilt",
+                                       "va_shim.c"))
     # 每个组件都要有非空 SPDX 表达式、源码链接/来源与许可证原文
     for cid, meta in list(b["packages"].items()) + list(b["components"].items()):
         assert meta.get("license"), cid
@@ -128,6 +144,12 @@ def test_build_and_lock_tools_enforce_supply_chain():
     assert "构建宿主不在固定基线内" in prep
     assert "lib_redirects" in prep
     assert "--unlocked" in prep
+    assert '"libgbm.so.1"' in prep
+    assert '"libdrm.so.2"' in prep
+    assert '"libva.so.2"' in prep
+    assert "HOST_GPU_LIBS" in prep
+    assert "fnos-tv-va-shim" in prep
+    assert "libva-x11.so.2" in prep
 
 
 def test_deps_contract_exposes_vendor_baseline_data():

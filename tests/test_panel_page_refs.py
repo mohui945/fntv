@@ -30,3 +30,13 @@ def test_refresh_body_is_guarded():
     src = _src()
     # 一个缺失的元素不能把整页的在线状态一起废掉
     assert "}catch(err){" in src and "页面渲染报错（面板本身是好的）" in src
+
+
+def test_desktop_control_uses_single_state_toggle_button():
+    src = _src()
+    assert 'id="btnDesktop"' in src
+    assert 'id="btnStart"' not in src
+    assert 'id="btnStop"' not in src
+    assert "desktopRunning?'关闭桌面':'开启桌面'" in src
+    assert "var action=desktopRunning?'stop':'start'" in src
+    assert "setDesktopRunning(!!s.desktop_running)" in src

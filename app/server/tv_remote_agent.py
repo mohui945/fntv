@@ -171,9 +171,14 @@ def _ctl(req, timeout=6.0):
         return False, {"error": "launcher_unreachable", "detail": str(exc)}
 
 
-def _apply(req):
+def _apply(req, device=None):
     """执行一条命令，返回 (ok, payload)。"""
     t = str(req.get("t") or "")
+    if isinstance(device, dict) and t != "state":
+        if not _device_schedule_ok(device):
+            return False, {"error": "outside_schedule"}
+        if t == "open" and not _device_app_allowed(device, req.get("name")):
+            return False, {"error": "app_forbidden", "name": req.get("name") or ""}
 
     if t == "key":
         _wake_before_input()
@@ -266,10 +271,13 @@ def _apply(req):
         # ok/page 的话就只剩"已响应"，两条链路看着像两个东西
         if ok:
             payload["version"] = app_version()
-            return True, payload
+            payload.update(_pair_public_state())
+            return True, _attach_device_state(payload, device)
         # 启动器不在也还能报个代理自己的状态，别整条断掉
-        return True, {"agent": "ok", "launcher": payload.get("error"),
-                      "version": app_version()}
+        out = {"agent": "ok", "launcher": payload.get("error"),
+               "version": app_version()}
+        out.update(_pair_public_state())
+        return True, _attach_device_state(out, device)
 
     if t == "pointer_mode":
         # 以前只回一句确认、什么都不做。但 TV 侧有个 unclutter 在跑（2 秒不动
@@ -370,38 +378,107 @@ def voice_execute(text):
     return ok
 
 
-# 配对窗口（审计 2026-12-09 F-05）。原来发现协议是谁问谁拿长期 token：
-# 同网段任何一台机器发一个 UDP 包就当上遥控器。现在默认只在「配对窗口」
-# 开着的时候发 token：
-#   * 窗口文件由 root 面板写（/usr/local/share/fnos-tv/remote-pair，内容是
-#     到期时间戳），面板里点「允许新手机配对」就写一次；
+# 配对窗口（审计 2026-12-09 F-05，4 位配对码 2026-12-25）。
+#   * 窗口文件由 root 面板写（/usr/local/share/fnos-tv/remote-pair，JSON：
+#     {"until": 到期时间戳, "code": "4位配对码"}），面板里点「允许新手机配对」
+#     就写一次并显示配对码；
 #   * 电视装好后还没成功配过任何手机时，代理启动后自动开 10 分钟，
-#     保证第一次装机不用先去点按钮；
-#   * 配对成功一次就在用户目录留标记，之后只认面板开的窗口。
+#     配对码由代理临时生成，面板通过 state 查询展示，保证第一次装机不用先点按钮；
+#   * 手机发现设备后必须 POST /pair 带配对码换 token，发现回包不再下发 token；
+#     已配对的来源 IP 仍按白名单直接拿 token，老手机不用重复配对。
 PAIR_FILE = os.environ.get(
     "FNOS_TV_REMOTE_PAIR_FILE", "/usr/local/share/fnos-tv/remote-pair")
 PAIR_MARKER = os.path.join(
     os.path.expanduser("~"), ".local", "state", "fnos-tv", "remote-paired")
 FIRST_PAIR_GRACE = 600
+_PAIR_FALLBACK = {"until": 0.0, "code": ""}
+_PAIR_FAILS = {}
+_PAIR_MAX_FAILS = 8
+_PAIR_FAIL_TTL = 300
+
+
+def _read_pair_file():
+    """读配对文件，兼容旧版纯到期时间戳与新版 JSON。返回 (until, code)。"""
+    try:
+        with open(PAIR_FILE, encoding="utf-8") as fh:
+            raw = (fh.read() or "").strip()
+    except OSError:
+        return 0.0, ""
+    if not raw:
+        return 0.0, ""
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        try:
+            return float(raw), ""
+        except ValueError:
+            return 0.0, ""
+    if isinstance(obj, dict):
+        try:
+            until = float(obj.get("until") or 0)
+        except (TypeError, ValueError):
+            until = 0.0
+        code = str(obj.get("code") or "").strip()
+        return until, code if len(code) == 4 and code.isdigit() else ""
+    try:
+        return float(obj), ""
+    except (TypeError, ValueError):
+        return 0.0, ""
+
+
+def _fallback_pair_code(until):
+    """旧格式窗口 / 首次宽限期没有落盘配对码时，按窗口生成一个稳定的码。"""
+    if _PAIR_FALLBACK["until"] != until or not _PAIR_FALLBACK["code"]:
+        _PAIR_FALLBACK["until"] = until
+        _PAIR_FALLBACK["code"] = "%04d" % secrets.randbelow(10000)
+    return _PAIR_FALLBACK["code"]
+
+
+def _pair_window_state():
+    """返回 (剩余秒数, 4位配对码)；窗口关闭时 (0, "")。"""
+    now = time.time()
+    until, code = _read_pair_file()
+    if until > now:
+        if not code:
+            code = _fallback_pair_code(until)
+        return int(until - now), code
+    if not os.path.exists(PAIR_MARKER):
+        grace_until = _AGENT_STARTED + FIRST_PAIR_GRACE
+        if grace_until > now:
+            return int(grace_until - now), _fallback_pair_code(grace_until)
+    return 0, ""
 
 
 def _pair_window_left():
     """配对窗口剩余秒数；0 表示关闭。"""
+    return _pair_window_state()[0]
+
+
+def _pair_public_state():
+    """给 state 查询回传的配对窗口状态（面板拿来显示 4 位配对码）。"""
+    left, code = _pair_window_state()
+    return {"pair_left": left, "pair_code": code if left > 0 else ""}
+
+
+def _pair_rate_limited(ip):
     now = time.time()
-    until = 0.0
-    try:
-        with open(PAIR_FILE, encoding="utf-8") as fh:
-            until = float((fh.read() or "0").strip())
-    except (OSError, ValueError):
-        until = 0.0
-    left = until - now
-    if left > 0:
-        return int(left)
-    if not os.path.exists(PAIR_MARKER):
-        boot = time.time() - _AGENT_STARTED
-        if boot < FIRST_PAIR_GRACE:
-            return int(FIRST_PAIR_GRACE - boot)
-    return 0
+    ent = _PAIR_FAILS.get(ip)
+    if not ent:
+        return False
+    count, first = ent
+    if now - first > _PAIR_FAIL_TTL:
+        _PAIR_FAILS.pop(ip, None)
+        return False
+    return count >= _PAIR_MAX_FAILS
+
+
+def _pair_record_fail(ip):
+    now = time.time()
+    ent = _PAIR_FAILS.get(ip)
+    if not ent or now - ent[1] > _PAIR_FAIL_TTL:
+        _PAIR_FAILS[ip] = (1, now)
+    else:
+        _PAIR_FAILS[ip] = (ent[0] + 1, ent[1])
 
 
 def _mark_paired():
@@ -483,11 +560,311 @@ def _remember_paired_ip(ip):
         print("[remote] 记录配对 IP 失败：%r" % (exc,), flush=True)
 
 
+
+# ---- 遥控器设备管理（编号/别名/应用分组/权限/显示开关/使用时段） ----
+# 面板写同一个文件（/usr/local/share/fnos-tv/remote-control.json），代理读它
+# 做权限校验并更新 last_seen。旧版 remote-paired-ips.json 仍保留为"已配对 IP"
+# 白名单，载入时自动合并成带编号的设备记录。
+CONTROL_FILE = os.environ.get(
+    "FNOS_TV_REMOTE_CONTROL_FILE", "/usr/local/share/fnos-tv/remote-control.json")
+_CONTROL_LOCK = threading.RLock()
+_TOUCH_AT = {}
+
+
+def _schedule_default():
+    return {"enabled": False, "days": [1, 2, 3, 4, 5, 6, 7],
+            "start": "08:00", "end": "22:00"}
+
+
+def _hm_min(val):
+    try:
+        h, m = str(val or "").strip().split(":", 1)
+        h, m = int(h), int(m)
+        if 0 <= h < 24 and 0 <= m < 60:
+            return h * 60 + m
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _norm_schedule(raw):
+    base = _schedule_default()
+    if not isinstance(raw, dict):
+        return base
+    base["enabled"] = bool(raw.get("enabled"))
+    days = raw.get("days")
+    if isinstance(days, (list, tuple)):
+        good = sorted({int(d) for d in days
+                       if str(d).strip().isdigit() and 1 <= int(d) <= 7})
+        base["days"] = good or [1, 2, 3, 4, 5, 6, 7]
+    for k in ("start", "end"):
+        if _hm_min(raw.get(k)) is not None:
+            h, m = str(raw.get(k)).split(":", 1)
+            base[k] = "%02d:%02d" % (int(h), int(m))
+    return base
+
+
+def _new_control():
+    return {"next_id": 1, "groups": [], "devices": [], "removed_ips": []}
+
+
+def _new_device(cfg, ip, token=""):
+    num = int(cfg.get("next_id") or 1)
+    cfg["next_id"] = num + 1
+    dev = {"id": "d%d" % num, "num": num, "ip": str(ip or ""),
+           "token": str(token or secrets.token_urlsafe(16)),
+           "alias": "", "at": time.time(), "last_seen": 0.0,
+           "show_status": True, "blocked_groups": [], "blocked_apps": [],
+           "schedule": _schedule_default()}
+    cfg.setdefault("devices", []).append(dev)
+    return dev
+
+
+def _norm_control(data):
+    cfg = _new_control()
+    if not isinstance(data, dict):
+        return cfg
+    groups = []
+    for g in (data.get("groups") if isinstance(data.get("groups"), list) else []):
+        if not isinstance(g, dict):
+            continue
+        gid = str(g.get("id") or "").strip()
+        name = str(g.get("name") or "").strip()
+        if not gid or not name:
+            continue
+        apps = [str(a).strip() for a in (g.get("apps") or []) if str(a).strip()]
+        groups.append({"id": gid, "name": name, "apps": apps})
+    cfg["groups"] = groups
+    cfg["removed_ips"] = [str(x) for x in (data.get("removed_ips") or []) if str(x).strip()]
+    devices = []
+    seen_ip = set()
+    next_num = 1
+    for d in (data.get("devices") if isinstance(data.get("devices"), list) else []):
+        if not isinstance(d, dict):
+            continue
+        ip = str(d.get("ip") or "").strip()
+        if not ip or ip in seen_ip:
+            continue
+        seen_ip.add(ip)
+        try:
+            num = int(d.get("num") or 0)
+        except (TypeError, ValueError):
+            num = 0
+        if num <= 0:
+            num = next_num
+        next_num = max(next_num, num + 1)
+        dev = {"id": str(d.get("id") or ("d%d" % num)), "num": num, "ip": ip,
+               "token": str(d.get("token") or secrets.token_urlsafe(16)),
+               "alias": str(d.get("alias") or "").strip()[:60],
+               "at": 0.0, "last_seen": 0.0,
+               "show_status": bool(d.get("show_status", True)),
+               "blocked_groups": [str(x) for x in (d.get("blocked_groups") or [])
+                                  if str(x).strip()],
+               "blocked_apps": [str(x) for x in (d.get("blocked_apps") or [])
+                                if str(x).strip()],
+               "schedule": _norm_schedule(d.get("schedule"))}
+        for k in ("at", "last_seen"):
+            try:
+                dev[k] = float(d.get(k) or 0)
+            except (TypeError, ValueError):
+                dev[k] = 0.0
+        devices.append(dev)
+    cfg["devices"] = devices
+    try:
+        cfg["next_id"] = max(int(data.get("next_id") or 1), next_num)
+    except (TypeError, ValueError):
+        cfg["next_id"] = next_num
+    return cfg
+
+
+def _control_save(cfg):
+    with _CONTROL_LOCK:
+        try:
+            d = os.path.dirname(CONTROL_FILE)
+            if d:
+                os.makedirs(d, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".remote-control.", dir=d or ".")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh, ensure_ascii=False, indent=1)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, CONTROL_FILE)
+        except OSError as exc:
+            print("[remote] 写遥控设备配置失败：%r" % (exc,), flush=True)
+
+
+def _control_load():
+    with _CONTROL_LOCK:
+        data = None
+        try:
+            with open(CONTROL_FILE, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = None
+        cfg = _norm_control(data)
+        changed = data is None
+        # 旧版已配对 IP 合并成设备记录（只增不删）
+        removed = set(cfg.get("removed_ips") or [])
+        for ent in _paired_entries():
+            ip = ent.get("ip")
+            if not ip or ip in removed:
+                continue
+            hit = next((d for d in cfg["devices"] if d.get("ip") == ip), None)
+            if hit is None:
+                dev = _new_device(cfg, ip)
+                dev["at"] = float(ent.get("at") or time.time())
+                changed = True
+            elif float(ent.get("at") or 0) > hit.get("at", 0):
+                hit["at"] = float(ent.get("at") or 0)
+                changed = True
+        if changed and (data is not None or cfg["devices"]):
+            _control_save(cfg)
+        return cfg
+
+
+def _device_by_ip(ip):
+    ip = str(ip or "").strip()
+    if not ip:
+        return None
+    for dev in _control_load().get("devices", []):
+        if dev.get("ip") == ip:
+            return dev
+    return None
+
+
+def _device_by_token(tok):
+    tok = str(tok or "").strip()
+    if not tok:
+        return None
+    for dev in _control_load().get("devices", []):
+        want = str(dev.get("token") or "")
+        if want and secrets.compare_digest(tok, want):
+            return dev
+    return None
+
+
+def _remember_device(ip, token=""):
+    ip = str(ip or "").strip()
+    if not ip:
+        return None
+    with _CONTROL_LOCK:
+        cfg = _control_load()
+        dev = next((d for d in cfg["devices"] if d.get("ip") == ip), None)
+        if dev is None:
+            dev = _new_device(cfg, ip, token)
+        else:
+            if token:
+                dev["token"] = str(token)
+            dev["at"] = time.time()
+        cfg["removed_ips"] = [x for x in (cfg.get("removed_ips") or []) if x != ip]
+        _control_save(cfg)
+        return dict(dev)
+
+
+def _touch_device(dev):
+    if not isinstance(dev, dict):
+        return
+    did = str(dev.get("id") or "")
+    if not did:
+        return
+    now = time.time()
+    if now - float(_TOUCH_AT.get(did, 0) or 0) < 15:
+        return
+    _TOUCH_AT[did] = now
+    with _CONTROL_LOCK:
+        cfg = _control_load()
+        hit = next((d for d in cfg["devices"] if d.get("id") == did), None)
+        if hit is not None:
+            hit["last_seen"] = now
+            hit["ip"] = dev.get("ip") or hit.get("ip") or ""
+            _control_save(cfg)
+
+
+def _device_schedule_ok(dev, now=None):
+    """设备是否处于允许使用的时段；未启用时段限制时恒为 True。"""
+    if not isinstance(dev, dict):
+        return True
+    sch = dev.get("schedule")
+    if not isinstance(sch, dict) or not sch.get("enabled"):
+        return True
+    lt = time.localtime(time.time() if now is None else now)
+    cur_day = lt.tm_wday + 1          # 1=周一 ... 7=周日
+    cur = lt.tm_hour * 60 + lt.tm_min
+    days = sch.get("days") or [1, 2, 3, 4, 5, 6, 7]
+    try:
+        days = {int(d) for d in days}
+    except (TypeError, ValueError):
+        days = {1, 2, 3, 4, 5, 6, 7}
+    start = _hm_min(sch.get("start"))
+    end = _hm_min(sch.get("end"))
+    if start is None or end is None or start == end:
+        return True
+    if start < end:
+        return cur_day in days and start <= cur < end
+    # 跨午夜：今天 start 之后，或昨天属于允许日、今天 end 之前
+    if cur >= start and cur_day in days:
+        return True
+    prev_day = 7 if cur_day == 1 else cur_day - 1
+    return cur < end and prev_day in days
+
+
+def _device_blocked_apps(dev, cfg=None):
+    if not isinstance(dev, dict):
+        return set()
+    cfg = cfg if isinstance(cfg, dict) else _control_load()
+    blocked = {str(x) for x in (dev.get("blocked_apps") or []) if str(x).strip()}
+    for gid in dev.get("blocked_groups") or []:
+        for g in cfg.get("groups") or []:
+            if g.get("id") == gid:
+                blocked.update(str(a) for a in (g.get("apps") or []) if str(a).strip())
+    return blocked
+
+
+def _device_app_allowed(dev, name):
+    if not isinstance(dev, dict):
+        return True
+    name = str(name or "").strip()
+    if not name:
+        return True
+    low = name.lower()
+    return not any(b.lower() == low for b in _device_blocked_apps(dev))
+
+
+def _attach_device_state(payload, device):
+    if not isinstance(payload, dict) or not isinstance(device, dict):
+        return payload
+    payload["device_id"] = device.get("id") or ""
+    payload["device_num"] = device.get("num") or 0
+    payload["device_alias"] = device.get("alias") or ""
+    payload["available"] = bool(_device_schedule_ok(device))
+    if not payload["available"]:
+        payload["available_reason"] = "outside_schedule"
+    show = bool(device.get("show_status", True))
+    payload["show_status"] = show
+    if not show:
+        payload.pop("status", None)
+        payload["tv_state"] = {}
+        return payload
+    st = payload.get("status")
+    if isinstance(st, dict):
+        tv = {"mode": str(st.get("mode") or "home"),
+              "page": str(st.get("page") or payload.get("page") or ""),
+              "app": str(st.get("app") or ""),
+              "content": str(st.get("content") or ""),
+              "playing": bool(st.get("playing"))}
+    else:
+        page = str(payload.get("page") or "home")
+        tv = {"mode": "home" if page in ("home", "list") else "app",
+              "page": page, "app": "", "content": "", "playing": False}
+    payload["status"] = tv
+    payload["tv_state"] = tv
+    return payload
+
 def serve_discovery(port, cmd_port, token):
     """UDP 广播应答：手机把 DISCOVER_MAGIC 发到 18691，回一条带地址的 JSON。
 
-    只有配对窗口开着才把 token 带回去；关着时回 need_pair，手机端（新版）
-    会提示「请在电视上打开配对」。
+    发现回包不再直接下发 token：未配对设备即使在配对窗口内也只拿到
+    pair_open=true，必须让用户输入 4 位配对码并 POST /pair 才能换到 token。
+    已配对过的来源 IP 仍直接带 token，避免老手机重复配对。
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -508,30 +885,29 @@ def serve_discovery(port, cmd_port, token):
             probe.close()
         except OSError:
             pass
-        # 窗口开、或者这台手机以前配对成功过（按**来源 IP**认），就继续给 token。
-        # 审计 FNTV-06：以前这里和下面的 _remember 用的都是上面被改写成
-        # 本机出口地址的 ip，等于把 NAS 自己写进了白名单 —— 一台手机配对过，
-        # 同网段谁来问都拿得到 token。现在只认 addr[0]。
-        open_ = _pair_window_left() > 0 or src in _paired_ips()
+        # 只有已配对来源 IP 直接给 token；是否在配对窗口内只告诉手机能否配对。
+        paired = src in _paired_ips()
+        pair_left, _code = _pair_window_state()
+        pair_open = pair_left > 0
+        dev = _device_by_ip(src) if paired else None
+        if paired and dev is None and src in (_control_load().get("removed_ips") or []):
+            paired = False
+        tok = (dev or {}).get("token") or token
         reply = {
             "magic": DISCOVER_REPLY,
             "name": host,
             "port": cmd_port,
             "ip": ip,
             "ver": app_version(),
-            "pair": open_,
-            "need_pair": not open_,
-            # 审计 2026-12-09（F-05）：窗口没开就不给 token。窗口开时这一次
-            # 配对成功后立刻落标记，下次起只认面板手动开的窗口。
-            "token": token if open_ else "",
+            "pair": pair_open or paired,
+            "pair_open": pair_open,
+            "need_pair": not paired,
+            "token": tok if paired else "",
             "features": ["key", "pointer", "click", "scroll",
                          "home", "volume", "voice", "open",
                          "voice_begin", "voice_end", "voice_text", "pointer_mode"],
         }
         sock.sendto(json.dumps(reply, ensure_ascii=False).encode(), addr)
-        if open_:
-            _mark_paired()
-            _remember_paired_ip(src)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -550,20 +926,49 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _auth(self):
-        want = self.server.token
-        got = self.headers.get("X-Tv-Token") or ""
-        return bool(want) and secrets.compare_digest(got, want)
+        want = self.server.token or ""
+        for hdr in ("X-Tv-Token", "X-Tv-Device-Token"):
+            got = self.headers.get(hdr) or ""
+            if not got:
+                continue
+            if want and secrets.compare_digest(got, want):
+                return True
+            if _device_by_token(got):
+                return True
+        return False
+
+    def _request_device(self):
+        """识别当前手机遥控器；面板转发用 X-Tv-Device-Token 区分具体设备。"""
+        dtok = (self.headers.get("X-Tv-Device-Token") or "").strip()
+        tok = (self.headers.get("X-Tv-Token") or "").strip()
+        if dtok:
+            dev = _device_by_token(dtok)
+        elif tok and tok != (self.server.token or ""):
+            dev = _device_by_token(tok)
+        else:
+            # 老版手机/面板转发没带设备 token 时按来源 IP 兜底
+            dev = _device_by_ip((self.client_address or ("",))[0])
+        if dev is not None:
+            _touch_device(dev)
+        return dev
 
     def do_POST(self):
         path = self.path.split("?")[0].rstrip("/")
+        if path == "/pair":
+            self._handle_pair()
+            return
         if path not in ("/cmd", "/voice"):
             self._json({"ok": False, "error": "not_found"}, 404)
             return
         if not self._auth():
             self._json({"ok": False, "error": "unauthorized"}, 401)
             return
+        device = self._request_device()
         if path == "/voice":
-            self._handle_voice()
+            if isinstance(device, dict) and not _device_schedule_ok(device):
+                self._json({"ok": False, "error": "outside_schedule"})
+                return
+            self._handle_voice(device)
             return
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -576,7 +981,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "bad_request", "detail": str(exc)}, 400)
             return
 
-        ok, payload = _apply(req)
+        ok, payload = _apply(req, device)
         # 每条回包都带版本号。以前只有 state 带，手机按完键状态行就从
         # 「面板 1.11.37 · 已响应」掉成「已响应」，看着像掉线了。
         # 放在统一出口，新加的指令类型也自动带上。
@@ -584,7 +989,46 @@ class Handler(BaseHTTPRequestHandler):
         resp.setdefault("version", app_version())
         self._json(resp)
 
-    def _handle_voice(self):
+    def _handle_pair(self):
+        """未配对手机提交 4 位配对码，校验通过才发 token 并记住来源 IP。"""
+        src = (self.client_address or ("",))[0]
+        if _pair_rate_limited(src):
+            self._json({"ok": False, "error": "too_many_attempts"}, 429)
+            return
+        left, want = _pair_window_state()
+        if left <= 0 or not want:
+            self._json({"ok": False, "error": "pair_closed"}, 403)
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 4096:
+                raise ValueError("bad length")
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("bad json")
+        except Exception:  # noqa: BLE001
+            self._json({"ok": False, "error": "bad_request"}, 400)
+            return
+        got = str(req.get("code") or "").strip()
+        if len(got) != 4 or not got.isdigit() or not secrets.compare_digest(got, want):
+            _pair_record_fail(src)
+            self._json({"ok": False, "error": "bad_code",
+                        "pair_left": max(0, left)}, 403)
+            return
+        _PAIR_FAILS.pop(src, None)
+        _mark_paired()
+        _remember_paired_ip(src)
+        dev = _remember_device(src)
+        tok = (dev or {}).get("token") or self.server.token
+        self._json({
+            "ok": True,
+            "token": tok,
+            "name": socket.gethostname(),
+            "port": self.server.server_address[1],
+            "version": app_version(),
+        })
+
+    def _handle_voice(self, device=None):
         """收一段手机录的 WAV，识别，然后交给启动器执行。
 
         raw body 传 WAV（16k/mono/16bit），不用 multipart：手机侧少一层编码，
@@ -622,6 +1066,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(dict(payload, ok=False), code)
             return
         text = payload["text"]
+        if isinstance(device, dict):
+            low = text.lower()
+            if any(b.lower() in low for b in _device_blocked_apps(device) if b):
+                self._json({"ok": False, "error": "app_forbidden", "text": text})
+                return
         executed = voice_execute(text)
         if not executed:
             voice_error("exec_failed")

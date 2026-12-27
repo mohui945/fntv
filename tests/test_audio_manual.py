@@ -234,3 +234,114 @@ def test_panel_page_has_audio_output_card():
     assert "/api/audio/sink" in src
     assert "function renderAudio(" in src
     assert "function auSet(" in src
+
+def test_audio_env_package_user_skips_runuser(monkeypatch):
+    # 2.7.245 真机：包用户模式下面板 euid=fnos-desktop，再 runuser 会失败，
+    # 导致 pactl 读不到两个真实输出，面板误报「声音未就绪」。
+    monkeypatch.setattr(_FAKE, "pwd", types.SimpleNamespace(
+        getpwnam=lambda _u: types.SimpleNamespace(pw_uid=947)))
+    monkeypatch.setattr(_FAKE.os, "geteuid", lambda: 947)
+    monkeypatch.setattr(_FAKE, "user_home", lambda _u: "/vol1/@apphome/fnos-desktop")
+    cmd = panel_audio._audio_env("fnos-desktop")
+    assert cmd == ["env", "LANG=C", "LC_ALL=C",
+                   "XDG_RUNTIME_DIR=/run/user/947",
+                   "HOME=/vol1/@apphome/fnos-desktop"]
+
+
+def test_audio_env_root_still_uses_runuser(monkeypatch):
+    monkeypatch.setattr(_FAKE, "pwd", types.SimpleNamespace(
+        getpwnam=lambda _u: types.SimpleNamespace(pw_uid=947)))
+    monkeypatch.setattr(_FAKE.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(_FAKE, "user_home", lambda _u: "/home/fnos-desktop")
+    cmd = panel_audio._audio_env("fnos-desktop")
+    assert cmd[:4] == ["runuser", "-u", "fnos-desktop", "--"]
+    assert cmd[4:] == ["env", "LANG=C", "LC_ALL=C",
+                       "XDG_RUNTIME_DIR=/run/user/947",
+                       "HOME=/home/fnos-desktop"]
+
+
+def test_audio_state_counts_only_real_sinks(tmp_path, monkeypatch):
+    _use_tmp_conf(tmp_path, monkeypatch)
+    monkeypatch.setattr(_FAKE, "pwd", types.SimpleNamespace(
+        getpwnam=lambda _u: types.SimpleNamespace(pw_uid=947)))
+    monkeypatch.setattr(_FAKE.os, "geteuid", lambda: 947)
+    monkeypatch.setattr(_FAKE, "user_home", lambda _u: "/home/fnos-desktop")
+    monkeypatch.setattr(_FAKE, "_group_members_cached", lambda: {})
+    monkeypatch.setattr(panel_audio, "_AUDIO_STATE_CACHE",
+                        {"at": 0.0, "key": "", "data": None})
+
+    def fake_run(cmd, timeout=5, **kw):
+        assert "runuser" not in cmd
+        if "pactl" in cmd:
+            if "sinks" in cmd:
+                return 0, PACTL_SINKS
+            if "sources" in cmd:
+                return 0, ""
+            if "get-default-sink" in cmd:
+                return 0, ANALOG + "\n"
+            if "get-default-source" in cmd:
+                return 0, "\n"
+            if "cards" in cmd:
+                return 0, ""
+        if "pgrep" in cmd:
+            return 0, "123\n"
+        return 0, ""
+
+    monkeypatch.setattr(_FAKE, "run", fake_run)
+    st = panel_audio.audio_state("fnos-desktop")
+    assert st["sinks"] == [HDMI, ANALOG]
+    assert [d["name"] for d in st["sink_detail"]] == [HDMI, ANALOG]
+    assert "共 2 个输出设备" in st["note"]
+
+
+def test_virtual_sink_detection_uses_generic_properties():
+    # 不靠本机设备名：任意名字只要带虚拟模块/属性就过滤
+    text = """Sink #10
+\tName: alsa_output.vendor_card.analog-stereo
+\tDescription: Generic USB Audio
+\tDriver: module-alsa-card.c
+\tProperties:
+\t\tdevice.class = "sound"
+\t\tdevice.bus = "usb"
+\t\talsa.driver_name = "snd_usb_audio"
+Sink #11
+\tName: alsa_output.arbitrary.null.stereo
+\tDescription: Null
+\tDriver: module-null-sink.c
+\tProperties:
+\t\tdevice.class = "abstract"
+Sink #12
+\tName: alsa_output.arbitrary.filter.stereo
+\tDescription: Filter
+\tDriver: module-echo-cancel.c
+\tProperties:
+\t\tdevice.class = "filter"
+\t\tdevice.master_device = "alsa_output.vendor_card.analog-stereo"
+Sink #13
+\tName: bluez_output.AA_BB_CC.a2dp-sink
+\tDescription: Bluetooth Speaker
+\tDriver: module-bluez5-device.c
+\tProperties:
+\t\tdevice.class = "sound"
+\t\tdevice.bus = "bluetooth"
+"""
+    rows = panel_audio.parse_sinks_text(text)
+    assert [r["junk"] for r in rows] == [False, True, True, False]
+
+
+def test_pulse_runtime_alive_requires_live_pid_and_native_socket(tmp_path, monkeypatch):
+    pulse_dir = tmp_path / "pulse"
+    pulse_dir.mkdir()
+    monkeypatch.setattr(panel_audio, "_pulse_dir", lambda _u: str(pulse_dir))
+    assert panel_audio._pulse_runtime_alive("fnos-desktop") is False
+    (pulse_dir / "native").write_text("", encoding="utf-8")
+    (pulse_dir / "pid").write_text(str(os.getpid()), encoding="utf-8")
+    assert panel_audio._pulse_runtime_alive("fnos-desktop") is True
+    (pulse_dir / "pid").write_text("99999999", encoding="utf-8")
+    assert panel_audio._pulse_runtime_alive("fnos-desktop") is False
+    (pulse_dir / "pid").write_text(str(os.getpid()), encoding="utf-8")
+    (pulse_dir / "native").unlink()
+    assert panel_audio._pulse_runtime_alive("fnos-desktop") is False
+    # 子进程退出/被杀后必须 wait 回收，不能在面板下留 [pactl] <defunct>
+    src = open(AUDIO_SRC, encoding="utf-8").read()
+    assert "proc.wait(timeout=2)" in src

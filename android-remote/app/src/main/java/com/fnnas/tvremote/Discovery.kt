@@ -10,15 +10,16 @@ import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 
 /**
- * token / ver 由代理的发现回包带回来：扫到设备就能直接连，用户不用去 /tmp 里翻令牌。
- * 老版本代理不回这两个字段，留空即可（那时 cb 里的点选逻辑就不填 token）。
+ * token/ver/name 由代理的发现回包带回来：已配对的设备直接带 token；
+ * 未配对设备不再带 token，只给 pairOpen=true，由用户输入 4 位配对码换 token。
  */
 data class Found(
     val name: String,
     val ip: String,
     val port: Int,
     val token: String = "",
-    val ver: String = ""
+    val ver: String = "",
+    val pairOpen: Boolean = false
 )
 
 /**
@@ -60,8 +61,9 @@ object Discovery {
                         val port = obj.optInt("port", 18690)
                         val token = obj.optString("token")
                         val ver = obj.optString("ver")
+                        val pairOpen = obj.optBoolean("pair_open", false)
                         if (hits.none { it.ip == ip && it.port == port }) {
-                            hits += Found(name, ip, port, token, ver)
+                            hits += Found(name, ip, port, token, ver, pairOpen)
                         }
                     } catch (_: SocketTimeoutException) {
                     }

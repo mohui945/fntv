@@ -21,6 +21,11 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("lan_port", 18690)
         set(v) = sp.edit().putInt("lan_port", v).apply()
 
+    /** 上次发现的设备名（局域网发现回包里的 name），界面只显示名字不显示 IP。 */
+    var lanName: String
+        get() = sp.getString("lan_name", "") ?: ""
+        set(v) = sp.edit().putString("lan_name", v).apply()
+
     var token: String
         get() = sp.getString("token", "") ?: ""
         set(v) = sp.edit().putString("token", v).apply()

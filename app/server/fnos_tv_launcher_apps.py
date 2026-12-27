@@ -188,3 +188,152 @@ def _native_argv(cmd, *, path_ok=None):
     if not check(exe) or not check(os.path.realpath(exe)):
         return None
     return argv
+
+
+# ---- 手机遥控设置页要显示的电视状态（只给文字，不截图） ----
+# 页内状态由启动器每秒轮询一次当前 Web 应用；原生应用则读当前窗口标题。
+# 纯标准库，不 import Qt / 启动器全局，便于单测。
+import subprocess as _subprocess
+
+_MEDIA_STATUS_JS = r"""(function(){
+  var out={playing:false,media_title:'',doc_title:'',og_title:''};
+  try{out.doc_title=(document.title||'').trim();}catch(e){}
+  try{
+    var meta=document.querySelector('meta[property="og:title"],meta[name="title"]');
+    if(meta) out.og_title=(meta.content||'').trim();
+  }catch(e){}
+  try{
+    var ms=(navigator.mediaSession&&navigator.mediaSession.metadata);
+    if(ms&&ms.title) out.media_title=ms.title;
+  }catch(e){}
+  try{
+    var els=document.querySelectorAll('video,audio');
+    for(var i=0;i<els.length;i++){
+      var m=els[i];
+      if(!m.paused && !m.ended && m.readyState>=1){
+        out.playing=true;
+        if(!out.media_title) out.media_title=m.getAttribute('title')||m.getAttribute('data-title')||'';
+      }
+    }
+  }catch(e){}
+  return JSON.stringify(out);
+})()"""
+
+
+def clean_media_title(raw, app=""):
+    s = " ".join(str(raw or "").split())
+    for suffix in (" - mpv", " — mpv", " | mpv", " - VLC", " - VLC media player"):
+        if s.endswith(suffix):
+            s = s[:-len(suffix)].strip()
+    for prefix in ("mpv: ", "mpv - ", "VLC: "):
+        if s.startswith(prefix):
+            s = s[len(prefix):].strip()
+    if s.lower() in ("mpv", "vlc", "fnos-tv-launcher"):
+        s = ""
+    if len(s) > 120:
+        s = s[:119] + "…"
+    return s
+
+
+def parse_web_status(raw):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        obj = json.loads(str(raw or ""))
+    except (TypeError, ValueError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def web_status_callback(win, raw):
+    try:
+        win._web_status = parse_web_status(raw)
+        win._web_status_at = time.time()
+    except Exception:
+        pass
+
+
+def _active_window_title(win):
+    """当前前台窗口标题；优先当前激活窗口，退而按原生进程 pid 找。"""
+    try:
+        r = _subprocess.run(["xdotool", "getactivewindow", "getwindowname"],
+                            capture_output=True, text=True, timeout=0.6)
+        title = (r.stdout or "").strip()
+        if title and title != "fnos-tv-launcher":
+            return title
+    except Exception:
+        pass
+    proc = getattr(win, "_native_proc", None)
+    if proc is None:
+        return ""
+    try:
+        pid = int(proc.processId())
+        if pid > 0:
+            ids = _subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--pid", str(pid), "--name", "."],
+                capture_output=True, text=True, timeout=0.6).stdout.split()
+            for wid in reversed(ids):
+                if not wid.isdigit():
+                    continue
+                r = _subprocess.run(["xdotool", "getwindowname", wid],
+                                    capture_output=True, text=True, timeout=0.6)
+                title = (r.stdout or "").strip()
+                if title:
+                    return title
+    except Exception:
+        pass
+    return ""
+
+
+def tv_status_tick(win):
+    """由启动器定时器调用；1 秒最多轮询一次，失败静默不影响遥控。"""
+    now = time.monotonic()
+    if now - float(getattr(win, "_tv_status_poll_at", 0.0) or 0.0) < 1.0:
+        return
+    win._tv_status_poll_at = now
+    try:
+        page = str(win.page_name() or "")
+    except Exception:
+        page = ""
+    if page == "web":
+        try:
+            web = getattr(win, "web", None)
+            if web is not None:
+                web.page().runJavaScript(
+                    _MEDIA_STATUS_JS, 0, lambda raw, w=win: web_status_callback(w, raw))
+        except Exception:
+            pass
+    elif getattr(win, "_native_proc", None) is not None:
+        title = _active_window_title(win)
+        if title:
+            win._native_title = title
+
+
+def tv_status_snapshot(win):
+    """当前电视状态：首页或某个应用，以及应用正在播放的内容（纯文字）。"""
+    try:
+        page = str(win.page_name() or "home")
+    except Exception:
+        page = "home"
+    if page in ("home", "list"):
+        return {"mode": "home", "page": page, "app": "", "content": "",
+                "playing": False}
+    app = str(getattr(win, "_current_app_name", "") or "")
+    playing = False
+    content = ""
+    if page == "web":
+        st = getattr(win, "_web_status", None) or {}
+        if not isinstance(st, dict):
+            st = {}
+        playing = bool(st.get("playing"))
+        content = clean_media_title(
+            st.get("media_title") or st.get("og_title") or st.get("doc_title"), app)
+    else:
+        playing = getattr(win, "_native_proc", None) is not None
+        content = clean_media_title(getattr(win, "_native_title", ""), app)
+    if content and app and content == app:
+        content = ""
+    if playing and not content:
+        content = "正在播放"
+    return {"mode": "app", "page": page, "app": app, "content": content,
+            "playing": playing}

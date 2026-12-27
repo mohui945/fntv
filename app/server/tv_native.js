@@ -10,6 +10,9 @@
   if (/^\/(login|signin)/.test(location.pathname)) return;
 
   var doc = window.document;
+  var TYPO = (window.__FNTV_TYPO && window.__FNTV_TYPO.roles) ||
+    { caption: 16, label: 18, body: 22, subtitle: 26, title: 30, heading: 40, display: 46 };
+  function tpx(name, fallback) { return ((TYPO[name] || fallback) + "px"); }
   var TVG = { overlay: null, grid: [], row: 0, col: 0, visible: false, sideItems: [], sideRow: 0, sideActive: false };
 
   function tvScrape() {
@@ -49,22 +52,22 @@
     ov.id = "gtv-native";
     var css = [
       "#gtv-native { position: fixed; inset: 0; z-index: 2147483000; background: #0d0f12;",
-      "  display: flex; color: #f2f3f5; overflow: hidden; font-size: 20px; }",
+      "  display: flex; color: #f2f3f5; overflow: hidden; font-size: " + tpx("body", 22) + "; }",
       "#gtv-native .gtv-side { width: 280px; padding: 72px 0 72px 64px; flex-shrink: 0;",
       "  display: flex; flex-direction: column; gap: 10px; }",
-      "#gtv-native .gtv-side-item { padding: 16px 24px; border-radius: 12px; font-size: 25px;",
+      "#gtv-native .gtv-side-item { padding: 16px 24px; border-radius: 12px; font-size: " + tpx("subtitle", 26) + ";",
       "  color: #9aa0a6; }",
       "#gtv-native .gtv-side-item.gtv-side-hl { background: rgba(255,255,255,.12); color: #fff; }",
       "#gtv-native .gtv-side-item.gtv-side-active { color: #4aa3ff; }",
       "#gtv-native .gtv-main { flex: 1; padding: 64px 64px 64px 48px; overflow-y: auto;",
       "  display: flex; flex-direction: column; gap: 44px; }",
-      "#gtv-native .gtv-row-title { font-size: 28px; font-weight: 600; margin-bottom: 10px; }",
+      "#gtv-native .gtv-row-title { font-size: " + tpx("title", 30) + "; font-weight: 600; margin-bottom: 10px; }",
       "#gtv-native .gtv-cells { display: flex; gap: 36px; }",
       "#gtv-native .gtv-cell { display: flex; flex-direction: column; align-items: center;",
       "  border-radius: 16px; transition: transform .12s ease, filter .2s ease;",
       "  will-change: transform; }",
       "#gtv-native .gtv-cell img { display: block; border-radius: 12px; object-fit: cover; }",
-      "#gtv-native .gtv-cell-title { font-size: 22px; color: #f2f3f5; margin-top: 12px;",
+      "#gtv-native .gtv-cell-title { font-size: " + tpx("body", 22) + "; color: #f2f3f5; margin-top: 12px;",
       "  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
       "#gtv-native .gtv-hl { transform: scale(1.06); outline: 4px solid #4aa3ff;",
       "  outline-offset: 8px; box-shadow: 0 24px 64px rgba(0,0,0,.65); }",

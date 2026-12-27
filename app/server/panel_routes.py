@@ -6,7 +6,76 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
+import time
+import os
+
 __all__ = ['_ai_quota_load', '_ai_quota_save', 'ai_quota_take', 'Handler', '_native_path_allowed', 'native_cmd_ok', 'normalize_tv_app_entries', '_carry_voice', '_tv_apps_write', '_tv_conf_load', '_layout_key', '_layout_catalog', '_layout_home', '_layout_state', '_layout_auto_pos', '_layout_reset', '_layout_move', 'builtin_plugins_dir', 'ensure_builtin_plugins', 'plugin_sandbox_status', '_plugins_state', '_drop_plugin_from_conf', 'app_start_pkg', '_plugin_cli', '_report_dead_entries', 'sync_new_apps_into_conf', '_sync_new_apps_into_conf_unlocked', '_self_signed_cert', '_panel_tls_context', '_PanelHTTPServer', '_UnixHTTPServer', '_gateway_socket_path', '_serve_gateway_socket', 'cmd_serve', 'LOCAL_API_PREFIX', 'LOCAL_APP_PREFIX', 'LOCAL_VOICE_PREFIX', 'SECRET_PATHS', 'SECRET_POST_PATHS', 'APP_PKG_RE', 'MUST_CHANGE_PATHS']
+
+# 与 fntv_contracts.api 的 P_REMOTE_* 一一对应；本模块 _P 引用数有架构门控
+# 上限，_remote_gateway_ok 里不再新增 _P.C_API 取值。
+_REMOTE_GATEWAY_PATHS = frozenset((
+    "/api/remote/ping",
+    "/api/remote/cmd",
+    "/api/remote/voice",
+))
+
+_API_TITLES = {
+    "/api/desktop": "开启/关闭桌面",
+    "/api/autostart": "切换开机自启",
+    "/api/config": "保存基础配置/NAS 账号",
+    "/api/live-source": "保存并校验直播源",
+    "/api/display": "切换显示模式",
+    "/api/hw-drivers": "视频/音频驱动操作",
+    "/api/install": "安装/修复流程",
+    "/api/panel/change-password": "修改面板密码",
+    "/api/remote/pair": "开启遥控配对窗口",
+    "/api/remote/cmd": "处理手机遥控命令",
+    "/api/remote/voice": "处理手机语音指令",
+    "/api/remote/devices": "保存遥控设备/分组设置",
+    "/api/mediatv/save": "保存影视TV设置",
+    "/api/mediatv/logout": "退出影视TV登录",
+    "/api/mediatv/login": "登录影视TV",
+    "/api/music/test": "测试音乐TV连接",
+    "/api/music/save": "保存并登录音乐TV",
+    "/api/music/settings": "保存音乐TV设置",
+    "/api/music/cache-clear": "清除音乐TV缓存",
+    "/api/music/restart": "重启音乐TV",
+    "/api/audio/sink": "切换音频输出设备",
+    "/api/ai/probe": "测试 AI 接口连接",
+    "/api/tts/config": "保存回答语音音色",
+    "/api/tts/test": "试听回答语音",
+    "/api/ai/config": "保存 AI 设置",
+    "/api/ai/chat": "AI 助手对话请求",
+    "/api/ai/clear": "清空 AI 对话上下文",
+    "/api/voice": "保存语音输入设置",
+    "/api/voice-models/download": "下载语音模型",
+    "/api/voice-models/verify": "校验语音模型",
+    "/api/voice-models/cancel": "取消语音模型任务",
+    "/api/voice-models/delete": "删除语音模型",
+    "/api/voice-models/use": "切换语音识别引擎",
+    "/api/voice-models/keep-warm": "切换语音模型常驻",
+    "/api/app-start": "启动电视端应用",
+    "/api/tv-apps": "保存电视桌面应用清单",
+    "/api/tv-plugins": "操作桌面插件",
+    "/api/tv-plugins/upload": "上传安装桌面插件",
+    "/api/tv-layout": "调整首页应用位置",
+    "/api/tv-voice": "登记/撤销应用语音能力",
+    "/api/logout": "退出面板登录",
+    "/login": "登录面板",
+}
+
+
+def _diag():
+    """延迟取面板模块里的诊断日志模块（避免增加本模块的 _P 直接引用数）。"""
+    return _P.diag
+
+
+def _api_title(path):
+    if path in _API_TITLES:
+        return _API_TITLES[path]
+    if path.startswith("/api/tv-plugins"):
+        return "操作桌面插件"
+    return "面板接口操作 %s" % path
 
 def _ai_quota_load():
     try:
@@ -20,12 +89,13 @@ def _ai_quota_load():
 
 
 def _ai_quota_save():
+    P = _P
     try:
-        _P.os.makedirs(_P.PKGVAR, exist_ok=True)
-        tmp = _P.AI_QUOTA_PATH + ".tmp"
+        P.os.makedirs(P.PKGVAR, exist_ok=True)
+        tmp = P.AI_QUOTA_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            _P.json.dump(_P._AI_DAY, fh)
-        _P.os.replace(tmp, _P.AI_QUOTA_PATH)
+            P.json.dump(P._AI_DAY, fh)
+        P.os.replace(tmp, P.AI_QUOTA_PATH)
     except OSError:
         pass
 
@@ -183,11 +253,16 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
             # 已经是 0600 root-only（见 cmd_serve），能连上来的只有网关；而网关
             # 对 /app/fnos-desktop 是 is_admin_only，能走到这一步说明已经过了
             # fnOS 的管理员登录。
+            #
+            # 2.7.222：面板在 bwrap 用户命名空间里跑（uid_map 只映射包用户 947），
+            # 命名空间外的 root 对端经 SO_PEERCRED 会显示为内核 overflowuid
+            # 65534，而不是 0。socket 0600 仍只允许面板用户自己和 root 连入；
+            # 面板自己（947）和普通用户（1000）都不会被当成网关。
             try:
                 uid = int(peer.split(":")[1])
             except (IndexError, ValueError):
                 return None
-            return "gateway" if uid == 0 else None
+            return "gateway" if uid in (0, 65534) else None
         if peer in ("unix", "", "localhost"):
             return None
         if peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
@@ -258,6 +333,18 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
             return False
         return _P.local_auth.trusted_local(self)
 
+    def _remote_gateway_ok(self, path):
+        """FN Connect 手机遥控：网关已经校验过 fnOS 会话（fnos-token）。
+
+        手机 App 只拿得到 fnOS 登录 token，没有面板密码；而 /api/remote/*
+        本来就只是转发给 tv_remote_agent。app.sock 是 0600（只有 root 的
+        trim_http_cgi 能连），且网关对 /app/fnos-desktop 要求管理员登录，
+        所以 unix:0 这一跳可以只对遥控接口免面板 Cookie，其它接口不放宽。
+        """
+        if self._peer_host() != "gateway":
+            return False
+        return path in _REMOTE_GATEWAY_PATHS
+
     def _secret_ok(self):
         """能不能碰「密钥 / root 动作」这一类接口（FNTV-01 2026-12-10）。
 
@@ -322,7 +409,50 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         self.end_headers()
 
     def _json(self, obj, code=200):
+        self._log_api_result(obj, code)
         self._send(code, _P.json.dumps(obj, ensure_ascii=False))
+
+    def _diag_begin(self, method):
+        self._diag_t0 = time.monotonic()
+        self._diag_method = method
+        self._diag_path = ""
+        self._diag_req = ""
+        self._diag_done = False
+
+    def _log_api_result(self, obj, code):
+        if getattr(self, "_diag_done", True):
+            return
+        method = getattr(self, "_diag_method", "")
+        path = getattr(self, "_diag_path", "") or ""
+        if not path or not (path.startswith("/api/") or path == "/login"):
+            return
+        ok = code < 400 and not (isinstance(obj, dict) and obj.get("ok") is False)
+        # AI 状态轮询在后台测速期间会正常返回 ok=false，这是状态不是操作失败，
+        # 不落诊断日志，避免每 2 秒轮询淹没真正的操作记录。
+        if method == "GET" and code < 400 and path == "/api/ai/status":
+            return
+        if method != "POST" and ok:
+            return
+        self._diag_done = True
+        err = ""
+        if isinstance(obj, dict):
+            err = str(obj.get("error") or obj.get("msg") or "")
+        if not ok and not err:
+            err = "HTTP %s" % code
+        detail = ""
+        if isinstance(obj, dict):
+            try:
+                detail = _diag().summarize_reply(obj)
+            except Exception:
+                detail = ""
+        try:
+            _diag().api(_api_title(path), method, path, code, ok,
+                        duration_ms=(time.monotonic() - getattr(self, "_diag_t0", time.monotonic())) * 1000,
+                        request=getattr(self, "_diag_req", ""), error=err,
+                        detail=detail,
+                        target=self.client_address[0] if self.client_address else "")
+        except Exception:
+            pass
 
     def _body(self):
         try:
@@ -363,6 +493,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
     # CSRF 与分发，具体业务处理按域拆在 panel_routes_{system,media,ai,tv}.py。
     GET_ROUTES = {
         "/api/remote/ping": "_get_remote_ping",
+        "/api/remote/devices": "_get_remote_devices",
         "/api/display": "_get_display",
         "/api/status": "_get_status",
         "/api/config": "_get_config",
@@ -370,6 +501,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         "/api/live-source": "_get_live_source",
         "/api/entry-diag": "_get_entry_diag",
         "/api/login-diag": "_get_login_diag",
+        "/api/diag-log": "_get_diag_log",
         "/api/hw-drivers": "_get_hw_drivers",
         "/api/mediatv": "_get_mediatv",
         "/api/music/state": "_get_music_state",
@@ -397,6 +529,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         "/api/install": "_post_install",
         "/api/remote/pair": "_post_remote_pair",
         "/api/remote/cmd": "_post_remote_cmd",
+        "/api/remote/devices": "_post_remote_devices",
         "/api/mediatv/save": "_post_mediatv_save",
         "/api/mediatv/logout": "_post_mediatv_logout",
         "/api/mediatv/login": "_post_mediatv_login",
@@ -411,12 +544,14 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         "/api/tts/test": "_post_tts_test",
         "/api/ai/config": "_post_ai_config",
         "/api/ai/chat": "_post_ai_chat",
+        "/api/ai/clear": "_post_ai_clear",
         "/api/voice": "_post_voice",
         "/api/voice-models/download": "_post_voice_models_download",
         "/api/voice-models/verify": "_post_voice_models_verify",
         "/api/voice-models/cancel": "_post_voice_models_cancel",
         "/api/voice-models/delete": "_post_voice_models_delete",
         "/api/voice-models/use": "_post_voice_models_use",
+        "/api/voice-models/keep-warm": "_post_voice_models_keep_warm",
         "/api/app-start": "_post_app_start",
         "/api/tv-apps": "_post_tv_apps",
         "/api/tv-plugins": "_post_tv_plugins",
@@ -433,6 +568,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         getattr(self, name)(path=path, query=query, data=data)
 
     def do_GET(self):
+        self._diag_begin("GET")
         if _P.os.environ.get("FNOS_TV_REQ_LOG") == "1":
             # 诊断用：确认经 FN Connect / 手机 App 打开时到底带了什么 Host 和路径。
             # cookie 只记名字不记值，够判断网关用哪个会话 cookie 就行。
@@ -450,6 +586,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         parsed = _P.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         path = self._strip_prefix(path)
+        self._diag_path = path
         query = _P.parse_qs(parsed.query)
         # 权限表在这里过第一道：/api/ 下的路径没登记就是 404，不再落到下面的
         # 路由表里碰运气（架构第 6 项：宁可 404，也不「默认放行」）。
@@ -477,7 +614,8 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
             self._send(200, _P._force_pwd_html(self._pfx), "text/html; charset=utf-8")
             return
 
-        if not self._auth_ok(query) and not self._local_api_ok(path):
+        if (not self._auth_ok(query) and not self._local_api_ok(path)
+                and not self._remote_gateway_ok(path)):
             if path == "/":
                 self._send(200, _P._login_html(pfx=self._pfx, user=self._panel_user()),
                            "text/html; charset=utf-8")
@@ -515,9 +653,11 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         self._dispatch(self.GET_ROUTES, path, query=query)
 
     def do_POST(self):
+        self._diag_begin("POST")
         parsed = _P.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         path = self._strip_prefix(path)
+        self._diag_path = path
         # 与 do_GET 同一道闸：没登记的接口直接 404（不回落到后面的路由表）
         if not self._route_gate("POST", path):
             return
@@ -571,7 +711,8 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
             self._post_login()
             return
 
-        if not self._auth_ok(query) and not self._local_api_ok(path):
+        if (not self._auth_ok(query) and not self._local_api_ok(path)
+                and not self._remote_gateway_ok(path)):
             self._json({"ok": False, "auth_required": True,
                         "error": self._auth_hint()}, 401)
             return
@@ -601,10 +742,20 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
 
         # 二进制接口必须在 self._body() 之前分发，否则请求体会被按 JSON 读掉。
         if path in self.POST_RAW_ROUTES:
+            try:
+                self._diag_req = "content_type=%s size=%s" % (
+                    (self.headers.get("Content-Type") or "").split(";")[0],
+                    self.headers.get("Content-Length") or 0)
+            except Exception:
+                pass
             self._dispatch(self.POST_RAW_ROUTES, path, query=query)
             return
 
         data = self._body()
+        try:
+            self._diag_req = _diag().summarize_payload(data)
+        except Exception:
+            self._diag_req = ""
         self._dispatch(self.POST_ROUTES, path, query=query, data=data)
 
     def _post_login(self):
@@ -622,6 +773,10 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         if self.services.auth.authenticate_credentials(
                 supplied_u, supplied, password_domain=want):
             _P._login_note(ip, True)
+            _diag().event("登录面板", "成功", component="auth", target=ip,
+                          command="POST /login", detail="账号=%s 下一步=%s"
+                          % (supplied_u, "/set-password" if self._must_change_pwd() else "/"))
+            self._diag_done = True
             tok = self._issue_token()
             # 默认口令没换：直接送到强制改密页，不进主界面。
             target = "/set-password" if self._must_change_pwd() else "/"
@@ -635,6 +790,10 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
             self.end_headers()
             return
         _P._login_note(ip, False)
+        _diag().event("登录面板", "失败", component="auth", target=ip,
+                      command="POST /login", error="账号或密码不正确",
+                      detail="账号=%s" % supplied_u)
+        self._diag_done = True
         self._send(200, _P._login_html("账号或密码不正确，请重新输入",
                                     pfx=self._pfx, user=self._panel_user()),
                    "text/html; charset=utf-8")
@@ -662,6 +821,11 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         self.services.config.write(conf)      # 写盘顺手清空全部旧 token
         _P.log("面板密码已修改（账号 %s，来源 %s）"
             % (self._panel_user(), self.client_address[0]))
+        _diag().event("修改面板密码", "成功", component="auth",
+                      target=self.client_address[0] if self.client_address else "",
+                      command="POST /api/panel/change-password",
+                      detail="账号=%s" % self._panel_user())
+        self._diag_done = True
         # 改密成功后不换发新 token：所有已登录页面（包括当前页）都应立即
         # 退出，浏览器清掉旧 Cookie 后由前端跳到登录页，用新密码重新登录。
         body = _P.json.dumps({"ok": True, "relogin": True}).encode("utf-8")
@@ -1706,7 +1870,21 @@ def cmd_serve(args):
     server.tls_context = _P._panel_tls_context()
     _P.log("面板服务已启动，端口 %s（tls=%s）"
         % (args.port, "on" if server.tls_context else "off"))
-    server.serve_forever()
+    d = _diag()
+    d.event("面板服务启动", "成功", component="panel",
+            target="port=%s" % args.port,
+            command="panel.py serve --port %s" % args.port,
+            detail="pid=%s uid=%s package_mode=%s tls=%s 日志=%s"
+            % (os.getpid(), os.getuid(),
+               os.environ.get("FNOS_TV_PACKAGE_MODE") == "1",
+               "on" if server.tls_context else "off", d.diag_path()))
+    try:
+        server.serve_forever()
+    except Exception as exc:                       # noqa: BLE001
+        d.event("面板服务异常退出", "失败", component="panel",
+                target="port=%s" % args.port, command="serve_forever",
+                error=repr(exc))
+        raise
 
 
 LOCAL_API_PREFIX = "/api/ai/"

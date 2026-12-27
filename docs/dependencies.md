@@ -1,5 +1,8 @@
 # 运行时依赖台账
 
+> 界面字号契约（`app/lib/fntv_contracts/typography.py`）属于随包 Python 契约，不是外部依赖；
+> 各原生应用、启动器、音量 OSD、网页和注入脚本统一引用它，说明见 README「界面字号契约」。
+
 > 机器可读版在 `app/lib/fntv_contracts/deps.py`，两处必须同步改；运行时自检在
 > `app/server/panel_deps.py`。当前基线：**2.7.172**，实测于 momo / laomi
 > （fnOS x86_64，包用户 `run-as=package`，2026-12-22）。
@@ -127,7 +130,7 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
 | 文件清单 | `app/vendor/VENDOR_MANIFEST.json` | 本次随包文件路径、类型、来源（宿主路径或 `deb:<sha256>:<成员>`）、sha256；带 `baseline_sha256`、`manifest_sha256`、宿主指纹 |
 | SBOM | `app/vendor/SBOM.cdx.json` | CycloneDX 1.5，逐组件列出 purl、版本、SPDX 许可证表达式、源码链接、许可证文本路径与组件文件聚合摘要 |
 | 第三方声明 | `THIRD_PARTY_NOTICES.md`（根目录，包内 `app/THIRD_PARTY_NOTICES.md`） | 逐项列组件、版本、许可证、源码/上游、许可证原文位置；明确 MIT 仅覆盖项目原创源码 |
-| 许可证全文 | `app/vendor-licenses/` | `debian/<包名>.txt`（各 Debian 包 `debian/copyright` 原文）、`common/`（Debian `/usr/share/common-licenses`）、`custom/`（cage MIT） |
+| 许可证全文 | `app/vendor-licenses/` | `debian/<包名>.txt`（各 Debian 包 `debian/copyright` 原文）、`common/`（Debian `/usr/share/common-licenses`）、`custom/`（cage、VA 显示入口垫片 MIT） |
 | 统一依赖锁 | `deps.lock.json` | 绑定 vendor 基线、语音资源许可、开发依赖 wheel 哈希、构建工具版本（fnpack 1.3.3 / Python 3.11 / OpenSSL 3.x Ed25519）；`tools/deps_lock.py verify` 强校验，输出无时间戳 |
 | 开发依赖锁 | `requirements-dev.lock` | 固定 pytest / PyQt6 / requests 及其传递依赖版本与 Linux x86_64 CPython 3.11 wheel sha256；CI 以 `--require-hashes --only-binary=:all:` 安装 |
 | 发布级 SBOM | `<fpk>.cdx.json` + `<fpk>.files.json` | 构建产物旁生成：完整组件（vendor + voice-assets）与全量文件清单摘要，绑定最终 FPK 哈希与 `deps.lock.json`；详见 `docs/supply-chain.md` |
@@ -147,10 +150,16 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
   固定到 Debian 包文件 `/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.30`（libstdc++6，
   `GPL-3.0-or-later WITH GCC-exception-3.1`）与 `/usr/lib/x86_64-linux-gnu/libzmq.so.5.2.4`
   （libzmq5，`LGPL-3.0-or-later WITH LicenseRef-ZMQ-exception`），不再指向 trim。
-- **libva**：系统 `libva2` 2.17 与目标机 iHD 驱动入口点不匹配，受控保留 fnOS
-  `trim 1.2.1202` 的 2.25.0 副本（`/usr/trim/lib/mediasrv/lib/libva.so.2.2500.0` 等），
-  作为独立组件 `libva` 在基线与声明中明确标注二进制来源、上游 `intel/libva` 与 MIT/Expat
-  许可证原文（`app/vendor-licenses/debian/libva.txt`，取自 Debian `libva2` copyright）。
+- **GPU 栈（libgbm / libdrm / libva）**：不随包构建机版本。`prepare_vendor.py`
+  的 `HOST_GPU_LIBS` 将这些库排除，GL/GBM/DRM 由目标机 fnOS 的 Mesa 提供；
+  VAAPI 的 `libva.so.2` / `libva-drm.so.2` / `dri/*_drv_video.so` 由
+  `vaapi_gpu.py` 运行时从目标机 `/usr/trim/lib/mediasrv/lib` 动态组装到
+  `runtime/va-stack/`，并在子进程通过 `vaInitialize` 实测后启用。mpv 所需的
+  `libva-x11.so.2` / `libva-wayland.so.2` 是仓内自建垫片
+  （`tools/vendor-prebuilt/va_shim.c`，`tools/build_va_shim.sh` 构建，MIT），
+  只调用 `libva-drm` 的 `vaGetDisplayDRM`，不依赖 libva 内部 ABI；换设备、
+  换 CPU/GPU、升级 fnOS 后都使用目标机成套栈，不再固定 2.25。许可证原文见
+  `app/vendor-licenses/custom/fnos-tv-va-shim-LICENSE.txt`。
 - **cage**：仓内 `tools/cage-src/cage-0.1.4/` 修改版源码（MIT，增加息屏控制 socket）由
   `tools/build_cage.sh` 构建，许可证原文 `app/vendor-licenses/custom/fnos-tv-cage-LICENSE.txt`。
 

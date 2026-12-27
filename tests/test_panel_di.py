@@ -123,7 +123,6 @@ class FakeInstaller:
 class FakeNas:
     def __init__(self):
         self.applied = []
-        self.synced = 0
         self.media_logins = []
         self.helper_logins = []
 
@@ -136,9 +135,6 @@ class FakeNas:
     def apply_credentials(self, conf):
         self.applied.append(dict(conf))
         return True
-
-    def sync_media_credentials(self):
-        self.synced += 1
 
     def login_media(self, server, username, password):
         self.media_logins.append((server, username, password))
@@ -208,11 +204,9 @@ def test_task_manager_and_installer_are_explicit_adapters():
 def test_nas_client_uses_injected_credentials_and_login_fns():
     config = FakeConfig({"nas_user": "alice", "nas_pass": "secret"})
     applied = []
-    synced = []
     nas = PanelNasClient(
         config,
         apply_album_creds=lambda conf: (applied.append(dict(conf)) or True),
-        sync_media_config=lambda: synced.append(True),
         login_media=lambda server, user, pwd: ("tok", server),
         login_media_via_helper=lambda server, user, pwd: {"ok": True},
     )
@@ -220,8 +214,7 @@ def test_nas_client_uses_injected_credentials_and_login_fns():
     assert nas.has_credentials() is True
     assert nas.apply_credentials({"nas_user": "alice"}) is True
     assert applied == [{"nas_user": "alice"}]
-    nas.sync_media_credentials()
-    assert synced == [True]
+    assert not hasattr(nas, "sync_media_credentials")
     assert nas.login_media("http://nas", "alice", "secret") == ("tok", "http://nas")
     assert nas.login_media_via_helper("http://nas", "alice", "secret") == {"ok": True}
 
@@ -310,7 +303,7 @@ def test_system_routes_use_injected_tasks_installer_and_nas(monkeypatch):
                          "autostart": "1"})
     assert captured[-1][0] == 200
     assert fake_services.nas.applied[-1]["nas_user"] == "alice"
-    assert fake_services.nas.synced == 1
+    assert not hasattr(fake_services.nas, "synced")
     assert fake_config.values["nas_user"] == "alice"
 
 
@@ -380,7 +373,7 @@ def test_auth_methods_no_longer_touch_panel_globals():
     tv_mod = panel._PARTS["panel_routes_tv"]
     tv_src = inspect.getsource(tv_mod.TVRoutesMixin._get_tv_apps)
     assert "_P.read_conf" not in tv_src
-    assert "self.services.nas.has_credentials()" in tv_src
+    assert "self.services.nas.has_credentials()" not in tv_src
 
     status_src = inspect.getsource(panel.collect_status)
     assert '"install": services.installer.state()' in status_src

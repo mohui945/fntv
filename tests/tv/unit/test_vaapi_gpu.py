@@ -1,4 +1,4 @@
-"""解码 GPU 选择：显示器接在哪张卡，就用哪张卡解码。"""
+"""解码 GPU 选择：显示器接在哪张卡，就用那张卡解码。"""
 import importlib.util
 from pathlib import Path
 
@@ -39,22 +39,44 @@ def _setup(tmp_path, monkeypatch, *, amd_connected=("HDMI-A-1",), intel_connecte
     if amd_card:
         _mkcard(drm, "card0", "renderD128", "0000:02:00.0", "0x1002", "radeon", amd_connected)
     _mkcard(drm, "card1", "renderD129", "0000:00:02.0", "0x8086", "i915", intel_connected)
-    ihd = tmp_path / "iHD_drv_video.so"
-    ihd.write_text("")
+    # 目标机自己的成套 VAAPI 栈（模拟 mediasrv 与系统目录）
+    medlib = tmp_path / "mediasrv" / "lib"
+    meddri = medlib / "dri"
+    meddri.mkdir(parents=True)
+    for n in ("libva.so.2", "libva-drm.so.2"):
+        (medlib / n).write_bytes(b"fake")
+    for n in ("iHD_drv_video.so", "i965_drv_video.so", "radeonsi_drv_video.so"):
+        (meddri / n).write_bytes(b"fake")
+    syslib = tmp_path / "sys" / "lib"
+    sysdri = syslib / "dri"
+    sysdri.mkdir(parents=True)
+    for n in ("libva.so.2", "libva-drm.so.2"):
+        (syslib / n).write_bytes(b"fake")
+    for n in ("iHD_drv_video.so", "radeonsi_drv_video.so"):
+        (sysdri / n).write_bytes(b"fake")
     mod = _load()
     monkeypatch.setattr(mod, "DRM_ROOT", str(drm))
-    monkeypatch.setattr(mod, "IHD_DRIVER", str(ihd))
+    monkeypatch.setattr(mod, "MEDIASRV_LIB", str(medlib))
+    monkeypatch.setattr(mod, "MEDIASRV_DRI", str(meddri))
+    monkeypatch.setattr(mod, "SYSTEM_LIB", str(syslib))
+    monkeypatch.setattr(mod, "SYSTEM_DRI", str(sysdri))
+    monkeypatch.setenv("FNOS_TV_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/vendor/lib:/usr/lib/x86_64-linux-gnu")
+    # 单测不起真实 vaInitialize 子进程，只验证候选/环境组装逻辑
+    monkeypatch.setattr(mod, "_probe_va_stack", lambda *a, **k: True)
     monkeypatch.setattr(mod.os, "access", lambda path, mode: True)
     return mod
 
 
 def test_uses_amd_display_gpu_direct(tmp_path, monkeypatch):
-    """显示器接 AMD → 解码设备必须是 AMD 的 renderD128，不能偷换 Intel。"""
+    """显示器接 AMD → 用 AMD 自己的 render node 和 radeonsi 零拷贝栈。"""
     mod = _setup(tmp_path, monkeypatch)
     cfg = mod.select_decoder()
-    assert cfg["hwdec"] == "auto-safe"
+    assert cfg["hwdec"] == "vaapi"
     assert cfg["device"] == "/dev/dri/renderD128"
-    assert cfg["env"] == {}
+    assert cfg["env"]["LIBVA_DRIVER_NAME"] == "radeonsi"
+    assert cfg["env"]["FNOS_TV_VA_DRM_NODE"] == "/dev/dri/renderD128"
+    assert cfg["env"]["LIBVA_DRIVERS_PATH"].endswith("/mediasrv-mediasrv-radeonsi/dri")
     assert "HDMI-A-1" in cfg["label"]
 
 
@@ -66,18 +88,51 @@ def test_intel_display_never_borrows_amd(tmp_path, monkeypatch):
     mod = _setup(tmp_path, monkeypatch, amd_connected=(), intel_connected=("HDMI-A-1",))
     cfg = mod.select_decoder()
     assert cfg["device"] == "/dev/dri/renderD129"
-    assert cfg["hwdec"] == "vaapi-copy", "Intel 零拷贝在 X11 下会段错误"
-    assert "Intel VAAPI 硬解 copy" in cfg["label"]
+    assert cfg["hwdec"] == "vaapi"
+    assert cfg["env"]["LIBVA_DRIVER_NAME"] == "iHD"
+    assert "Intel VAAPI 硬解" in cfg["label"]
 
 
-def test_intel_only_uses_copy_decoder(tmp_path, monkeypatch):
-    """Intel 单卡也走 vaapi-copy：iHD 零拷贝在 X11 下会段错误。"""
+def test_intel_only_uses_zero_copy_decoder(tmp_path, monkeypatch):
+    """Intel 单卡走 vaapi 零拷贝；libva/驱动由目标机运行时私有目录组装。"""
     mod = _setup(tmp_path, monkeypatch, amd_card=False,
                  intel_connected=("HDMI-A-1",))
     cfg = mod.select_decoder()
     assert cfg["device"] == "/dev/dri/renderD129"
-    assert cfg["env"] == {"LIBVA_DRIVER_NAME": "iHD"}
-    assert cfg["hwdec"] == "vaapi-copy"
+    assert cfg["hwdec"] == "vaapi"
+    env = cfg["env"]
+    assert env["LIBVA_DRIVER_NAME"] == "iHD"
+    assert env["FNOS_TV_VA_DRM_NODE"] == "/dev/dri/renderD129"
+    # 运行时私有目录必须排在包内/系统 LD_LIBRARY_PATH 前面
+    assert env["LD_LIBRARY_PATH"].startswith(
+        str(tmp_path / "runtime" / "va-stack") + "/mediasrv-mediasrv-iHD/lib:")
+    assert "/vendor/lib" in env["LD_LIBRARY_PATH"]
+    assert env["LIBVA_DRIVERS_PATH"].endswith("/mediasrv-mediasrv-iHD/dri")
+    assert mod._va_lib_candidates()[0][0] == "mediasrv"
+
+
+def test_falls_back_to_i965_when_ihd_probe_fails(tmp_path, monkeypatch):
+    """老 CPU 上 iHD 初始化失败时，自动改试同套驱动里的 i965。"""
+    mod = _setup(tmp_path, monkeypatch, amd_card=False,
+                 intel_connected=("HDMI-A-1",))
+    mod._STACK_CACHE.clear()
+    monkeypatch.setattr(mod, "_probe_va_stack",
+                        lambda libdir, dridir, driver, node: driver == "i965")
+    cfg = mod.select_decoder()
+    assert cfg["hwdec"] == "vaapi"
+    assert cfg["env"]["LIBVA_DRIVER_NAME"] == "i965"
+
+
+def test_probe_failure_never_forces_vaapi(tmp_path, monkeypatch):
+    """目标机没有可用 VAAPI 栈时不能硬塞 --hwdec=vaapi 造成崩溃/假硬解。"""
+    mod = _setup(tmp_path, monkeypatch, amd_card=False,
+                 intel_connected=("HDMI-A-1",))
+    mod._STACK_CACHE.clear()
+    monkeypatch.setattr(mod, "_probe_va_stack", lambda *a, **k: False)
+    cfg = mod.select_decoder()
+    assert cfg["hwdec"] == "auto-safe"
+    assert cfg["device"] == "/dev/dri/renderD129"
+    assert "VAAPI 不可用" in cfg["label"]
 
 
 def test_display_env_pins_prime_to_display_gpu(tmp_path, monkeypatch):
@@ -90,3 +145,13 @@ def test_falls_back_to_boot_vga_when_no_monitor(tmp_path, monkeypatch):
     mod = _setup(tmp_path, monkeypatch, amd_connected=(), intel_connected=())
     cfg = mod.select_decoder()
     assert cfg["device"] == "/dev/dri/renderD128"   # card0 是 boot_vga
+    assert cfg["software"] is False
+
+
+def test_missing_display_gpu_marks_software_render(tmp_path, monkeypatch):
+    """虚拟机无真实显示 GPU（bochs/无 render 节点）→ 标记软件渲染。"""
+    mod = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "display_gpu", lambda: {})
+    cfg = mod.select_decoder()
+    assert cfg["software"] is True
+    assert cfg["device"] == ""

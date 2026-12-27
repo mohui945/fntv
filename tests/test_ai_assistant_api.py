@@ -52,6 +52,7 @@ def test_blank_key_keeps_old_one(tmp_path):
 
 def test_status_keeps_old_contract(tmp_path):
     _cfg(tmp_path)
+    ai_bridge.save_config({"api_mode": "custom"})
     st = ai_bridge.status()
     assert st["available"] is False and st["configured"] is False
     assert "接口地址" in st["error"]
@@ -79,6 +80,7 @@ def test_endpoint_normalisation():
 
 def test_unconfigured_ask_is_human_readable(tmp_path):
     _cfg(tmp_path)
+    ai_bridge.save_config({"api_mode": "custom"})
     ok, text, meta = ai_bridge.ask("你好")
     assert ok is False and meta == {}
     assert "接口地址" in text and "Traceback" not in text

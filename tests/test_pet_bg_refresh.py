@@ -12,7 +12,7 @@ import sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtGui import QImage, QColor          # noqa: E402
-from PyQt6.QtWidgets import QApplication, QWidget  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QToolButton, QWidget  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "app", "server")
@@ -106,3 +106,41 @@ def test_bg_looks_empty_accepts_real_background():
     img = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
     img.fill(QColor(38, 62, 78))
     assert RIG.RigPetLayer._bg_looks_empty(img) is False
+
+def test_sink_below_tiles_raises_qpushbutton_tile():
+    """普通应用磁贴（QToolButton）必须压到宠物上面，否则焦点高亮被旧底盘盖住。"""
+    page = _page()
+    pet = RIG.RigPetLayer(None, page)
+    pet.setGeometry(0, 0, 200, 200)
+    pet.show()
+    tile = QToolButton(page)
+    tile.setGeometry(0, 0, 120, 120)
+    tile.show()
+    pet._sink_below_tiles()
+    order = [w for w in page.children() if isinstance(w, QWidget)]
+    assert order.index(tile) > order.index(pet)
+
+
+def test_grab_bg_does_not_bake_tiles():
+    """底盘只应包含壁纸，不能烤进上层磁贴的像素（否则焦点高亮会残影/半块）。"""
+    from PyQt6.QtGui import QPixmap
+    page = _page()
+    page._bg = QPixmap(400, 225)
+    page._bg.fill(QColor(20, 40, 60))
+    page._bg_cache = None
+    page._bg_cache_size = None
+    pet = RIG.RigPetLayer(None, page)
+    pet._stage = 64
+    pet._size_px = 32
+    pet.setFixedSize(64, 64)
+    pet.setGeometry(0, 0, 64, 64)
+    pet.show()
+    tile = QWidget(page)
+    tile.setGeometry(0, 0, 64, 64)
+    tile.setStyleSheet("background: rgb(255, 0, 0);")
+    tile.show()
+    pet._grab_bg()
+    img = pet._bg
+    assert img is not None
+    c = img.pixelColor(img.width() // 2, img.height() // 2)
+    assert c.red() < 100 and c.green() < 100 and c.blue() < 120

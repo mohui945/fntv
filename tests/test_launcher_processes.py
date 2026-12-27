@@ -121,3 +121,169 @@ def test_launcher_deploy_and_uninstall_lists_include_modules():
         assert const in ship
         assert filename in display
     assert "getattr(_P, attr_name)" in display
+
+
+def testmpv_idle_active_queries_music_ipc_socket(tmp_path):
+    """语音点歌看门狗依赖的 mpv idle 查询必须真实可用（2.7.218 拆分时漏搬过）。"""
+    import json
+    import socket
+    import threading
+
+    pid = 990001
+    path = "/tmp/fn-music-tv-mpv-%d.sock" % pid
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(2)
+
+    def serve(answer):
+        def run():
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall((json.dumps({"request_id": 1, "error": "success",
+                                          "data": answer}) + "\n").encode())
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t
+
+    try:
+        t = serve(False)
+        assert P.mpv_idle_active(pid) is False
+        t.join(1)
+        t = serve(True)
+        assert P.mpv_idle_active(pid) is True
+        t.join(1)
+        assert P.mpv_idle_active(0) is None
+        assert P.mpv_idle_active(pid + 1) is None
+    finally:
+        srv.close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def test_launcher_imports_mpv_idle_helper():
+    path = os.path.join(SERVER, "fnos-tv-launcher.py")
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "fnos_tv_launcher_processes":
+            imported.update(a.name for a in node.names)
+    assert "mpv_idle_active" in imported
+
+
+def _serve_mpv_props(path, values):
+    """测试用假 mpv JSON IPC：按请求回 get_property，缺失属性回 error。"""
+    import json
+    import socket
+    import threading
+
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+
+    def run():
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            buf = b""
+            while True:
+                try:
+                    chunk = conn.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    try:
+                        req = json.loads(line.decode("utf-8", "replace"))
+                    except ValueError:
+                        continue
+                    rid = req.get("request_id")
+                    cmd = req.get("command") or []
+                    name = cmd[1] if len(cmd) > 1 else ""
+                    if name in values:
+                        msg = {"request_id": rid, "error": "success",
+                               "data": values[name]}
+                    else:
+                        msg = {"request_id": rid, "error": "property unavailable"}
+                    try:
+                        conn.sendall((json.dumps(msg) + "\n").encode())
+                    except OSError:
+                        return
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return srv, t
+
+
+def test_mpv_playing_sock_uses_real_mpv_runtime_state():
+    path = "/tmp/fnos-tv-test-mpv-%d.sock" % os.getpid()
+    base = {"idle-active": False, "pause": False, "eof-reached": False,
+            "core-idle": False}
+    cases = [
+        (base, True),                                    # 真正在解码播放
+        ({**base, "idle-active": True}, False),          # 打开应用但空载
+        ({**base, "pause": True}, False),                # 暂停
+        ({**base, "eof-reached": True}, False),          # 播完
+        ({**base, "core-idle": True}, False),            # 卡在缓冲/核心空闲
+        ({"idle-active": False}, None),                  # 关键属性缺失→未知
+    ]
+    for values, want in cases:
+        srv, t = _serve_mpv_props(path, values)
+        try:
+            assert P.mpv_playing_sock(path, timeout=0.8) is want
+            t.join(1)
+        finally:
+            srv.close()
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    assert P.mpv_playing_sock("/tmp/no-such-mpv.sock") is None
+
+
+def test_native_proc_playing_follows_descendant_mpv_ipc(monkeypatch):
+    """原生应用只看进程树里的 mpv 真实状态，不把应用进程活着当在播。"""
+    seen = []
+    monkeypatch.setattr(P, "pid_alive", lambda pid: int(pid) == 100)
+    monkeypatch.setattr(P, "_proc_children_map",
+                        lambda: {100: [101], 101: [102], 102: []})
+    cmds = {
+        101: "/bin/sh /usr/local/bin/fnos-tv-media-run",
+        102: "/usr/bin/mpv --idle=yes --input-ipc-server=/tmp/native.sock --wid=12",
+    }
+    monkeypatch.setattr(P, "_proc_cmdline", lambda pid: cmds.get(int(pid), ""))
+
+    def fake_state(sock):
+        seen.append(sock)
+        return fake_state.answer
+
+    monkeypatch.setattr(P, "mpv_playing_sock", fake_state)
+    fake_state.answer = False
+    assert P.native_proc_playing(100) is False
+    assert seen == ["/tmp/native.sock"]
+    seen.clear()
+    fake_state.answer = True
+    assert P.native_proc_playing(100) is True
+    seen.clear()
+    fake_state.answer = None
+    assert P.native_proc_playing(100) is None
+    seen.clear()
+    assert P.native_proc_playing(101) is False       # 子进程不是 mpv → 没在播
+    assert P.native_proc_playing(999) is False       # 应用已经不在了
+    assert P.native_proc_playing(0) is False
+    assert seen == []

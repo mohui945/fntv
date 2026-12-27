@@ -6,6 +6,6 @@
 不再写入宿主 /usr/lib/fntv/python/。
 """
 
-from . import api, apps, deps, nav, paths, ports, state   # noqa: F401
+from . import api, apps, deps, nav, paths, ports, state, typography   # noqa: F401
 
-__all__ = ["api", "apps", "deps", "nav", "paths", "ports", "state"]
+__all__ = ["api", "apps", "deps", "nav", "paths", "ports", "state", "typography"]

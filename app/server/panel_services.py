@@ -11,6 +11,9 @@ lambda），因此既有测试对 `panel.<name>` 的 monkeypatch 仍然生效；
 """
 from __future__ import annotations
 
+import json
+import secrets
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, MutableMapping, Protocol, Tuple, runtime_checkable
 
@@ -115,9 +118,6 @@ class NasClient(Protocol):
         ...
 
     def apply_credentials(self, conf: Dict[str, str]) -> bool:
-        ...
-
-    def sync_media_credentials(self) -> None:
         ...
 
     def login_media(self, server: str, username: str,
@@ -330,12 +330,10 @@ class PanelNasClient:
 
     def __init__(self, config: ConfigStore, *,
                  apply_album_creds: Callable[[Dict[str, str]], bool],
-                 sync_media_config: Callable[[], None],
                  login_media: Callable[[str, str, str], Tuple[str, str]],
                  login_media_via_helper: Callable[[str, str, str], Dict[str, Any]]):
         self._config = config
         self._apply_album_creds = apply_album_creds
-        self._sync_media_config = sync_media_config
         self._login_media = login_media
         self._login_media_via_helper = login_media_via_helper
 
@@ -351,9 +349,6 @@ class PanelNasClient:
         if not str(conf.get("nas_user") or "").strip():
             return True
         return bool(self._apply_album_creds(conf))
-
-    def sync_media_credentials(self) -> None:
-        self._sync_media_config()
 
     def login_media(self, server: str, username: str,
                     password: str) -> Tuple[str, str]:
@@ -371,3 +366,58 @@ class PanelServices:
     tasks: TaskManager
     installer: Installer
     nas: NasClient
+
+# ---- 手机遥控局域网配对窗口（4 位配对码） ----
+# 纯函数 + 注入写文件回调，供面板组合根薄封装；不直接访问面板全局或 _P。
+
+def read_remote_pair(path):
+    """读配对窗口文件（新版 JSON，兼容旧版纯到期时间戳）。返回 (until, code)。"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = (fh.read() or "").strip()
+    except OSError:
+        return 0.0, ""
+    if not raw:
+        return 0.0, ""
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        try:
+            return float(raw), ""
+        except ValueError:
+            return 0.0, ""
+    if isinstance(obj, dict):
+        try:
+            until = float(obj.get("until") or 0)
+        except (TypeError, ValueError):
+            until = 0.0
+        code = str(obj.get("code") or "").strip()
+        return until, code if len(code) == 4 and code.isdigit() else ""
+    try:
+        return float(obj), ""
+    except (TypeError, ValueError):
+        return 0.0, ""
+
+
+def remote_pair_left(path):
+    return max(0, int(read_remote_pair(path)[0] - time.time()))
+
+
+def remote_pair_code(path):
+    until, code = read_remote_pair(path)
+    return code if until > time.time() else ""
+
+
+def open_remote_pair(path, seconds, write_file, log=None):
+    """打开配对窗口并生成 4 位配对码，返回 (剩余秒数, 配对码)。"""
+    try:
+        seconds = max(30, min(3600, int(seconds)))
+    except (TypeError, ValueError):
+        seconds = 120
+    code = "%04d" % secrets.randbelow(10000)
+    until = time.time() + seconds
+    write_file(path, json.dumps({"until": int(until), "code": code}),
+               mode=0o644, log=log)
+    if log:
+        log("手机遥控配对窗口已打开：%d 秒" % seconds)
+    return seconds, code

@@ -24,7 +24,7 @@ from ui.widgets import Focusable, draw_icon, draw_text
 # ---------------------------------------------------------------- 设计稿尺寸（1920x1080）
 MARGIN_X = 96
 TITLE_Y = 88
-TITLE_F = 46
+TITLE_F = T.role("heading")
 
 PILL_TOP = 87
 PILL_H = 84
@@ -854,7 +854,7 @@ class AccountPage(Page):
         current = self.ctx.config.server or ""
         self.entry.open(
             "添加服务器", current, False,
-            "输入影视服务器地址，例如 192.168.1.20:8005", self._apply_server,
+            "填 IP，自动补全", self._apply_server,
             max_len=160)
 
     def _apply_server(self, raw: str):

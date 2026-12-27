@@ -36,11 +36,33 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import vendor_lock as VL  # noqa: E402
 
+# 宿主 GPU 栈：必须由目标机 fnOS 提供，不能从构建机 /usr/lib 随包带走。
+# 这些库和内核/显卡/Mesa/驱动版本强绑定；每台机器的 fnOS 版本或 CPU/GPU
+# 不同，随包构建机版本就会在目标机缺后端或与驱动 ABI 对不上：
+# - libgbm：Mesa 25+ 固定加载 /usr/lib/x86_64-linux-gnu/gbm/dri_gbm.so，
+#   新装 fnOS 的 Mesa 22.3.6 没有该文件，导致 EGL/glamor 失败回退 llvmpipe；
+# - libdrm*：GPU 用户态接口，跟宿主 libdrm 与内核走；
+# - libva*：libva 必须与目标机 fnOS mediasrv 的 libva/libva-drm/驱动同代，
+#   由运行时 vaapi_gpu 动态组装（X11/Wayland 入口用无内部 ABI 依赖的垫片）。
+# 构建机版本只允许进入 CPU/ABI 稳定的通用库，GPU 栈一律留给宿主。
+HOST_GPU_LIBS = {
+    "libgbm.so.1",
+    "libdrm.so.2", "libdrm_amdgpu.so.1", "libdrm_intel.so.1",
+    "libdrm_radeon.so.1", "libdrm_nouveau.so.2",
+    "libva.so.2", "libva-drm.so.2", "libva-x11.so.2", "libva-wayland.so.2",
+}
 SKIP_LIBS = {
     "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
     "libresolv.so.2", "libutil.so.1", "libnsl.so.1", "libanl.so.1",
     "ld-linux-x86-64.so.2", "linux-vdso.so.1",
-}
+} | HOST_GPU_LIBS
+
+
+def _is_host_gpu_lib(name):
+    """匹配宿主 GPU 栈 soname（含 libdrm_*.so / libva-*.so 变体）。"""
+    return (name in HOST_GPU_LIBS
+            or name.startswith(("libdrm.so.", "libdrm_"))
+            or name.startswith(("libva.so.", "libva-")))
 # 走宿主普通路径收集的可执行文件（ffmpeg/ffprobe 与 Xwayland 单独从锁定 deb 提取）
 BINARIES = [
     "cage", "mpv", "xdotool", "xrandr", "xset",
@@ -479,6 +501,8 @@ class LibCollector:
                     src = tgt
                     break
             base = os.path.basename(src)
+            if _is_host_gpu_lib(name) or _is_host_gpu_lib(base):
+                continue
             if base in SKIP_LIBS or name in SKIP_LIBS:
                 continue
             real = os.path.realpath(src)
@@ -489,7 +513,7 @@ class LibCollector:
                 self.prov.record_copy(dst_real, real)
                 self.seen_real.add(real_base)
             for link_name in (base, name):
-                if not link_name or link_name in SKIP_LIBS:
+                if not link_name or _is_host_gpu_lib(link_name) or link_name in SKIP_LIBS:
                     continue
                 link_name = os.path.basename(link_name)
                 if link_name == real_base or link_name in self.seen_names:
@@ -503,25 +527,32 @@ class LibCollector:
                 except OSError:
                     pass
 
-    def pin(self, src, component):
+    def pin(self, src, component, link_name=None):
         """强制某个 soname 指向指定实文件（覆盖先扫到的旧版本）。
 
-        典型场景：mpv 链系统 libva.so.2（2.17），ffmpeg 经 RUNPATH 链飞牛
-        mediasrv 的 libva.so.2（2.25），两者 soname 相同、实文件版本不同。
-        目标机系统驱动 iHD 导出 __vaDriverInit_1_20，旧 libva 1.17 只找
-        1_17 及以下入口点，必然报 “no function __vaDriverInit_1_0”，硬解
-        不可用；必须让 vendor 里的 soname 统一指向 mediasrv 那份新 libva。
+        现在只用于两个自建 VA 显示入口垫片（libva-x11 / libva-wayland）：
+        真实 libva/libva-drm 已由运行时按目标机 fnOS 动态组装，不再把
+        构建机版本固定进包内；这里把垫片安装到 vendor/lib 供 mpv 链接。
         """
         if not src or not os.path.exists(src):
             return False
         real = os.path.realpath(src)
         real_base = os.path.basename(real)
         dst_real = os.path.join(self.libdir, real_base)
+        link_name = link_name or os.path.basename(src)
+        if real_base == link_name:
+            if os.path.lexists(dst_real) and os.path.islink(dst_real):
+                os.unlink(dst_real)
+            if real_base not in self.seen_real:
+                _copy_file(real, dst_real)
+                self.prov.record_copy(dst_real, src, explicit_component=component)
+                self.seen_real.add(real_base)
+            self.seen_names.add(link_name)
+            return True
         if real_base not in self.seen_real:
             _copy_file(real, dst_real)
             self.prov.record_copy(dst_real, src, explicit_component=component)
             self.seen_real.add(real_base)
-        link_name = os.path.basename(src)
         link_path = os.path.join(self.libdir, link_name)
         try:
             if os.path.lexists(link_path):
@@ -684,14 +715,20 @@ def prepare(dest, unlocked=False):
             prov.record_tree(src, dst)
             break
 
-    # libva：系统与飞牛 mediasrv 各带一份同名 soname，必须优先 mediasrv 的
-    # 2.25（与系统/mediasrv 的 iHD/i965 驱动入口点 1_20/1_25 配套）。
-    # 该副本来自 fnOS trim 包，属于受控覆盖组件 libva（见基线说明）。
-    mediasrv_lib = "/usr/trim/lib/mediasrv/lib"
-    for name in ("libva.so.2", "libva-drm.so.2"):
-        src = os.path.join(mediasrv_lib, name)
-        if os.path.exists(src) and collector.pin(src, "libva"):
-            log("固定 %s -> %s" % (name, os.path.basename(os.path.realpath(src))))
+    # VAAPI 显示入口垫片：只提供 vaGetDisplay/vaGetDisplayWl，内部通过
+    # libva-drm 的 vaGetDisplayDRM 在所选 render node 上创建 VADisplay。
+    # 不链任何 libva 内部 ABI，因此目标机升级 fnOS / 换 libva 版本后仍可
+    # 使用本机 mediasrv 同代的 libva + 驱动；真实 libva/libva-drm 在运行时
+    # 由 vaapi_gpu 建私有符号链接目录注入，不再固定打包某一台构建机的 2.25。
+    prebuilt_dir = os.path.join(REPO, "tools", "vendor-prebuilt")
+    for name in ("libva-x11.so.2", "libva-wayland.so.2"):
+        src = os.path.join(prebuilt_dir, name)
+        if not os.path.isfile(src):
+            raise RuntimeError("缺少 VAAPI 显示垫片：%s（运行 tools/build_va_shim.sh）" % src)
+        if collector.pin(src, "fnos-tv-va-shim", link_name=name):
+            log("固定 %s -> 自建 VA 显示垫片" % name)
+        else:
+            raise RuntimeError("固定 VAAPI 显示垫片失败：%s" % src)
 
     manifest = prov.finalize()
     total = sum(os.path.getsize(os.path.join(dp, f))

@@ -1,4 +1,4 @@
-"""AI 思考强度：默认低档、请求体带上、上游不认时自动摘掉。"""
+"""AI 思考强度：默认关闭、请求体带上、上游不认时自动摘掉。"""
 import io
 import json
 import os
@@ -44,15 +44,15 @@ def confdir(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_default_is_low(confdir):
-    """老配置里没有 reasoning 这行时，默认就是 low。"""
-    assert ai_bridge.load_config()["reasoning"] == "low"
-    assert ai_bridge.think_level() == "low"
+def test_default_is_off(confdir):
+    """老配置里没有 reasoning 这行时，默认关闭思考。"""
+    assert ai_bridge.load_config()["reasoning"] == "off"
+    assert ai_bridge.think_level() == "off"
 
 
-def test_bad_value_falls_back_to_low(confdir):
+def test_bad_value_falls_back_to_off(confdir):
     (confdir / "ai.conf").write_text("reasoning=超级高\n", encoding="utf-8")
-    assert ai_bridge.think_level() == "low"
+    assert ai_bridge.think_level() == "off"
     (confdir / "ai.conf").write_text("reasoning=HIGH\n", encoding="utf-8")
     assert ai_bridge.think_level() == "high"
 
@@ -62,22 +62,25 @@ def test_thinking_fields():
     assert ai_bridge._thinking_fields("medium") == {"reasoning_effort": "medium"}
     assert ai_bridge._thinking_fields("high") == {"reasoning_effort": "high"}
     assert ai_bridge._thinking_fields("off") == {"thinking": {"type": "disabled"}}
+    assert ai_bridge._thinking_fields("off", gateway=True) == {
+        "reasoning": {"enabled": False}}
     assert ai_bridge._thinking_fields("auto") == {}
-    assert ai_bridge._thinking_fields("乱写") == {"reasoning_effort": "low"}
+    assert ai_bridge._thinking_fields("乱写") == {"thinking": {"type": "disabled"}}
 
 
 def test_save_roundtrip_and_validate(confdir):
     ai_bridge.save_config({"reasoning": "high"})
     assert ai_bridge.load_config()["reasoning"] == "high"
     ai_bridge.save_config({"reasoning": "胡来"})
-    assert ai_bridge.load_config()["reasoning"] == "low"
+    assert ai_bridge.load_config()["reasoning"] == "off"
 
 
 def test_status_exposes_reasoning(confdir):
-    assert ai_bridge.status()["reasoning"] == "low"
+    assert ai_bridge.status()["reasoning"] == "off"
 
 
 def test_ask_sends_low_effort(confdir, monkeypatch):
+    ai_bridge.save_config({"reasoning": "low"})
     bodies = []
 
     def fake_urlopen(req, timeout=None, context=None):
@@ -114,6 +117,7 @@ def test_ask_off_sends_thinking_disabled(confdir, monkeypatch):
 
 def test_ask_drops_think_arg_when_upstream_rejects_it(confdir, monkeypatch):
     """老网关把 reasoning_effort 当未知字段整单退回时，要能摘掉重发。"""
+    ai_bridge.save_config({"reasoning": "low"})
     calls = []
 
     def fake_urlopen(req, timeout=None, context=None):

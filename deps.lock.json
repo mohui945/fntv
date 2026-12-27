@@ -140,8 +140,8 @@
   "schema": 1,
   "vendor": {
     "baseline_path": "tools/vendor_baseline.json",
-    "baseline_sha256": "19247dd7e9a27cf7c1d6c9edea032f8d306dfdcfa23587884efcc27ce9ba8550",
-    "components_count": 325,
+    "baseline_sha256": "809c74231fc39a1c535370ecfa67cf8d4884191d047ae1bbe8e836fb3da82c57",
+    "components_count": 319,
     "deb_blobs": {
       "ffmpeg": {
         "arch": "amd64",
@@ -162,8 +162,8 @@
         "version": "2:22.1.9-1"
       }
     },
-    "files_count": 1466,
-    "files_digest": "50dade3f7e28829cdada588ffd09dc1b7cbe693a33187c003249aaadc0130ea5",
+    "files_count": 1454,
+    "files_digest": "3ac98855c279ee6e32bbbaa7af9fbeb6a276ee9252da733bd0caafefcef251ef",
     "host": {
       "arch": "amd64",
       "codename": "bookworm",
@@ -172,15 +172,15 @@
       "python": "3.11",
       "release": "12"
     },
-    "license_files_count": 342,
-    "license_files_digest": "1a74f8db0c1472b797ed746ed841954e45cc253667a25863c22260084656e72e",
-    "lock_version": 2,
+    "license_files_count": 336,
+    "license_files_digest": "20bbe8b2162547dfcc13af132d58e311b6e9fe457f7e9133537552c8027e5e5d",
+    "lock_version": 5,
     "notices": {
       "path": "THIRD_PARTY_NOTICES.md",
-      "sha256": "3553946f80489be31bce3a5974f55a7e3ff683024352bd2e8e2f63fb65e1412e"
+      "sha256": "cc923ee69e35d4cdd4b8353bae639b07f5ba0bb61fab3bc9835b37d7a92321ca"
     }
   },
-  "version": "2.7.220",
+  "version": "2.7.270",
   "voice_assets": {
     "components": [
       {

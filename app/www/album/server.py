@@ -19,6 +19,7 @@ for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
             sys.path.insert(0, _cand)
         break
 from fntv_contracts import api as C_API, paths as C_PATHS, ports as C_PORTS
+from fntv_contracts import typography as C_TYPO
 
 
 import json
@@ -371,7 +372,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             traceback.print_exc()
         if ok:
-            # 浏览器里也要有会话，否则桌面内的 NAS 页面（影视/音乐）还是未登录
+            # 同步写回浏览器 cookie，避免后续刷新读到旧会话
             try:
                 if cdp_cookies is not None and read_cookies:
                     ck = read_cookies()
@@ -604,6 +605,9 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, path):
         if path in ("", "/"):
             path = "/index.html"
+        if path == "/css/typography.css":
+            return self._send(200, C_TYPO.css_variables().encode("utf-8"),
+                              "text/css; charset=utf-8", {"Cache-Control": "no-cache"})
         safe = posixpath.normpath(path).lstrip("/")
         if safe.startswith(".."):
             return self._json(403, {"ok": False, "error": "forbidden"})
@@ -672,7 +676,7 @@ def _ensure_static_readable():
 
 
 def ensure_server_session(force=False):
-    """没有会话（或 force=True 时会话已失效）时用面板账号密码服务端直接登录。
+    """没有会话（或 force=True 时会话已失效）时用相册保存的账号密码服务端直接登录。
 
     这是「零登录页」的关键：不再依赖浏览器登录页和 Chromium 落盘，
     后端自己拿到 ost（登录返回的 token 就是 ost cookie）。
@@ -704,22 +708,13 @@ def ensure_server_session(force=False):
 
 
 def start_cookie_injector():
-    """开机把会话 cookie 注入回 Chromium（影视/音乐/相册共用）。
+    """开机把相册自己的 NAS 会话 cookie 注入回 Chromium。
 
-    为什么放在相册后端而不是启动器：注入要走 DevTools 协议，而 Chromium 的
-    调试端口在开机后十几秒才就绪，Qt 主线程里重试容易和界面/加载抢资源
-    （实测启动器里一直读不到端口，同一个调用在普通 Python 进程里秒成）。
-    后端是独立进程，用普通线程重试最稳。
-
-    注入两拨：
-      1. NAS 会话 ost（从缓存文件，或者现场用账号密码登录）
-      2. 影视/音乐的 app token（Trim-MC-token / music-token，纯 HTTP 现取）
+    只注入相册自己的 ost/osrt，不代取影视TV、音乐TV 或第三方应用的 token。
     """
     def _loop():
         import time as _t
         host = _nas_host()
-        got_session = False
-        got_apps = False
         for _ in range(45):                      # 最多 90 秒
             try:
                 if cdp_cookies is None:
@@ -727,57 +722,32 @@ def start_cookie_injector():
                 if not cdp_cookies.available():
                     _t.sleep(2)
                     continue
-
-                if not got_session:
-                    cur = cdp_cookies.read_cookies(host) if host else ""
-                    if cur and ("ost=" in cur or "osrt=" in cur):
-                        got_session = True
-                    else:
-                        cached = ""
-                        try:
-                            with open(COOKIE_CACHE_FILE, encoding="utf-8") as fh:
-                                cached = fh.read().strip()
-                        except OSError:
-                            cached = ""
-                        if not cached and fnos_login and host:
-                            creds = load_creds()
-                            if creds:
-                                cached = fnos_login(
-                                    detect_nas_url(), creds.get("username", ""),
-                                    creds.get("password", ""))
-                                if cached:
-                                    try:
-                                        _save_cookie_cache(cached)
-                                    except Exception:
-                                        pass
-                        if cached:
-                            n = cdp_cookies.write_cookies(host, cached)
-                            if n:
-                                print("[album] NAS 会话 cookie 注入完成（%d 个）" % n,
-                                      flush=True)
-                                got_session = True
-
-                if not got_apps and fnos_login is not None and host:
+                cur = cdp_cookies.read_cookies(host) if host else ""
+                if cur and ("ost=" in cur or "osrt=" in cur):
+                    return
+                cached = ""
+                try:
+                    with open(COOKIE_CACHE_FILE, encoding="utf-8") as fh:
+                        cached = fh.read().strip()
+                except OSError:
+                    cached = ""
+                if not cached and fnos_login and host:
                     creds = load_creds()
                     if creds:
-                        try:
-                            from fnos_login import app_cookies as _app_cookies
-                            cs = _app_cookies(detect_nas_url(),
-                                              creds.get("username", ""),
-                                              creds.get("password", ""))
-                        except Exception:
-                            cs = {}
-                        if cs:
-                            header = "; ".join("%s=%s" % (k, v) for k, v in cs.items())
-                            n = cdp_cookies.write_cookies(host, header)
-                            if n:
-                                print("[album] 影视/音乐 token 注入完成（%d 个）" % n,
-                                      flush=True)
-                                got_apps = True
-                        else:
-                            got_apps = True          # 拿不到就别死循环
-                if got_session and got_apps:
-                    return
+                        cached = fnos_login(
+                            detect_nas_url(), creds.get("username", ""),
+                            creds.get("password", ""))
+                        if cached:
+                            try:
+                                _save_cookie_cache(cached)
+                            except Exception:
+                                pass
+                if cached:
+                    n = cdp_cookies.write_cookies(host, cached)
+                    if n:
+                        print("[album] 相册会话 cookie 注入完成（%d 个）" % n,
+                              flush=True)
+                        return
             except Exception:
                 pass
             _t.sleep(2)

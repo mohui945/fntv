@@ -32,16 +32,11 @@ def test_every_mpv_entry_uses_present_helper():
         assert '"--x11-present=no", "--opengl-swapinterval=0",' not in src, rel
 
 
-def test_soft_decode_falls_back_to_intel_hw():
-    """AMD 没有 HEVC 解码器时必须切回 Intel 硬解，而不是留在软解。
-
-    1.9.80 删掉这段后，影视TV 的 HEVC 片源 hwdec-current=no，用户看到的
-    就是「所有视频都软解 / PPT」。真机 2026-11-24 实测：切前 no，切后
-    vaapi-copy。
-    """
+def test_soft_decode_does_not_cross_card_borrow_intel():
+    """产品规则：显示器 GPU 解不了就落软解，不再跨卡切 Intel 回拷。"""
     media = _read("app/native/media-tv/player/mpv.py")
     assert "def switch_to_intel_copy" in media
-    assert "vaapi-copy" in media or "intel_decoder" in media
+    assert "return False" in media
     player = _read("app/native/media-tv/ui/pages/player.py")
     assert "switch_to_intel_copy()" in player
     assert "_intel_tried" in player

@@ -1,12 +1,68 @@
 #!/bin/bash
-# 卸载后（包用户）：应用中心会自己清理应用目录与数据；这里只处理运行目录。
+# 卸载后（包用户）：清理本应用自己的配置、缓存、日志与运行目录。
+# 保留同一包用户下其他应用的目录：红果短剧 TV 的观看进度/收藏/搜索历史
+# 存放在 ~/.config/fn-hongguo-tv 与 ~/.local/share/fn-hongguo-tv。
 set -u
-case "${wizard_action:-keep}" in
-    purge|remove|clean)
-        # 仅删本应用私有运行目录（TRIM_PKGVAR 下）；绝不触碰系统 /usr、/etc、/var/lib
-        if [ -n "${TRIM_PKGVAR:-}" ] && [ -d "${TRIM_PKGVAR}/runtime" ]; then
-            rm -rf "${TRIM_PKGVAR}/runtime"
-        fi
-        ;;
-esac
+
+APP_USER="fnos-desktop"
+PKGVAR="${FNTV_UNINSTALL_VAR:-${TRIM_PKGVAR:-/vol1/@appdata/${APP_USER}}}"
+APPHOME="${FNTV_UNINSTALL_HOME:-/vol1/@apphome/${APP_USER}}"
+PKGCONF="${FNTV_UNINSTALL_CONF:-${TRIM_PKGETC:-/vol1/@appconf/${APP_USER}}}"
+if [ ! -d "$PKGCONF" ] && [ -d "/var/apps/fnos-desktop/etc" ]; then
+    PKGCONF="/var/apps/fnos-desktop/etc"
+fi
+if [ -L "$PKGCONF" ] || [ -d "$PKGCONF" ]; then
+    PKGCONF="$(readlink -f "$PKGCONF" 2>/dev/null || echo "$PKGCONF")"
+fi
+
+# 1) 应用私有运行目录：runtime/日志/配置/插件与面板配置全部清掉（保留顶层空目录，
+#    顶层目录父级由系统 root 管理，包用户无法 rmdir）。
+if [ -d "$PKGVAR" ]; then
+    find "$PKGVAR" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+fi
+
+# 1b) 应用配置目录：/var/apps/fnos-desktop/etc 实际指向 /vol1/@appconf/fnos-desktop，
+#     里面保存面板口令、直播源、影视/音乐TV 账号等；必须随卸载清空，否则旧配置
+#     会跨卸载重装保留下来。同样保留顶层空壳（父目录由系统 root 管理）。
+if [ -d "$PKGCONF" ]; then
+    find "$PKGCONF" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+fi
+
+# 2) 应用家目录：只保留红果短剧 TV 的配置与数据，其余全部删除。
+if [ -d "$APPHOME" ]; then
+    find "$APPHOME" -mindepth 1 -maxdepth 1 \
+        ! -name '.config' ! -name '.local' \
+        -exec rm -rf -- {} + 2>/dev/null || true
+    if [ -d "$APPHOME/.config" ]; then
+        find "$APPHOME/.config" -mindepth 1 -maxdepth 1 \
+            ! -name 'fn-hongguo-tv' \
+            -exec rm -rf -- {} + 2>/dev/null || true
+    fi
+    if [ -d "$APPHOME/.local" ]; then
+        find "$APPHOME/.local" -mindepth 1 -maxdepth 1 \
+            ! -name 'share' \
+            -exec rm -rf -- {} + 2>/dev/null || true
+    fi
+    if [ -d "$APPHOME/.local/share" ]; then
+        find "$APPHOME/.local/share" -mindepth 1 -maxdepth 1 \
+            ! -name 'fn-hongguo-tv' \
+            -exec rm -rf -- {} + 2>/dev/null || true
+    fi
+    # 空的壳目录能删就删；父目录由系统管理，删不掉则留空目录。
+    rmdir "$APPHOME/.local/share" "$APPHOME/.local" \
+          "$APPHOME/.config" "$APPHOME" 2>/dev/null || true
+fi
+
+# 3) 临时运行目录与遗留 socket/日志（不含旧版安装在 /tmp 的测试 fpk）。
+rm -rf /tmp/runtime-fnos-desktop 2>/dev/null || true
+rm -f /tmp/fnos-tv-cookies /tmp/fnos-tv-nas-url /tmp/fnos-tv-remote.out \
+      /tmp/fnos-tv-asr-*.log /tmp/fnos-tv-asr-*.sock /tmp/fnos-tv-wake.log \
+      /tmp/fnos-tv-wake.out /tmp/fnos-tv-asr.out /tmp/fnos-tv-ctl-* \
+      /tmp/fnos-tv-voice-* 2>/dev/null || true
+
+# 4) 旧版可能建过的系统级镜像目录：包用户通常无权限，能删则删。
+if [ -d /usr/local/share/fnos-tv ] && [ -w /usr/local/share ]; then
+    rm -rf /usr/local/share/fnos-tv 2>/dev/null || true
+fi
+
 exit 0

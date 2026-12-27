@@ -5,10 +5,12 @@
 仅依赖标准库，便于独立测试与复用。
 """
 
+import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import time
 
@@ -274,6 +276,166 @@ def _mpv_window_id(cmd):
     """`mpv --wid=123` 里的窗口 id；不是嵌在窗口里的 mpv 返回 0。"""
     m = re.search(r"--wid=(\d+)", cmd or "")
     return int(m.group(1)) if m else 0
+
+
+def mpv_ipc_props(sock_path, names, timeout=0.8):
+    """一次连接向 mpv JSON IPC 查询多个属性；失败返回 {}。"""
+    path = str(sock_path or "")
+    if not path or not os.path.exists(path):
+        return {}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    out = {}
+    try:
+        s.connect(path)
+        for i, name in enumerate(names, 1):
+            s.sendall((json.dumps({"command": ["get_property", name],
+                                   "request_id": i}) + "\n").encode())
+        want = set(range(1, len(names) + 1))
+        buf = b""
+        deadline = time.monotonic() + timeout
+        while want:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            s.settimeout(min(0.25, left))
+            try:
+                chunk = s.recv(4096)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    msg = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                rid = msg.get("request_id") if isinstance(msg, dict) else None
+                if rid in want:
+                    want.discard(rid)
+                    if msg.get("error") in (None, "success"):
+                        out[names[rid - 1]] = msg.get("data")
+        return out
+    except OSError:
+        return {}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def mpv_playing_sock(sock_path, timeout=0.8):
+    """mpv 此刻是否真的在播放媒体；问不到返回 None（不据此关屏）。
+
+    「进程还在」≠「正在播」：空闲(没载入文件)、暂停、播完、核心卡在缓冲
+    都不是在播。这些状态只能问 mpv 自己运行的属性，不能看播放器对象/应用
+    进程是否活着。
+    """
+    vals = mpv_ipc_props(sock_path, ("idle-active", "pause", "eof-reached",
+                                     "core-idle"), timeout=timeout)
+    if "idle-active" not in vals or "pause" not in vals:
+        return None
+    if vals.get("idle-active") or vals.get("pause"):
+        return False
+    if vals.get("eof-reached") or vals.get("core-idle"):
+        return False
+    return True
+
+
+def _mpv_ipc_arg(cmd):
+    for tok in str(cmd or "").split():
+        if tok.startswith("--input-ipc-server="):
+            return tok.split("=", 1)[1]
+    return ""
+
+
+def native_proc_playing(pid):
+    """当前原生应用是否真的在播放音视频：True / False / None（问不到）。
+
+    沿进程树找该应用起的 mpv，按命令行里的 --input-ipc-server 找到真正的
+    播放进程再问状态。音乐TV、影视TV、直播、红果TV 以及后续新增的原生应用
+    都走同一条判据，不写死某家 socket 名，也不把「应用进程还活着」当成在播。
+    """
+    try:
+        root = int(pid or 0)
+    except (TypeError, ValueError):
+        root = 0
+    if root <= 0 or not pid_alive(root):
+        return False
+    kids = _proc_children_map()
+    failed = False
+    for p in tree_pids(root, kids):
+        if p == root:
+            continue
+        cmd = _proc_cmdline(p)
+        if not cmd:
+            continue
+        exe = os.path.basename(cmd.split()[0])
+        if exe not in ("mpv", "mpv.bin") and not exe.startswith("mpv-"):
+            continue
+        sock = _mpv_ipc_arg(cmd)
+        if not sock:
+            continue
+        state = mpv_playing_sock(sock)
+        if state is True:
+            return True
+        if state is None:
+            failed = True
+    return None if failed else False
+
+
+def mpv_idle_active(pid):
+    """问音乐TV 的 mpv IPC：现在是不是 idle。
+
+    返回 True=没有文件在播（idle），False=正在播，None=问不到。
+    音乐TV 把 IPC 开在 /tmp/fn-music-tv-mpv-<应用pid>.sock，所以这里只要
+    应用自己的 pid。2.7.218 启动器拆分时这个函数被误删，导致语音点歌 20 秒
+    看门狗一触发就 NameError 把整个桌面拉崩，这里按原实现补回显式模块。
+    """
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid <= 0:
+        return None
+    path = "/tmp/fn-music-tv-mpv-%d.sock" % pid
+    if not os.path.exists(path):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect(path)
+        s.sendall(json.dumps({"command": ["get_property", "idle-active"],
+                              "request_id": 1}).encode() + b"\n")
+        buf = b""
+        while len(buf) < 8192:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            if b"\n" in buf:
+                break
+        for line in buf.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and "data" in obj:
+                return bool(obj.get("data"))
+        return None
+    except OSError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
 
 
 def orphan_mpv_pids():

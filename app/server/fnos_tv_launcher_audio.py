@@ -472,22 +472,28 @@ def ensure_audio_profiles(verbose=False):
 
 
 def _parse_sinks(text):
-    """解析 pactl list sinks，返回 {名称: {port, ports:[(port,type,prio,avail)], mute, volume, index}}。"""
+    """解析 pactl list sinks，返回 {名称: {port, ports, mute, volume, index, driver, props}}。"""
     sinks = {}
     cur = None
     in_ports = False
+    in_props = False
     for line in text.splitlines():
         raw = line.rstrip("\n")
         stripped = raw.strip()
         if stripped.startswith("Sink #"):
             cur = {"index": stripped.split("#", 1)[1].strip(),
-                   "port": "", "ports": [], "mute": False, "volume": 0}
+                   "port": "", "ports": [], "mute": False, "volume": 0,
+                   "driver": "", "props": {}}
             in_ports = False
+            in_props = False
             continue
         if cur is None:
             continue
         if stripped.startswith("Name:"):
             sinks[stripped.split(":", 1)[1].strip()] = cur
+            continue
+        if stripped.startswith("Driver:"):
+            cur["driver"] = stripped.split(":", 1)[1].strip()
             continue
         if stripped.startswith("Mute:"):
             # 值可能被本地化（中文系统下是 "Mute: 否"），所以按词表认，
@@ -503,8 +509,22 @@ def _parse_sinks(text):
         if stripped.startswith("Active Port:"):
             cur["port"] = stripped.split(":", 1)[1].strip()
             continue
+        if stripped == "Properties:":
+            in_props = True
+            in_ports = False
+            continue
         if stripped == "Ports:":
+            in_props = False
             in_ports = True
+            continue
+        if stripped == "Formats:":
+            in_props = False
+            in_ports = False
+            continue
+        if in_props:
+            if " = " in stripped:
+                key, val = stripped.split(" = ", 1)
+                cur["props"][key.strip()] = val.strip().strip('"')
             continue
         if in_ports and ":" in stripped and "(" in stripped:
             name = stripped.split(":", 1)[0].strip()
@@ -585,25 +605,37 @@ def _recently_playing():
     return ""
 
 
-def _is_junk_sink(name):
-    """机箱蜂鸣器之类的伪输出，以及回声消除自己造出来的那条。
+def _is_junk_sink(name, info=None):
+    """通用虚拟输出判定（不依赖具体机型名称）。
 
-    PulseAudio 会把 chipset 的 pcspkr 也注册成一条 sink（platform-pcspkr），
-    它"永远可用、永远不会静音"，一旦被当成默认输出，声音就进了主板小喇叭，
-    HDMI / 模拟口全都听不到——而这恰恰是"看着一切正常但没声音"的经典现场。
-
-    `…echo-cancel` 那条是 module-echo-cancel 的副产物（给录音当参考信号的），
-    不是给人听的输出。把它选成默认，声音会绕一圈 AEC 再出来，而且下一次
-    巡检又会在「真 sink」和「它」之间来回切 —— 真机（2026-12-10）日志里
-    那串 pcspkr ↔ pcspkr.echo-cancel 的来回切换就是它。
+    优先看 PulseAudio 的通用元数据：device.class 不是 sound（filter/abstract
+    等）、挂在其它 sink 上的 filter/remap（有 device.master_device）、虚拟
+    module 驱动（echo-cancel/null-sink/remap/loopback/virtual）以及非真实声卡
+    的 ALSA 驱动（pcspkr/loopback/dummy）。名字规则只作为缺少属性时的兜底，
+    覆盖蜂鸣器、回声消除、auto_null 等常见虚拟输出。
     """
-    n = name.lower()
-    return ("pcspkr" in n or "snd_pcsp" in n or n.endswith(".beep")
-            or n.endswith(".echo-cancel")
-            # module-always-sink 建的占位输出：没有任何真实声卡时才会出现。
-            # 不能把它当成可用设备，否则「保持默认输出」会锁死在无声的
-            # auto_null 上，真实 HDMI/模拟 sink 永远没机会被选中。
-            or n == "auto_null" or n.startswith("auto_null."))
+    n = (name or "").lower()
+    if ("pcspkr" in n or "snd_pcsp" in n or "snd_aloop" in n
+            or n.endswith(".beep") or n.endswith(".echo-cancel")
+            or n == "auto_null" or n.startswith("auto_null.")):
+        return True
+    if not isinstance(info, dict):
+        return False
+    props = info.get("props") or {}
+    cls = str(props.get("device.class") or "").strip().lower()
+    if cls and cls != "sound":
+        return True
+    if props.get("device.master_device"):
+        return True
+    driver = str(info.get("driver") or "").strip().lower()
+    if any(m in driver for m in ("module-echo-cancel", "module-null-sink",
+                                 "module-remap-sink", "module-loopback",
+                                 "module-virtual")):
+        return True
+    alsa_drv = str(props.get("alsa.driver_name") or "").strip().lower()
+    if alsa_drv in ("snd_pcsp", "snd_aloop", "snd_dummy") or "pcsp" in alsa_drv:
+        return True
+    return False
 
 
 _AUDIO_NULL_RESTART_AT = 0.0
@@ -794,7 +826,7 @@ def ensure_audio(verbose=False):
         sinks = _read_sinks()
         # 蜂鸣器 / auto_null 不是喇叭：留在候选里就会把"保持上次选择"这条
         # 规则锁死在它们身上，真实 HDMI/模拟输出永远没机会被选中。
-        real = {n: i for n, i in sinks.items() if not _is_junk_sink(n)}
+        real = {n: i for n, i in sinks.items() if not _is_junk_sink(n, i)}
         if sinks and not real and _should_restart_for_null_sink():
             print("[tv] 有真实声卡但只有假输出（auto_null/蜂鸣器）：重启 PulseAudio 重新加载声卡配置",
                   flush=True)
@@ -805,7 +837,7 @@ def ensure_audio(verbose=False):
                 except Exception:               # noqa: BLE001
                     pass
                 sinks = _read_sinks()
-                real = {n: i for n, i in sinks.items() if not _is_junk_sink(n)}
+                real = {n: i for n, i in sinks.items() if not _is_junk_sink(n, i)}
         if real:
             sinks = real
         elif sinks:

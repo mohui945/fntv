@@ -1,7 +1,17 @@
-"""视觉令牌与缩放：一切尺寸以 1920x1080 设计稿为准，按实际屏宽缩放。"""
+"""视觉令牌与缩放：1920×1080 设计稿，缩放公式与字号角色来自公共契约。"""
 from __future__ import annotations
 
 import os
+import sys
+
+for _cand in ("/usr/local/bin", "/usr/lib/fntv/python",
+              os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "lib"))):
+    if os.path.isdir(os.path.join(_cand, "fntv_contracts")):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
+        break
+
+from fntv_contracts import typography as C_TYPO
 
 from PyQt6.QtGui import QColor, QFont, QFontDatabase
 
@@ -20,36 +30,21 @@ PROGRESS_TRACK = QColor(255, 255, 255, 55)
 PROGRESS_FILL = QColor("#f2f3f5")
 SHADOW = QColor(0, 0, 0, 160)
 
-BASE_W = 1920.0
-BASE_H = 1080.0
+BASE_W = float(C_TYPO.BASE_WIDTH)
+BASE_H = float(C_TYPO.BASE_HEIGHT)
 
 _scale = 1.0
-# 4K 上一律按屏高算（2160/1080 = 2.0），画布正好 3840×2160 铺满整屏。
-# 以前封顶 1.5，画布只有 2880 宽，播放页就缩在屏幕中间：真机量出来内容
-# 只占宽 67%、高 57%（2026-12-11 截图），四周一圈黑，用户的原话是
-# 「为什么这个比例不对」。而且横向 ×1.5、纵向用满 2160，横纵比都不一样。
-# 想再省密度用 FN_MUSIC_TV_MAX_SCALE 覆盖即可。
-MAX_SCALE = 2.0
 
 _screen_w = int(BASE_W)
 _screen_h = int(BASE_H)
 
 
 def set_screen(width: int, height: int):
-    """按屏高计算缩放系数（1080 -> 1.0，2160 -> 2.0，画布刚好铺满）。
-
-    按屏宽算的老问题：4K 屏宽 3840 会得到 2.0 但被 1.5 的封顶拦住，画布只剩
-    2880，横纵缩放比还不一致（横 1.5、纵 2.0）。按屏高算，16:9 的屏不管是
-    1080p、4K 还是 8K，画布宽高都正好等于屏幕，不再有黑边。
-    """
+    """按公共字号契约的屏高公式计算缩放（1080p=1.0，4K=2.0）。"""
     global _scale, _screen_w, _screen_h
-    try:
-        cap = float(os.environ.get("FN_MUSIC_TV_MAX_SCALE", "") or MAX_SCALE)
-    except ValueError:
-        cap = MAX_SCALE
     _screen_w = int(width or BASE_W)
     _screen_h = int(height or BASE_H)
-    _scale = max(0.6, min(max(1.0, cap), (height or BASE_H) / BASE_H))
+    _scale = C_TYPO.scale_for_height(_screen_h)
     return _scale
 
 
@@ -61,11 +56,7 @@ def screen_size():
     return _screen_w, _screen_h
 
 
-# 4K 上缩放封顶 1.5，设计稿只铺到 2880，剩下的 960 必须由使用者决定怎么办。
-# 一律「把画布水平居中、两侧留黑」是唯一能同时保住构图与信息密度的做法：封面还
-# 是占画布宽 1/3、文字列还在中线、进度条两端还是对齐设计边距，只是两侧多了黑边。
-# 竖直方向不缩：设计稿的纵向锚点本来就是「距底多少」「垂直居中」，按真实屏高算
-# 才对齐得上（4320 更是如此），所以 canvas_h 就是屏高、origin_y 恒为 0。
+# 画布按统一缩放居中；16:9 屏幕下与整屏宽高一致，非 16:9 时两侧留黑。
 def canvas_w() -> int:
     return int(round(BASE_W * _scale))
 
@@ -83,8 +74,19 @@ def origin_y() -> int:
 
 
 def S(v: float) -> int:
-    """设计稿 px -> 实际 px（整数）。"""
-    return int(round(v * _scale))
+    """设计稿 px -> 实际 px（整数），统一走公共契约。"""
+    return C_TYPO.px(v, _scale, 0)
+
+
+def role(name: str) -> int:
+    """返回公共契约中角色在 1080p 设计稿下的字号。"""
+    return C_TYPO.role_size(name)
+
+
+def F_role(name: str, weight: int = QFont.Weight.Normal,
+           letter_spacing: float = 0.0) -> QFont:
+    """按标题/正文等统一角色取字体。"""
+    return F(C_TYPO.role_size(name), weight, letter_spacing)
 
 
 def raw(v: float) -> float:

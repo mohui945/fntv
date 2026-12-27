@@ -57,6 +57,15 @@ VIDEO_PKGS = {
 }
 # Intel 老平台（Gen8 以前）走 i965，iHD 不支持；留着做兜底提示。
 INTEL_LEGACY_PKG = "i965-va-driver"
+# 只有这些厂商的 GPU 才可能提供 VAAPI。虚拟机 bochs/qxl/virtio 等没有
+# VAAPI 驱动，继续拿 card0 去试只会让 libva 扫到 i965 并误报「驱动不兼容」。
+VAAPI_VENDORS = ("intel", "amd", "nvidia")
+VIRTUAL_GPU_LABELS = {
+    "bochs-drm": "虚拟机显卡（bochs）",
+    "qxl": "虚拟机显卡（qxl）",
+    "virtio_gpu": "虚拟机显卡（virtio-gpu）",
+    "vmwgfx": "虚拟机显卡（vmwgfx）",
+}
 
 # 音频侧没有「可替换的驱动文件」这回事：snd_hda_intel / snd_usb_audio 都是内核
 # 内置模块，apt 碰不到它们。能装、也会被系统升级动到的只有用户态的 UCM 配置和
@@ -108,13 +117,18 @@ VAR_DIR = _default_var_dir()
 _CACHE = {"ts": 0.0, "data": None}
 
 
-def configure(var_dir=None, log=None):
-    """面板在 import 之后调用一次，把数据目录与日志函数注进来。"""
-    global VAR_DIR, _log
+_VA_ENV_PROVIDER = None
+
+
+def configure(var_dir=None, log=None, va_env=None):
+    """面板在 import 之后调用一次，把数据目录、日志与 VAAPI 环境注进来。"""
+    global VAR_DIR, _log, _VA_ENV_PROVIDER
     if var_dir:
         VAR_DIR = var_dir
     if log is not None:
         _log = log
+    if va_env is not None:
+        _VA_ENV_PROVIDER = va_env
 
 
 # ------------------------------------------------------------------ 小工具
@@ -356,13 +370,17 @@ def _drm_gpus():
                     break
         except OSError:
             pass
+        driver = os.path.basename(os.path.realpath(os.path.join(dev_path, "driver")))
+        label = _gpu_short_name(names.get(pci_key, ""), kind)
+        if not kind and driver in VIRTUAL_GPU_LABELS:
+            label = VIRTUAL_GPU_LABELS[driver]
         gpus.append({
             "card": card,
             "pci": pci,
             "vendor": kind or "unknown",
-            "name": names.get(pci_key, "") or (card + " 显示控制器"),
-            "label": _gpu_short_name(names.get(pci_key, ""), kind),
-            "driver": os.path.basename(os.path.realpath(os.path.join(dev_path, "driver"))),
+            "name": names.get(pci_key, "") or label or (card + " 显示控制器"),
+            "label": label,
+            "driver": driver,
             "boot_vga": _read_text(os.path.join(dev_path, "boot_vga")) == "1",
             "connectors": connectors,
             "connected": connected,
@@ -419,8 +437,9 @@ def _va_open(node):
     """在当前进程里走一遍 libva 打开驱动的完整流程。
 
     必须是 libva-drm 的 vaGetDisplayDRM：`vainfo` 不能用来判断这件事——它自己
-    带 RUNPATH 指向 /usr/trim/lib/mediasrv/lib，链的是飞牛那份 libva 2.25，
-    测出来永远是「正常」，而播放器链的是系统 libva 1.17。判据必须和播放器一致。
+    带 RUNPATH 指向 /usr/trim/lib/mediasrv/lib，测出来会脱离播放器实际环境。
+    播放器现在由 vaapi_gpu 运行时组装目标机 mediasrv 的 libva + 驱动；
+    video_probe() 会把同一套 env 传给本探测子进程，判据保持和播放器一致。
     """
     try:
         va = ctypes.CDLL("libva.so.2", mode=ctypes.RTLD_GLOBAL)
@@ -464,26 +483,46 @@ def _va_open(node):
 
 
 def _va_candidate_nodes():
-    """探测顺序：接显示器的卡 → 其他卡 → 老式静态兜底。"""
+    """探测顺序：接显示器的卡 → 其他支持的 GPU；只试 VAAPI 厂商的节点。
+
+    以前会无条件把静态 RENDER_NODES 里的 card0/card1 兜进去，虚拟机
+    bochs 显卡没有 renderD 节点时，libva 就会拿 card0 试 i965 并报
+    「驱动与系统 libva 不兼容」，把「纯软件显卡」误诊成驱动坏了。
+    现在只对 intel/amd/nvidia 的 DRM 卡取 renderD（老内核可退回 cardN）；
+    sysfs 完全读不到显卡列表时才保留静态兜底。
+    """
     gpus = _drm_gpus()
     active = _active_gpu(gpus)
+    ordered = []
+    if active:
+        ordered.append(active)
+    ordered.extend(g for g in gpus if g is not active)
     nodes = []
-    if active.get("render"):
-        nodes.append(active["render"])
-    for g in gpus:
-        r = g.get("render")
-        if r and r not in nodes:
-            nodes.append(r)
-    for n in RENDER_NODES:
-        if n not in nodes and os.path.exists(n):
-            nodes.append(n)
-    try:
-        for n in sorted(x for x in os.listdir(DRM_ROOT) if re.fullmatch(r"renderD[0-9]+", x)):
-            p = "/dev/dri/" + n
-            if p not in nodes:
-                nodes.append(p)
-    except OSError:
-        pass
+    for g in ordered:
+        if g.get("vendor") not in VAAPI_VENDORS:
+            continue
+        render = g.get("render") or ""
+        if render:
+            if render not in nodes:
+                nodes.append(render)
+            continue
+        if g.get("card"):
+            cand = "/dev/dri/" + str(g["card"])
+            if cand not in nodes and os.path.exists(cand):
+                nodes.append(cand)
+    if not gpus:
+        # sysfs 不可读（测试/极老内核）时按老逻辑探测现有节点
+        for n in RENDER_NODES:
+            if n not in nodes and os.path.exists(n):
+                nodes.append(n)
+        try:
+            for n in sorted(x for x in os.listdir(DRM_ROOT)
+                            if re.fullmatch(r"renderD[0-9]+", x)):
+                p = "/dev/dri/" + n
+                if p not in nodes:
+                    nodes.append(p)
+        except OSError:
+            pass
     return nodes
 
 
@@ -515,11 +554,18 @@ def _probe_va_child():
     """
     out = {"ok": False, "rc": None, "va": "", "vendor": "", "driver": "",
            "error": "", "log": "", "render": "", "entrypoints": {},
-           "node": "", "tried": []}
+           "node": "", "tried": [], "software_only": False}
 
     nodes = _va_candidate_nodes()
     if not nodes:
-        out["error"] = "系统里没有 /dev/dri/renderD* 或 /dev/dri/card*，无法硬件解码"
+        gpus = _drm_gpus()
+        active = _active_gpu(gpus)
+        if active and active.get("vendor") not in VAAPI_VENDORS:
+            out["software_only"] = True
+            out["error"] = ("当前显示设备是%s，不支持 VAAPI 硬件解码，"
+                            "将使用软件解码" % (active.get("label") or "未知显卡"))
+        else:
+            out["error"] = "系统里没有可用的 DRM 渲染设备，无法硬件解码"
         return out
 
     first_failure = None
@@ -641,10 +687,19 @@ def video_probe():
     res = {"ok": False, "reason": "", "render": "", "va": "", "vendor": "",
            "driver": "", "entrypoints": [], "pkgs": {}, "tampered": {},
            "vendor_kind": "", "pkg": "", "missing_pkgs": [], "log": "",
-           "key_lines": [], "gpus": [], "active_gpu": {}, "working_gpu": {}}
+           "key_lines": [], "gpus": [], "active_gpu": {}, "working_gpu": {},
+           "software_only": False}
 
     cmd = [sys.executable or "python3", os.path.abspath(__file__), "probe-va"]
-    rc, raw = _run(cmd, timeout=60)
+    # 与播放器使用同一套目标机 VAAPI 栈：环境由面板通过 configure(va_env=...)
+    # 显式注入（旧模块不再新增对 vaapi_gpu 的导入边），缺省沿用当前环境。
+    probe_env = dict(os.environ)
+    if _VA_ENV_PROVIDER is not None:
+        try:
+            probe_env.update(_VA_ENV_PROVIDER() or {})
+        except Exception:
+            pass
+    rc, raw = _run(cmd, timeout=60, env=probe_env)
     child = None
     for line in reversed((raw or "").splitlines()):
         line = line.strip()
@@ -668,6 +723,7 @@ def video_probe():
     res["driver"] = child.get("driver", "")
     res["log"] = child.get("log", "")
     res["sub_error"] = child.get("error", "")
+    res["software_only"] = bool(child.get("software_only"))
     # 无论最后走哪条解释分支，libva 的报错原文都带上——面板要展示它。
     res["key_lines"] = _libva_key_lines(res["log"])
 
@@ -731,6 +787,8 @@ def video_probe():
             brief or "未知显卡", drv, res["va"] or "?")
     elif res["reason"]:
         pass                                   # 子进程崩溃的原因已经写好了
+    elif res["software_only"]:
+        res["reason"] = res["sub_error"] or "当前显示设备不支持 VAAPI，将使用软件解码"
     elif not res["render"]:
         res["reason"] = res["sub_error"] or "没有可用的 DRM 渲染设备"
     elif res["missing_pkgs"]:

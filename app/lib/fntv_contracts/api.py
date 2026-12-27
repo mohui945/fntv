@@ -16,6 +16,7 @@ P_TV_VOICE = "/api/tv-voice"
 P_LIVE_SOURCE = "/api/live-source"
 P_APP_START = "/api/app-start"
 P_AI_CHAT = "/api/ai/chat"
+P_AI_CLEAR = "/api/ai/clear"
 P_AI_CONFIG = "/api/ai/config"
 P_TTS_CONFIG = "/api/tts/config"
 P_TTS_TEST = "/api/tts/test"
@@ -38,6 +39,7 @@ P_REMOTE_PAIR = "/api/remote/pair"
 P_REMOTE_CMD = "/api/remote/cmd"
 P_REMOTE_PING = "/api/remote/ping"
 P_REMOTE_VOICE = "/api/remote/voice"
+P_REMOTE_DEVICES = "/api/remote/devices"
 P_VOICE_MODELS = "/api/voice-models"
 # 面板「音频输出」手动切换（POST，空 sink = 恢复自动）
 P_AUDIO_SINK = "/api/audio/sink"
@@ -78,6 +80,7 @@ ROUTES = (
     ("GET", P_DISPLAY, "session"),
     ("POST", P_DISPLAY, "session"),
     ("GET", "/api/entry-diag", "session"),
+    ("GET", "/api/diag-log", "session"),
     ("GET", P_HW_DRIVERS, "session"),
     # 2.7.128：驱动卡的「检测并安装 / 回滚」走 POST，此前只登记了 GET，
     # 导致按钮被权限闸拦成 404「接口不存在」。
@@ -98,6 +101,8 @@ ROUTES = (
     ("POST", P_MUSIC_CACHE_CLEAR, "session"),
     ("POST", P_MUSIC_RESTART, "session"),
     ("GET", "/api/remote/ping", "local"),
+    ("GET", P_REMOTE_DEVICES, "session"),
+    ("POST", P_REMOTE_DEVICES, "session"),
     ("POST", P_REMOTE_PAIR, "session"),
     ("POST", P_REMOTE_CMD, "session_or_local"),
     ("POST", P_REMOTE_VOICE, "session_or_local"),
@@ -115,6 +120,7 @@ ROUTES = (
     ("POST", "/api/voice-models/delete", "session"),
     ("POST", "/api/voice-models/download", "session"),
     ("POST", "/api/voice-models/use", "session"),
+    ("POST", "/api/voice-models/keep-warm", "session"),
     ("POST", "/api/voice-models/verify", "session"),
     ("GET", "/api/voice-models/progress", "session"),
     ("GET", P_TTS_STATUS, "session"),
@@ -122,6 +128,7 @@ ROUTES = (
     ("POST", P_TTS_TEST, "session"),
     ("GET", P_AI_CONFIG.replace("/config", "/status"), "session_or_local"),
     ("POST", P_AI_CHAT, "session_or_local"),
+    ("POST", P_AI_CLEAR, "session"),
     ("POST", P_AI_CONFIG, "admin"),
     ("POST", "/api/ai/probe", "admin"),
     ("POST", P_APP_START, "session_or_local"),

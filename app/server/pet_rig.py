@@ -16,7 +16,7 @@ import math
 import os
 import random
 
-from PyQt6.QtCore import QPointF, Qt
+from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QImage
 
 CANVAS = 768                      # rig 声明的画布边长
@@ -75,6 +75,17 @@ class DouyaRig:
                 "pose_layer": dict(w.get("pose_layer") or {}),
                 # 绝对定位（画布坐标左上角）：垫在身下的枕头这类"不属于骨骼"的东西用它
                 "pos": list(w["pos"]) if w.get("pos") else None,
+                # 绕挂点自转：正值=屏幕上的逆时针（Qt 正角是顺时针，画的时候取负）
+                "rot": float(w.get("rot") or 0.0),
+                # 姿态微调：{姿态: 角度}，和 rot 同单位
+                "poses_rot": dict(w.get("poses_rot") or {}),
+                # 旋转中心（图内归一化坐标）：不给就绕"图内与挂点重合的那一点"转；
+                # 绝对定位的挂件没有挂点，默认绕图中心。
+                "pivot": list(w["pivot"]) if w.get("pivot") else None,
+                # 挂件前半段压在头/脖子之上（0~1，按贴图高度取下半段）：
+                # 围巾这类套在脖子上的东西，后半圈在头后面、前半圈要在脖子前面，
+                # 否则头一挡住整圈就没了，只剩露出来的脖子。
+                "front_clip": float(w["front_clip"]) if w.get("front_clip") is not None else None,
             }
         # 姿态表：stand / sit / sleep 各用哪张身体、头要不要画、关节在哪儿。
         # 没写 pose 的旧 rig 一律按 stand 走，老资产不会因此废掉。
@@ -226,7 +237,7 @@ class DouyaRig:
         for w in self._wear_list(wears, "under", pose_id, joints, scale):
             painter.save()
             painter.translate(w["offset"].x() + drift, w["offset"].y())
-            painter.drawImage(0, 0, w["pm"])
+            self._draw_wear(painter, w)
             painter.restore()
 
         # 身体：以脚底为锚纵向缩放 + 极小的侧倾（哪个姿态用哪张图由 poses 决定）
@@ -243,7 +254,7 @@ class DouyaRig:
             painter.save()
             painter.translate(w["offset"].x() - b["offset"].x(),
                               w["offset"].y() - b["offset"].y())
-            painter.drawImage(0, 0, w["pm"])
+            self._draw_wear(painter, w)
             painter.restore()
         painter.restore()
 
@@ -266,7 +277,7 @@ class DouyaRig:
         for w in self._wear_list(wears, "head", pose_id, joints, scale):
             painter.save()
             painter.translate(w["offset"].x(), w["offset"].y())
-            painter.drawImage(0, 0, w["pm"])
+            self._draw_wear(painter, w)
             painter.restore()
         # 表情贴片的坐标是照着立绘画布写的，跟着头一起平移
         painter.save()
@@ -274,6 +285,26 @@ class DouyaRig:
         self._draw_face(painter, pose, face)
         painter.restore()
         painter.restore()
+
+        # 挂件前半段压在头/脖子之上：仍用身体层的变换栈（跟着呼吸一起动），
+        # 只画贴图 front_clip 以下的前半圈。围巾的后半圈已经在头后面画过，
+        # 这里补前半圈，头挡住多少都还能看到环套在脖子上。
+        for w in self._wear_list(wears, "body", pose_id, joints, scale):
+            if w.get("front_clip") is None:
+                continue
+            painter.save()
+            painter.translate(b["offset"].x() + drift, b["offset"].y())
+            painter.translate(0, feet_y - b["offset"].y())
+            painter.scale(1.0, pose["body_scale"])
+            painter.rotate(pose["body_tilt"])
+            painter.translate(0, -(feet_y - b["offset"].y()))
+            painter.translate(w["offset"].x() - b["offset"].x(),
+                              w["offset"].y() - b["offset"].y())
+            pm = w["pm"]
+            cut = float(w["front_clip"]) * pm.height()
+            painter.setClipRect(QRectF(0, cut, pm.width(), pm.height() - cut + 1))
+            self._draw_wear(painter, w)
+            painter.restore()
 
     def _wear_list(self, wears, layer, pose_id, joints, scale=1.0):
         """这一层、这个姿态下该画哪些挂件（顺序按 rig.json 里写的来）。
@@ -296,6 +327,13 @@ class DouyaRig:
             if po:
                 off = QPointF(off.x() + po[0], off.y() + po[1])
             v["offset"] = off
+            v["rel"] = off          # 相对挂点的偏移（下面会被换算成绝对坐标，旋转中心要用它）
+            # 姿态旋转：和 poses_off 一样按姿态覆盖，没写就沿用 rot
+            rot = float(w.get("rot") or 0.0)
+            pr = (w.get("poses_rot") or {}).get(pose_id)
+            if pr is not None:
+                rot = float(pr)
+            v["rot"] = rot
             anchor = w["anchor"]
             if anchor == "pos" or (w.get("pos") and anchor == "abs"):
                 if not w.get("pos"):
@@ -319,6 +357,29 @@ class DouyaRig:
                                       sl.y() * self.canvas * scale + off.y())
             out.append(v)
         return out
+
+    def _draw_wear(self, painter, w):
+        """画一件挂件：绕旋转中心转 rot 度（正值=屏幕逆时针）。"""
+        rot = float(w.get("rot") or 0.0)
+        if abs(rot) < 1e-6:
+            painter.drawImage(0, 0, w["pm"])
+            return
+        pm = w["pm"]
+        pv = w.get("pivot")
+        if pv:
+            cx, cy = float(pv[0]) * pm.width(), float(pv[1]) * pm.height()
+        elif w.get("anchor") == "pos" or (w.get("pos") and w.get("anchor") == "abs"):
+            cx, cy = pm.width() * 0.5, pm.height() * 0.5
+        else:
+            # 图内与挂点重合的那一点：画的时候图左上角放在 anchor+offset，
+            # 所以 anchor 落在图内的 (-offset.x, -offset.y)。
+            # 注意用相对挂点的 rel，不能拿换算后的绝对坐标——那是画布坐标，不是图内坐标。
+            off = w.get("rel") or w["offset"]
+            cx, cy = -off.x(), -off.y()
+        painter.translate(cx, cy)
+        painter.rotate(-rot)
+        painter.translate(-cx, -cy)
+        painter.drawImage(0, 0, pm)
 
     def _draw_face(self, painter, pose, face):
         eyes = face["eyes"].get(pose["eyes"])

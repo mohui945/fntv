@@ -194,6 +194,18 @@ def test_panel_page_script_is_syntactically_valid():
         assert proc.returncode == 0, proc.stderr
 
 
+def test_remote_device_inline_onclick_quotes_are_html_escaped():
+    """2.7.225 的遥控设备管理把 \' 写进 Python 三引号，渲染成 JS 后
+    变成 onclick="saveRdGroup(''+esc(...)+'')"，整段页面脚本直接 SyntaxError。
+    这几个动态参数的内联事件必须用 HTML 实体包住 JS 单引号。"""
+    import panel_static
+
+    page = panel_static.PAGE
+    for name in ("saveRdGroup", "delRdGroup", "saveRdDev", "delRdDev"):
+        assert 'onclick="%s(&#39;' % name in page
+        assert "%s(''+esc(" % name not in page
+
+
 def test_panel_page_has_dedicated_password_change_entry():
     """面板设置页提供需当前密码的独立改密入口，通用保存不再带 panel_pwd。"""
     import panel_static

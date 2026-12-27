@@ -58,3 +58,20 @@ def test_install_callback_initializes_wizard_user_before_logging():
     init = src.index('wizard_user="${wizard_user:-}"')
     use = src.index("沿用 user=")
     assert init < use
+
+
+def test_wizards_are_package_user_only_without_legacy_fields():
+    """应用中心向导不能继续展示已废弃的 root/LightDM/桌面用户名选项。"""
+    for rel in ("wizard/install", "wizard/config"):
+        steps = json.loads(_read(rel))
+        fields = {it.get("field") for step in steps for it in step["items"]
+                  if it.get("field")}
+        assert "wizard_audio" in fields
+        assert "wizard_autostart" in fields
+        for legacy in ("wizard_user", "wizard_root_login", "wizard_stop_deps"):
+            assert legacy not in fields, rel
+    uninstall = json.loads(_read("wizard/uninstall"))
+    fields = {it.get("field") for step in uninstall for it in step["items"]
+              if it.get("field")}
+    assert not fields, "卸载向导无需再让用户选保留/清理，完整卸载应统一清理应用数据"
+    assert "wizard_purge" not in fields

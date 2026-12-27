@@ -36,6 +36,10 @@
     // 端口名单由启动器注入（window.__FNTV_PORTS）；这里不再写端口字面量。
     // 未注入时（单测直接跑这个文件）按空名单处理＝旧行为：不做让路判断。
     var FNTV = window.__FNTV_PORTS || { noInject: [], live: 0 };
+    // 字号角色来自公共契约（启动器注入 window.__FNTV_TYPO）；未注入时用同一组兜底值。
+    var TYPO = (window.__FNTV_TYPO && window.__FNTV_TYPO.roles) ||
+      { caption: 16, label: 18, body: 22, subtitle: 26, title: 30, heading: 40, display: 46 };
+    function tpx(name, fallback) { return ((TYPO[name] || fallback) + "px"); }
     var NOINJECT_HOST = new RegExp(
       "^(127\\.0\\.0\\.1|localhost):(" + (FNTV.noInject || []).join("|") + ")$");
     function hostPort() { return (host.split(":")[1] || ""); }
@@ -132,7 +136,7 @@
       cardW: 380,             // 竖版海报宽（2:3 -> 高 570）
       gapX: 40,               // 卡片横向间距
       gapRow: 64,             // 行间距
-      rowTitleSize: 28,       // 行标题字号
+      rowTitleSize: tpx("title", 30),  // 行标题字号（公共契约）
       focusScale: 1.08,       // 焦点放大
       focusDim: 0.55,         // 非焦点亮度
       accent: "#2b7de9",
@@ -147,7 +151,7 @@
       themeStyle.id = "__fnos_tv_theme";
       themeStyle.textContent = [
         /* ---------- TV_SHELL：安全边距与内容区重排 ---------- */
-        "body { font-size: 20px !important; background: #0d0f12 !important; }",
+        "body { font-size: " + tpx("body", 22) + " !important; background: #0d0f12 !important; }",
         /* 侧栏直接移除，flex 布局自然重排（旧方案 translateX 让内容挤在左侧） */
         "[class*='hidden h-full lg:!block'], [class*='w-\\[260px\\]'] { display: none !important; }",
         /* 内容区占满并加安全边距 */
@@ -159,11 +163,11 @@
         "#gtv-backdrop-fade { position: fixed; inset: 0; z-index: -1; background: linear-gradient(180deg, rgba(13,15,18,0.2) 0%, rgba(13,15,18,0.55) 60%, rgba(13,15,18,0.85) 100%); pointer-events: none; }",
 
         /* ---------- 字号阶梯（3 米观看） ---------- */
-        "[class*='text-[12px]'], [class*='text-\\[12px\\]'] { font-size: 17px !important; }",
-        "[class*='text-[14px]'], [class*='text-\\[14px\\]'] { font-size: 19px !important; }",
-        "[class*='text-[15px]'], [class*='text-\\[15px\\]'] { font-size: 21px !important; }",
-        "[class*='text-[16px]'], [class*='text-\\[16px\\]'] { font-size: 23px !important; }",
-        "[class*='text-[20px]'], [class*='text-\\[20px\\]'] { font-size: 28px !important; }",
+        "[class*='text-[12px]'], [class*='text-\\[12px\\]'] { font-size: " + tpx("caption", 16) + " !important; }",
+        "[class*='text-[14px]'], [class*='text-\\[14px\\]'] { font-size: " + tpx("label", 18) + " !important; }",
+        "[class*='text-[15px]'], [class*='text-\\[15px\\]'] { font-size: " + tpx("body", 22) + " !important; }",
+        "[class*='text-[16px]'], [class*='text-\\[16px\\]'] { font-size: " + tpx("body", 22) + " !important; }",
+        "[class*='text-[20px]'], [class*='text-\\[20px\\]'] { font-size: " + tpx("title", 30) + " !important; }",
 
         /* ---------- TV_CARDS v2：站点自带语义类（真机 CDP 实测） ----------
            .continue-card-root/.continue-poster-box  16:9 继续观看
@@ -183,7 +187,7 @@
         ".library-poster-box { width: 560px !important; height: 315px !important; }",
         ".library-poster-box img { width: 100% !important; height: 100% !important; object-fit: cover !important; border-radius: 12px !important; }",
         /* 标题字号随卡片放大 */
-        ".card-root [class*='text-'], .continue-card-root [class*='text-'], .library-card-root [class*='text-'] { font-size: 22px !important; }",
+        ".card-root [class*='text-'], .continue-card-root [class*='text-'], .library-card-root [class*='text-'] { font-size: " + tpx("body", 22) + " !important; }",
 
         /* ---------- 详情页剧集：限定选择器 5 列横卡网格（不全局匹配 .grid） ---------- */
         "[class*='episode-item'], [class*='episode-card'] { display: block !important; width: 100% !important; }",
@@ -693,9 +697,9 @@
         "position: fixed; bottom: 0; left: 0; right: 0; height: 80px;",
         "background: rgba(0,0,0,0.85); color: #fff; z-index: 9999;",
         "display: flex; flex-direction: column; align-items: center; justify-content: center;",
-        "font-size: 18px; pointer-events: auto; opacity: 1; transition: opacity .3s ease;"
+        "font-size: " + tpx("label", 18) + "; pointer-events: auto; opacity: 1; transition: opacity .3s ease;"
       ].join(";");
-      var btnStyle = "width:48px;height:48px;margin:0 8px;background:rgba(255,255,255,0.15);border:none;border-radius:8px;color:#fff;font-size:24px;cursor:pointer;";
+      var btnStyle = "width:48px;height:48px;margin:0 8px;background:rgba(255,255,255,0.15);border:none;border-radius:8px;color:#fff;font-size:" + tpx("body", 22) + ";cursor:pointer;";
       playerCtrl.querySelectorAll("button.btn").forEach(function (b) { b.style.cssText = btnStyle; });
       playerCtrl.querySelector(".top").style.cssText = "width:100%;display:flex;align-items:center;justify-content:space-between;padding:0 20px;box-sizing:border-box;";
       playerCtrl.querySelector(".bottom").style.cssText = "width:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 20px;box-sizing:border-box;flex-wrap:wrap;";

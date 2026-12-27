@@ -272,21 +272,29 @@ class RigPetLayer(QWidget):
             self._sink_below_tiles()
 
     def _sink_below_tiles(self):
-        """压到磁贴下面，但**不沉到背景下面**。
+        """压到所有首页控件下面，但**不沉到背景下面**。
 
         2.7.65/2.7.66 真机：直接 self.lower() 会一路沉到首页的背景层底下，
         整只豆芽就彻底看不见了（连抓三张都不在画面上）。这里先 raise 回顶层，
-        再把所有磁贴类兄弟重新提上来——顺序就变成 背景 < 宠物 < 磁贴，
-        她走到磁贴后面被实心卡片自然挡住，站在空白处照样看得见。
+        再把首页的直接子控件全部提上来——顺序就变成 背景 < 宠物 < 磁贴/占位，
+        她走到磁贴后面被卡片自然挡住，站在空白处照样看得见。
+
+        以前只按类名提 PluginTile/AppTile/TileButton，普通应用磁贴是
+        QToolButton，没被提到宠物上面：焦点移过去时高亮刚画完就被宠物舞台上
+        的旧底盘盖住，看起来延迟几秒、只亮半块。这里改成按"非宠物子控件"
+        通用处理，不再漏控件类型。
         """
         try:
             self.raise_()
             parent = self.parentWidget()
             if parent is None:
                 return
-            for w in parent.findChildren(QWidget):
-                if type(w).__name__ in ("PluginTile", "AppTile", "TileButton"):
-                    w.raise_()
+            for w in parent.findChildren(
+                    QWidget, "",
+                    Qt.FindChildOption.FindDirectChildrenOnly):
+                if w is self or _touches_pet(w):
+                    continue
+                w.raise_()
         except RuntimeError:
             pass
 
@@ -814,27 +822,12 @@ class RigPetLayer(QWidget):
                 # 宠物永远顶着最早那一帧，磁贴一换位就露馅（屏幕上一层层叠画面）。
                 p.render(pa, QPoint(0, 0), QRegion(QRect(gx, gy, st, st)),
                          QWidget.RenderFlag(0))
-            for child in p.findChildren(
-                    QWidget, "",
-                    Qt.FindChildOption.FindDirectChildrenOnly):
-                if child is self or not child.isVisible():
-                    continue
-                if _touches_pet(child):   # 气泡/别的宠物实例：别把它们烤进底
-                    continue
-                r = child.geometry()
-                if not r.intersects(QRect(gx, gy, st, st)):
-                    continue
-                # 磁贴（天气、仪表盘）是半透明卡片：背景那一层已经是自己画的，
-                # 这里只能画"控件自身"，绝对不能带 DrawWindowBackground ——
-                # 带上它，Qt 会先拿控件的窗口背景（palette 的白）铺一遍，
-                # 半透明卡片就变成了 241,241,241 的白底，整块舞台白成一片
-                # （真机 2026-12-12 抓到：底盘中心 rgba=241,241,241,255）。
-                # 也不能用 child.grab()：grab 同样会连背景一起画成不透明白。
-                pa.save()
-                pa.setClipRect(r.translated(-gx, -gy))
-                child.render(pa, r.topLeft() - QPoint(gx, gy), QRegion(),
-                             QWidget.RenderFlag.DrawChildren)
-                pa.restore()
+            # 只画壁纸，不把磁贴烤进底盘：_sink_below_tiles 已经保证所有
+            # 磁贴/占位都压在宠物上面，它们会自己画在舞台上。把磁贴预先画进
+            # 底盘反而有两个问题：半透明卡片会被叠两次（舞台里一份旧磁贴 +
+            # 上层一份新磁贴），而且焦点切换后底盘里的旧高亮不刷新，会把
+            # 新焦点边框盖掉半块、看起来像延迟。壁纸是静态的，底座只放
+            # 壁纸，磁贴的焦点/数字/内容永远由它们自己实时绘制。
             pa.end()
             # 抓到的底不能盲信：首页那几个磁贴是子控件，render 它们的时候如果
             # 正好在重绘（系统监控每 2 秒刷数字、天气每 30 秒刷），拿到的是一块

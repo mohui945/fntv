@@ -87,7 +87,18 @@ def test_is_junk_sink_filters_beep_echo_and_auto_null():
     assert A._is_junk_sink("auto_null.monitor")
     assert A._is_junk_sink("alsa_output.platform-pcspkr.mono-fallback")
     assert A._is_junk_sink("alsa_output.x.echo-cancel")
+    assert A._is_junk_sink("alsa_output.arbitrary.null.stereo",
+                           {"driver": "module-null-sink.c",
+                            "props": {"device.class": "abstract"}})
+    assert A._is_junk_sink("alsa_output.arbitrary.filter.stereo",
+                           {"driver": "module-echo-cancel.c",
+                            "props": {"device.class": "filter",
+                                      "device.master_device": "alsa_output.x"}})
     assert not A._is_junk_sink("alsa_output.pci.hdmi-stereo")
+    assert not A._is_junk_sink("alsa_output.arbitrary.usb.stereo",
+                               {"driver": "module-alsa-card.c",
+                                "props": {"device.class": "sound",
+                                          "device.bus": "usb"}})
 
 
 def test_best_sink_by_priority_prefers_available_hdmi():

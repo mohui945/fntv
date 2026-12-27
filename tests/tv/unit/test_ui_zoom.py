@@ -55,10 +55,10 @@ def test_zoom_env_bad_value_falls_back_to_screen(L):
 
 
 def test_zoom_clamped(L):
-    """上限 3 倍（再大布局就溢出）、下限 0.5 倍。"""
-    assert L.ui_zoom_factor(10000) == 3.0
-    assert L.ui_zoom_factor(2160, "99") == 3.0
-    assert L.ui_zoom_factor(100) == 0.5
+    """边界由公共字号契约统一钳制：0.6 ~ 4.0。"""
+    assert L.ui_zoom_factor(10000) == 4.0
+    assert L.ui_zoom_factor(2160, "99") == 4.0
+    assert L.ui_zoom_factor(100) == 0.6
 
 
 def test_zoom_applied_on_every_load(L):

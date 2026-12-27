@@ -67,6 +67,17 @@ def _local_ipv4():
     """本机所有非回环 IPv4，用于探测哪个地址真的连得上 5667。"""
     ips = []
     try:
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sk.connect(("223.5.5.5", 80))     # UDP connect 不发包，只取出口地址
+            ip = sk.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                ips.append(ip)
+        finally:
+            sk.close()
+    except OSError:
+        pass
+    try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
             if ip not in ips and not ip.startswith("127."):
@@ -76,25 +87,40 @@ def _local_ipv4():
     return ips
 
 
-def _valid_nas_url(url):
-    """只接受 http(s) + 内网/回环地址。
+def _local_hosts():
+    """本机可用的访问主机名：回环 + 本机网卡 IP + 本机主机名。"""
+    hosts = {"127.0.0.1", "localhost", "::1"}
+    try:
+        hn = (socket.gethostname() or "").strip().lower()
+        if hn:
+            hosts.add(hn)
+            hosts.add(hn.split(".")[0])
+    except OSError:
+        pass
+    hosts.update(str(ip).strip().lower() for ip in _local_ipv4())
+    return hosts
 
-    启动器把地址写在 /tmp，该文件可被低权用户改写；若不校验，账号密码会被
-    发往攻击者主机（凭据外发）。这里拒绝公网域名与脚本协议。
+
+def _valid_nas_url(url):
+    """只接受 http(s) + 本机地址（回环或本机网卡 IP）。
+
+    相册固定只连本机 NAS，不接受手填或外部来源的远程地址。启动器把地址写
+    在 /tmp，该文件可被低权用户改写；若不校验，账号密码会被发往攻击者
+    主机（凭据外发）。这里同时拒绝远程内网主机、公网域名与脚本协议。
     """
     try:
         p = urllib.parse.urlparse(url)
         if p.scheme not in ("http", "https"):
             return False
-        host = (p.hostname or "").strip()
-        if not host or host == "localhost":
-            return bool(host)
+        host = (p.hostname or "").strip().lower()
+        if not host:
+            return False
         try:
-            ip = ipaddress.ip_address(host)
-            return ip.is_private or ip.is_loopback
+            if ipaddress.ip_address(host).is_loopback:
+                return True
         except ValueError:
-            # 非 IP 字面量：仅允许单段本机主机名，拒绝公网域名
-            return "." not in host
+            pass
+        return host in _local_hosts()
     except Exception:
         return False
 
@@ -430,6 +456,9 @@ def start_cookie_refresher(db_path=COOKIE_DB, interval=30.0):
 
 class AlbumClient:
     def __init__(self, base=None, cookie_db=COOKIE_DB):
+        base = (base or "").strip().rstrip("/")
+        if base and not _valid_nas_url(base):
+            base = ""
         self.base = (base or resolve_base()).rstrip("/")
         self.cookie_db = cookie_db
         if tls_pin is not None:

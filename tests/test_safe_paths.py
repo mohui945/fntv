@@ -332,7 +332,12 @@ def test_pair_route_is_post_only():
             got = json.loads(resp.read().decode("utf-8"))
         assert got.get("ok") is True, got
         assert got.get("pair_left", 0) > 0, got
+        assert len(got.get("pair_code") or "") == 4 and got["pair_code"].isdigit(), got
         assert os.path.exists(panel.REMOTE_PAIR_FILE)
+        # 窗口文件带配对码，且代理会按这个码校验
+        with open(panel.REMOTE_PAIR_FILE, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        assert saved.get("code") == got["pair_code"], saved
 
         # GET 不是开窗口的入口（浏览器预取/分享链接都不该放行新手机）
         os.unlink(panel.REMOTE_PAIR_FILE)
@@ -350,6 +355,72 @@ def test_pair_route_is_post_only():
         if srv is not None:
             srv.shutdown()
             srv.server_close()
+        shutil.rmtree(base)
+
+
+def test_agent_pair_requires_correct_code_and_issues_token():
+    """局域网配对：必须带正确 4 位配对码，/pair 成功才发 token 并记住来源 IP。"""
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    import tv_remote_agent as agent
+    base = _mkroot()
+    old = (agent.PAIR_FILE, agent.PAIR_MARKER, agent.PAIRED_IPS_FILE,
+           agent.CONTROL_FILE, agent._AGENT_STARTED)
+    srv = None
+    try:
+        agent.PAIR_FILE = os.path.join(base, "pair")
+        agent.PAIR_MARKER = os.path.join(base, "paired")
+        agent.PAIRED_IPS_FILE = os.path.join(base, "paired-ips.json")
+        agent.CONTROL_FILE = os.path.join(base, "control.json")
+        agent._AGENT_STARTED = 0
+        agent._PAIR_FAILS.clear()
+        with open(agent.PAIR_FILE, "w") as fh:
+            json.dump({"until": int(time.time()) + 120, "code": "1357"}, fh)
+        left, code = agent._pair_window_state()
+        assert left > 0 and code == "1357", (left, code)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), agent.Handler)
+        srv.token = "unit-test-token"
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/pair" % port
+
+        def post(body):
+            req = urllib.request.Request(
+                url, data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode())
+
+        code_bad, got_bad = post({"code": "0000"})
+        assert code_bad == 403 and got_bad.get("error") == "bad_code", got_bad
+        assert not os.path.exists(agent.PAIRED_IPS_FILE)
+
+        code_ok, got = post({"code": "1357"})
+        assert code_ok == 200 and got.get("ok") is True, got
+        assert got.get("token") and got.get("token") != "unit-test-token", got
+        assert got.get("name") and got.get("port") == port, got
+        assert os.path.exists(agent.PAIR_MARKER)
+        assert "127.0.0.1" in agent._paired_ips()
+        assert agent._device_by_token(got["token"])["ip"] == "127.0.0.1"
+
+        # 窗口关闭后，正确配对码也不能再换 token
+        os.unlink(agent.PAIR_FILE)
+        code_closed, got_closed = post({"code": "1357"})
+        assert code_closed == 403 and got_closed.get("error") == "pair_closed", got_closed
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        (agent.PAIR_FILE, agent.PAIR_MARKER, agent.PAIRED_IPS_FILE,
+         agent.CONTROL_FILE, agent._AGENT_STARTED) = old
         shutil.rmtree(base)
 
 

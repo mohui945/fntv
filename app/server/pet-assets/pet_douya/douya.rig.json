@@ -283,7 +283,7 @@
    "layer": "body",
    "offset": [
     -51,
-    -37
+    -58
    ],
    "poses": [
     "stand",
@@ -295,7 +295,9 @@
      0,
      0
     ]
-   }
+   },
+   "rot": 15,
+   "front_clip": 0.242775
   },
   "pillow": {
    "img": "parts/pillow.png",

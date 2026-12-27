@@ -6,7 +6,7 @@
 测试对 panel.<name> 的 monkeypatch 也仍然生效。
 """
 
-__all__ = ['voice_conf_path', 'read_voice_config', 'write_voice_config', 'voice_public_config', 'sense_model_dir', 'sense_model_ready', 'vosk_assets_ready', 'ensure_vosk_assets', '_ensure_vosk_links', '_voice_extract_model_zip', '_voice_vosk_job', '_voice_dir_mb', '_voice_manifest', '_vosk_manifest', '_voice_job_pub', '_voice_job_set', '_voice_job_bytes', '_voice_new_job', '_voice_check_stop', '_voice_http', '_voice_fetch_span', '_voice_fetch_file', '_voice_sha_ok', '_voice_extract_wheel', '_voice_install_sense', '_voice_download_job', '_voice_verify_job', 'voice_models_payload', 'voice_migrate_legacy', 'voice_model_delete', 'voice_model_use', 'voice_patch']
+__all__ = ['voice_conf_path', 'read_voice_config', 'write_voice_config', 'voice_public_config', 'sense_model_dir', 'sense_model_ready', 'vosk_assets_ready', 'ensure_vosk_assets', '_ensure_vosk_links', '_voice_extract_model_zip', '_voice_vosk_job', '_voice_dir_mb', '_voice_manifest', '_vosk_manifest', '_voice_job_pub', '_voice_job_set', '_voice_job_bytes', '_voice_new_job', '_voice_check_stop', '_voice_http', '_voice_fetch_span', '_voice_fetch_file', '_voice_sha_ok', '_voice_extract_wheel', '_voice_install_sense', '_voice_download_job', '_voice_verify_job', 'voice_models_payload', 'voice_migrate_legacy', 'voice_model_delete', 'voice_model_use', 'voice_set_keep_warm', 'voice_patch']
 
 def voice_conf_path():
     """语音配置的权威路径：面板用户可写、桌面用户按属组 0640 可读。
@@ -704,6 +704,92 @@ def _voice_vosk_job():
         _P.log("Vosk 下载失败：%r" % (exc,))
 
 
+def _voice_proc_rss_mb(marker):
+    """按 cmdline 找本机常驻语音进程，返回 (是否存在, 进程总 RSS MB)。"""
+    import os
+    total = 0
+    found = False
+    try:
+        pids = os.listdir("/proc")
+        page = os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
+        return False, 0
+    for name in pids:
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % name, "rb") as fh:
+                cmd = fh.read().decode("utf-8", "ignore")
+            if marker not in cmd:
+                continue
+            found = True
+            with open("/proc/%s/statm" % name, encoding="ascii") as fh:
+                rss = int(fh.read().split()[1])
+            total += rss * page
+        except (OSError, ValueError, IndexError):
+            continue
+    return found, int(round(total / 1048576.0))
+
+
+def _voice_asr_control(req, timeout=0.6):
+    """给常驻识别服务发控制命令（unload/warm），失败静默，不影响面板。"""
+    import json
+    import os
+    import socket
+    import tempfile
+    path = os.path.join(tempfile.gettempdir(),
+                        "fnos-tv-asr-%d.sock" % os.getuid())
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(path)
+            s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+            line = s.makefile("rb").readline()
+        reply = json.loads(line.decode("utf-8", "ignore") or "{}")
+        return bool(isinstance(reply, dict) and reply.get("ok"))
+    except Exception:               # noqa: BLE001 — 服务没起时面板照常显示
+        return False
+
+
+def _voice_runtime_state():
+    """探测常驻识别服务当前在内存里加载了哪些模型，以及唤醒词进程占用。"""
+    import json
+    import os
+    import socket
+    import tempfile
+    state = {"asr_running": False, "asr_loaded": [],
+             "asr_rss_mb": 0, "wake_running": False, "wake_rss_mb": 0}
+    sock_path = os.path.join(tempfile.gettempdir(),
+                             "fnos-tv-asr-%d.sock" % os.getuid())
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.3)
+        try:
+            s.connect(sock_path)
+            s.sendall(b'{"t":"ping"}\n')
+            line = s.makefile("rb").readline()
+        finally:
+            s.close()
+        data = json.loads(line.decode("utf-8", "ignore"))
+        if isinstance(data, dict) and data.get("ok"):
+            state["asr_running"] = True
+            loaded = []
+            for m in data.get("models") or []:
+                if isinstance(m, (list, tuple)) and m:
+                    loaded.append(str(m[0]))
+            state["asr_loaded"] = sorted(set(loaded))
+    except Exception:               # noqa: BLE001 — 服务没起时面板照常显示
+        pass
+    found, rss = _voice_proc_rss_mb("fnos-tv-asr-server.py")
+    if found:
+        state["asr_running"] = True
+        state["asr_rss_mb"] = rss
+    found, rss = _voice_proc_rss_mb("fnos-tv-wake-word.py")
+    state["wake_running"] = found
+    state["wake_rss_mb"] = rss
+    return state
+
+
 def voice_models_payload():
     cfg = _P.read_voice_config()
     man = _P._voice_manifest()
@@ -723,7 +809,7 @@ def voice_models_payload():
         _P.VOICE_VOSK_STORE_DIR) else 0
     vman = _P._vosk_manifest()
     items = [
-        {"id": "vosk", "engine": "vosk", "name": "Vosk 中文小模型",
+        {"id": "vosk", "engine": "vosk", "name": "Vosk 中文模型",
          "desc": "只用于唤醒词监听（约 52MB，安装后自动下载）；"
                  "也可显式切到它做排障，但 J3455 上单句约 7 秒，"
                  "不再作为语音指令兜底",
@@ -734,7 +820,7 @@ def voice_models_payload():
          "verified_at": vman.get("verified_at") or "",
          "path": _P.VOICE_VOSK_STORE_DIR},
         {"id": "sensevoice", "engine": "sensevoice",
-         "name": "SenseVoice 多语种（中英日韩粤）",
+         "name": "SenseVoice 多语种",
          "desc": "更准、带标点与数字规范化；模型 239MB + 推理库 14MB，下载后优先使用",
          "size_mb": round(sense_size + runtime_size, 0),
          "download_mb": round(_P.VOICE_SENSE_TOTAL / 1048576.0, 0),
@@ -759,8 +845,31 @@ def voice_models_payload():
             effective = "none"
     else:
         effective = engine
+    rt = _voice_runtime_state()
+    loaded_asr = set(rt["asr_loaded"])
+    wake_on = bool(rt["wake_running"] and cfg.get("wake_enabled", True))
+    vosk_in_asr = "vosk" in loaded_asr
+    sense_in_asr = "sensevoice" in loaded_asr
+    vosk_resident = bool(vosk_in_asr or (wake_on and vosk_ready))
+    vosk_mb = (rt["asr_rss_mb"] if vosk_in_asr else 0) + (
+        rt["wake_rss_mb"] if (wake_on and vosk_ready) else 0)
+    items[0].update({
+        "in_use": effective == "vosk",
+        "resident": vosk_resident,
+        "resident_mb": int(vosk_mb) if vosk_resident else 0,
+        "resident_by": "wake" if (wake_on and vosk_ready) else (
+            "asr" if vosk_in_asr else ""),
+    })
+    items[1].update({
+        "in_use": effective == "sensevoice",
+        "resident": sense_in_asr,
+        "resident_mb": int(rt["asr_rss_mb"]) if sense_in_asr else 0,
+        "resident_by": "asr" if sense_in_asr else "",
+    })
     return {"ok": True, "items": items, "job": _P._voice_job_pub(),
             "engine": engine, "effective": effective,
+            "runtime": rt,
+            "keep_warm": bool(cfg.get("asr_keep_warm", True)),
             "free_mb": round(free_mb, 0), "root": _P.VOICE_STORE,
             "threads": int(cfg.get("sense_threads") or 3)}
 
@@ -824,12 +933,29 @@ def voice_model_use(engine):
         if not _P.vosk_assets_ready():
             raise ValueError("Vosk 还没下载完，等安装后自动下载完成再切；"
                              "语音指令建议用 SenseVoice")
-        if not str(cfg.get("vosk_model") or "").strip():
-            datas["vosk_model"] = _P.VOICE_VOSK_DIR
+        # 固定写持久目录，避免 fnos-tv 随包目录重建后软链丢失导致唤醒/识别找不到模型
+        datas["vosk_model"] = _P.VOICE_VOSK_STORE_DIR
     merged = dict(cfg)
     merged.update(datas)
     _P.write_voice_config(merged)
+    # 切引擎时让常驻识别服务立刻丢掉旧模型；常驻模式再后台预热新引擎。
+    _voice_asr_control({"t": "unload"})
+    if bool(merged.get("asr_keep_warm", True)):
+        _voice_asr_control({"t": "warm"}, timeout=20)
     return engine
+
+
+def voice_set_keep_warm(keep):
+    """切换识别模型内存模式：True=常驻内存，False=冷启动（用时加载、用后释放）。"""
+    keep = bool(keep)
+    cfg = _P.read_voice_config()
+    cfg["asr_keep_warm"] = keep
+    _P.write_voice_config(cfg)
+    if keep:
+        _voice_asr_control({"t": "warm"}, timeout=20)
+    else:
+        _voice_asr_control({"t": "unload"})
+    return keep
 
 
 def voice_patch(current, data):
@@ -865,9 +991,9 @@ def voice_patch(current, data):
     # Vosk 只给唤醒词/显式排障：目录留空就指向自动下载后的标准路径。
     # 不再说「随包内置」——2.7.90 起模型不随包，这个错误提示会误导。
     vosk_dir = str(patch.get("vosk_model", current.get("vosk_model")) or "").strip()
-    if engine == "vosk" and not vosk_dir:
+    if engine == "vosk" and (not vosk_dir or not _P.os.path.isdir(vosk_dir)):
         if _P.vosk_assets_ready():
-            patch["vosk_model"] = _P.VOICE_VOSK_DIR
+            patch["vosk_model"] = _P.VOICE_VOSK_STORE_DIR
         else:
             raise ValueError("Vosk 模型还没下载完：等安装后的后台下载完成，"
                              "或改用 SenseVoice")

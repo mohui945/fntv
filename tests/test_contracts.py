@@ -190,12 +190,13 @@ def test_store_copy_is_concise_and_user_facing():
 
 
 def test_install_wizard_dependency_copy_matches_package():
-    """包内没有离线 deb，不能宣称断网也能装完。"""
+    """包内没有离线 deb，不能宣称断网也能装完；2.7.144 起自带运行环境。"""
     steps = json.loads(open(os.path.join(ROOT, "wizard", "install"),
                             encoding="utf-8").read())
     text = "".join(it.get("helpText", "") for step in steps for it in step["items"])
     assert "断网也能装完" not in text and "依赖随包附带" not in text
-    assert "apt" in text and "软件源" in text
+    assert "自带运行环境" in text and "fnos-desktop" in text
+    assert "不需要安装系统桌面" in text
 
 
 def test_every_consumer_imports_contracts():

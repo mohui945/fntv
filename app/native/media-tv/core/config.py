@@ -8,18 +8,36 @@ import threading
 APP_NAME = "fn-media-tv"
 
 
+DEFAULT_GATEWAY_PORT = 5666
+
+
+def _has_port(hostport: str) -> bool:
+    """hostport 是否已显式带端口（支持 [IPv6]:port）。"""
+    if hostport.startswith("["):
+        return "]:" in hostport
+    return ":" in hostport
+
+
 def normalize_server(value: str) -> str:
     """把用户输入的影视服务器地址规范成 FsApi 的 base。
 
-    电视上让用户手输地址，常见写法有 ``192.168.1.20:8005``、
-    ``http://host:8005/``、``http://host:8005/v``。FsApi 自己会拼 ``/v/...``，
-    所以这里只补协议、去掉末尾斜杠和误填的 ``/v``，不改主机与端口。
+    只填 IP/主机时自动补 ``http://`` 和默认网关端口 5666（HTTP 且未写端口）；
+    已显式写端口或 https 的主机保持原样。FsApi 自己会拼 ``/v/...``，
+    所以这里去掉末尾斜杠和误填的 ``/v``。
     """
     s = (value or "").strip()
     if not s:
         return ""
-    if "://" not in s:
-        s = "http://" + s
+    if "://" in s:
+        scheme, rest = s.split("://", 1)
+    else:
+        scheme, rest = "http", s
+    hostport, sep, path = rest.partition("/")
+    if hostport and scheme.lower() == "http" and not _has_port(hostport):
+        if hostport.count(":") > 1 and not hostport.startswith("["):
+            hostport = "[" + hostport + "]"
+        hostport += ":%d" % DEFAULT_GATEWAY_PORT
+    s = "%s://%s%s%s" % (scheme, hostport, sep, path)
     s = s.rstrip("/")
     if s.endswith("/v"):
         s = s[:-2].rstrip("/")
@@ -34,7 +52,7 @@ def validate_server(value: str) -> str:
         raise ValueError("服务器地址不能为空")
     p = urlparse(s)
     if p.scheme not in ("http", "https") or not p.hostname:
-        raise ValueError("地址要带主机，例如 192.168.1.20:8005")
+        raise ValueError("地址需包含 IP 或主机名")
     return s
 DEFAULT_CONFIG = {
     "server": "",
@@ -105,7 +123,7 @@ class Config:
     # 常用
     @property
     def server(self) -> str:
-        return (self.data.get("server") or "").rstrip("/")
+        return normalize_server(self.data.get("server") or "")
 
     @property
     def token(self) -> str:

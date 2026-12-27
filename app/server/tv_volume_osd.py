@@ -8,30 +8,29 @@
 - VolumeCard 控件：
   - 传 parent：作为子控件（直播），native=True 时开 WA_NativeWindow 盖在 mpv 上。
   - 不传 parent：独立顶层窗（启动器 / 影视TV），override-redirect，不抢焦点。
-尺寸按屏幕宽度相对 1920 设计稿缩放：1920 下 420x150、字号 30、进度条高 12；
-3840 下等比 840x300、字号 60，保证各应用各分辨率下看起来完全一致。
+尺寸/字号来自公共字号契约（按屏高缩放）：1080p 下卡片 420x150、字号 30（title 角色）；
+4K 下 840x300、字号 60，与启动器/直播/影视/音乐使用同一缩放基准。
 """
 from PyQt6.QtCore import Qt, QRect, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import QApplication, QWidget
 
-# 设计稿基准（1920 宽）：卡片 420x150
+from fntv_contracts import typography as C_TYPO
+
+# 设计稿基准（1080p）：卡片 420x150，字号取公共契约的 title 角色（30px）
 BASE_WIDTH = 420.0
 BASE_HEIGHT = 150.0
-FONT_BASE = 30.0
+FONT_BASE = float(C_TYPO.role_size("title"))
 
 
-def scale_for_width(width):
-    try:
-        return max(0.5, float(width) / 1920.0)
-    except Exception:  # noqa: BLE001
-        return 1.0
+def scale_for_height(height):
+    return C_TYPO.scale_for_height(height)
 
 
 def paint_volume_card(p, rect, text, pct=None, muted=False, scale=None):
     """在 rect 内绘制统一的音量卡片。scale 为 None 时按 rect 宽度自动推导。"""
     if scale is None:
-        scale = float(rect.width()) / BASE_WIDTH
+        scale = float(rect.height()) / BASE_HEIGHT
     s = max(0.1, float(scale))
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     inner = QRect(rect.left() + round(2 * s), rect.top() + round(2 * s),
@@ -41,7 +40,7 @@ def paint_volume_card(p, rect, text, pct=None, muted=False, scale=None):
     p.drawRoundedRect(inner, round(20 * s), round(20 * s))
     p.setPen(QColor("#f2f3f5"))
     f = QFont()
-    f.setPixelSize(max(1, round(FONT_BASE * s)))
+    f.setPixelSize(C_TYPO.role_px("title", s, 1))
     f.setWeight(QFont.Weight.DemiBold)
     p.setFont(f)
     text_rect = QRect(inner.left(), inner.top() + round(14 * s),
@@ -96,6 +95,7 @@ class VolumeCard(QWidget):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
+        self._scale = 1.0
         self.hide()
 
     def _screen_geometry(self):
@@ -107,7 +107,8 @@ class VolumeCard(QWidget):
 
     def _relayout(self):
         rect, origin = self._screen_geometry()
-        s = scale_for_width(rect.width())
+        s = scale_for_height(rect.height())
+        self._scale = s
         w, h = round(BASE_WIDTH * s), round(BASE_HEIGHT * s)
         if self._top_level:
             # 顶层窗坐标是全局坐标
@@ -146,5 +147,6 @@ class VolumeCard(QWidget):
 
     def paintEvent(self, _ev):
         p = QPainter(self)
-        paint_volume_card(p, self.rect(), self._text, self._pct, self._muted)
+        paint_volume_card(p, self.rect(), self._text, self._pct, self._muted,
+                          scale=getattr(self, "_scale", None))
         p.end()

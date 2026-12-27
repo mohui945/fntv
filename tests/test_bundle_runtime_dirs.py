@@ -53,3 +53,80 @@ def test_bwrap_binds_vendor_alsa_mixer_regardless_of_host_dir(tmp_path):
                src.startswith("/usr/local/share/host-usr-share/")
                for src, dst in symlinks)
     assert not any(dst == "/usr/share/pulseaudio" for _src, dst in symlinks)
+
+
+def test_package_env_allows_software_renderer_without_forcing_pixman(tmp_path):
+    """虚拟机/无 GPU 主机上 EGL 报软件渲染时不能卡死；真机仍优先 GLES2。"""
+    env = bundle.package_env(
+        str(tmp_path / "app"), str(tmp_path / "var"), str(tmp_path / "etc"),
+        uid=os.getuid(), user=bundle.package_user().pw_name)
+    assert env["WLR_RENDERER"] == "gles2"
+    assert env["WLR_RENDERER_ALLOW_SOFTWARE"] == "1"
+
+
+def test_desktop_running_requires_session_ready_when_marked(tmp_path):
+    rt = str(tmp_path / "runtime")
+    os.makedirs(bundle.control_dir(rt), exist_ok=True)
+    state_file = bundle.desktop_state_file(rt)
+    import json
+    with open(state_file, "w", encoding="utf-8") as fh:
+        json.dump({"running": False, "pid": os.getpid(),
+                   "error": "cage 渲染器初始化失败"}, fh)
+    assert bundle.desktop_running(rt) is False
+    with open(state_file, "w", encoding="utf-8") as fh:
+        json.dump({"running": True, "pid": os.getpid(),
+                   "session_ready": False}, fh)
+    assert bundle.desktop_running(rt) is False
+    with open(state_file, "w", encoding="utf-8") as fh:
+        json.dump({"running": True, "pid": os.getpid(),
+                   "session_ready": True}, fh)
+    assert bundle.desktop_running(rt) is True
+
+
+def test_desktop_session_ready_uses_x11_socket(tmp_path):
+    rt = str(tmp_path / "runtime")
+    assert bundle.desktop_session_ready(rt) is False
+    xdir = os.path.join(rt, "tmp", ".X11-unix")
+    os.makedirs(xdir, exist_ok=True)
+    open(os.path.join(xdir, "X0"), "w").close()
+    assert bundle.desktop_session_ready(rt) is True
+
+
+def test_stop_desktop_kills_bundled_pulseaudio_and_cleans_pulse_runtime(tmp_path):
+    """随包 PulseAudio daemonize 后脱离 cage 进程组，关闭桌面必须一并停掉。
+
+    修复前它 PPID=1 存活，面板的音频监听还会继续守着已关闭的桌面。
+    """
+    import signal
+    import subprocess
+    import sys
+    rt = tmp_path / "runtime"
+    (rt / "services").mkdir(parents=True)
+    pulse_dir = rt / "run" / "user" / str(os.getuid()) / "pulse"
+    pulse_dir.mkdir(parents=True)
+    fake_app = tmp_path / "app"
+    fake_bin = fake_app / "vendor" / "libexec" / "pulseaudio"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.symlink_to("/bin/sleep")
+    proc = subprocess.Popen(
+        [str(fake_bin), "30"],
+        start_new_session=True)
+    try:
+        (pulse_dir / "pid").write_text(str(proc.pid) + "\n", encoding="utf-8")
+        (pulse_dir / "native").write_text("", encoding="utf-8")
+        sup = bundle.Supervisor.__new__(bundle.Supervisor)
+        sup.rt = str(rt)
+        sup.uid = os.getuid()
+        sup.appdest = "/vol1/@appcenter/fnos-desktop"
+        sup.desktop_proc = None
+        sup.desktop_ready_state = False
+        sup.desktop_renderer = "gles2"
+        sup.log = lambda _m: None
+        sup._stop_desktop()
+        assert proc.wait(timeout=3) == -signal.SIGTERM
+        assert not (pulse_dir / "pid").exists()
+        assert not (pulse_dir / "native").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)

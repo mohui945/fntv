@@ -230,7 +230,7 @@ class SettingsPage(Page):
         left_w = int(w * 0.24)
 
         p.setPen(T.TEXT)
-        p.setFont(T.F(40, QFont.Weight.DemiBold))
+        p.setFont(T.F_role("heading", QFont.Weight.DemiBold))
         p.drawText(QRect(T.S(70), T.S(48), w - T.S(140), T.S(60)),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "设置")
 
@@ -246,7 +246,7 @@ class SettingsPage(Page):
                 p.setBrush(QColor("#f26a3d"))
                 p.drawRoundedRect(QRect(T.S(70), y + T.S(14), T.S(6), T.S(36)), T.S(3), T.S(3))
             p.setPen(QColor("#f2f3f5") if focused else QColor("#9aa0a8"))
-            p.setFont(T.F(24, QFont.Weight.DemiBold if focused else QFont.Weight.Normal))
+            p.setFont(T.F_role("body", QFont.Weight.DemiBold if focused else QFont.Weight.Normal))
             p.drawText(rect.adjusted(T.S(28), 0, 0, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
             y += T.S(78)
 
@@ -256,7 +256,7 @@ class SettingsPage(Page):
         cw = w - x - T.S(90)
         y = T.S(150)
         p.setPen(QColor("#6d737d"))
-        p.setFont(T.F(18))
+        p.setFont(T.F_role("label"))
         p.drawText(QRect(x, T.S(100), cw, T.S(30)), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    "← → 切换分区    ↑ ↓ 选择    OK 修改")
         for i, row in enumerate(rows):
@@ -268,15 +268,15 @@ class SettingsPage(Page):
                 p.setPen(Qt.PenStyle.NoPen)
                 p.drawRoundedRect(rect, T.S(14), T.S(14))
             p.setPen(QColor("#f2f3f5") if focused else QColor("#c8ccd2"))
-            p.setFont(T.F(24, QFont.Weight.DemiBold if focused else QFont.Weight.Normal))
+            p.setFont(T.F_role("body", QFont.Weight.DemiBold if focused else QFont.Weight.Normal))
             p.drawText(rect.adjusted(T.S(28), 0, 0, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
             p.setPen(QColor("#f26a3d") if (focused and kind in ("choice", "toggle", "action")) else QColor("#9aa0a8"))
-            p.setFont(T.F(21))
+            p.setFont(T.F_role("body"))
             p.drawText(rect.adjusted(0, 0, -T.S(28), 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, value)
             y += T.S(96)
 
         if self._msg:
             p.setPen(QColor("#f26a3d"))
-            p.setFont(T.F(20))
+            p.setFont(T.F_role("label"))
             p.drawText(QRect(x, h - T.S(90), cw, T.S(36)), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._msg)
         p.end()

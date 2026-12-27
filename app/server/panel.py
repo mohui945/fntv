@@ -23,10 +23,9 @@ for _cand in (_REPO_LIB, "/usr/local/bin", "/usr/lib/fntv/python"):
         break
 else:                                            # 契约包缺失就不启动，不猜默认值
     raise SystemExit("fntv_contracts 缺失：安装不完整（面板无法确定端口与路径）")
-from fntv_contracts import api as C_API, apps as C_APPS, legacy_apt as C_LEGACY
-from fntv_contracts import paths as C_PATHS, ports as C_PORTS, state as C_STATE
+from fntv_contracts import api as C_API, apps as C_APPS, legacy_apt as C_LEGACY, paths as C_PATHS, ports as C_PORTS, state as C_STATE
 
-import argparse
+import argparse, fnos_tv_diag as diag  # 诊断事件日志（独立 governed 模块，panel 只负责装配）
 import glob
 import grp
 import hashlib
@@ -57,9 +56,9 @@ from socketserver import UnixStreamServer, ThreadingMixIn
 from urllib.parse import urlparse, parse_qs, urlsplit
 
 from panel_services import (
-    PanelAuthService, PanelConfigStore, PanelInstaller, PanelNasClient,
-    PanelServices, PanelTaskManager,
-)
+    PanelAuthService, PanelConfigStore, PanelInstaller, PanelNasClient, PanelServices,
+    PanelTaskManager, open_remote_pair, read_remote_pair,
+    remote_pair_code as pair_file_code, remote_pair_left as pair_file_left)
 
 
 # 视频/音频驱动体检模块（同目录 hw_driver.py）。这里用 try 包住是刻意的：
@@ -226,46 +225,34 @@ _PFX_JS = (
 
 
 
-
 REMOTE_TOKEN_PATHS = (
     os.environ.get("FNOS_TV_REMOTE_TOKEN_FILE", ""),
     "/usr/local/share/fnos-tv/remote_token",
     "/tmp/tv-remote-token",
 )
 
-# 遥控配对窗口（审计 2026-12-09 F-05）。
-#
-# 发现协议原来是谁问谁拿长期 token：同网段任何人发一个 UDP 包就能当遥控器。
-# 现在代理只在「配对窗口」开着的时候才发 token，窗口由这里（root 面板）
-# 写一个到期时间戳文件；电视启动后第一次配对（还没成功过）自动开 10 分钟，
-# 之后要用户在面板点一下「允许新手机配对」。
+# 遥控配对窗口（审计 2026-12-09 F-05，4 位配对码 2026-12-25）。
+# 窗口文件为 JSON {"until": 到期时间戳, "code": "4位配对码"}；读写细节在
+# panel_services 中，这里只做组合根薄封装，保持 _P.remote_pair_* 接口。
 REMOTE_PAIR_FILE = os.environ.get(
     "FNOS_TV_REMOTE_PAIR_FILE", "/usr/local/share/fnos-tv/remote-pair")
 
 
 def remote_pair_until():
-    try:
-        with open(REMOTE_PAIR_FILE, encoding="utf-8") as fh:
-            return float(fh.read().strip() or 0)
-    except (OSError, ValueError):
-        return 0.0
+    return read_remote_pair(REMOTE_PAIR_FILE)[0]
 
 
 def remote_pair_left():
-    return max(0, int(remote_pair_until() - time.time()))
+    return pair_file_left(REMOTE_PAIR_FILE)
+
+
+def remote_pair_code():
+    return pair_file_code(REMOTE_PAIR_FILE)
 
 
 def remote_pair_open(seconds=120):
-    """打开配对窗口（秒）。返回剩余秒数。"""
-    try:
-        seconds = max(30, min(3600, int(seconds)))
-    except (TypeError, ValueError):
-        seconds = 120
-    until = time.time() + seconds
-    safe_paths.write_file(REMOTE_PAIR_FILE, "%.0f\n" % until, mode=0o644,
-                          log=log)
-    log("手机遥控配对窗口已打开：%d 秒" % seconds)
-    return seconds
+    return open_remote_pair(REMOTE_PAIR_FILE, seconds,
+                            safe_paths.write_file, log)
 
 
 def _remote_token_paths():
@@ -295,7 +282,7 @@ def _remote_token():
     return ""
 
 
-def remote_agent_cmd(payload, timeout=4):
+def remote_agent_cmd(payload, timeout=4, device_token=""):
     """把一条遥控命令转给 TV 端代理，返回代理的 JSON 字典。"""
     import urllib.error
     import urllib.request
@@ -306,6 +293,8 @@ def remote_agent_cmd(payload, timeout=4):
     tok = _remote_token()
     if tok:
         req.add_header("X-Tv-Token", tok)
+    if device_token:
+        req.add_header("X-Tv-Device-Token", device_token)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8") or "{}"
@@ -318,7 +307,7 @@ def remote_agent_cmd(payload, timeout=4):
     except Exception as exc:                       # noqa: BLE001
         return {"ok": False, "error": "agent_unreachable", "detail": str(exc)}
 
-def remote_agent_voice(wav, timeout=45):
+def remote_agent_voice(wav, timeout=45, device_token=""):
     """把一段 WAV 原样转给 TV 端代理识别，返回代理的 JSON 字典。
 
     超时给到 45 秒：代理那边要跑 VAD + vosk，中文短句实测 1~3 秒，
@@ -332,6 +321,8 @@ def remote_agent_voice(wav, timeout=45):
     tok = _remote_token()
     if tok:
         req.add_header("X-Tv-Token", tok)
+    if device_token:
+        req.add_header("X-Tv-Device-Token", device_token)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8") or "{}"
@@ -890,10 +881,10 @@ fi
     echo "    DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}"
 } >> "$LOG" 2>&1 || true
 
-# 网页设置服务：2.7.106 起设置页整体并入面板「影视 / 音乐TV」页签，
+# 网页设置服务：2.7.106 起设置页整体并入面板「影视 / 相册 / 音乐TV」页签，
 # 18631 端口退役，入口壳不再拉 webconfig。这里只留一句日志说明，删了怕排查
 # 时有人在 18631 上等半天没反应。
-echo "    设置页已并入面板「影视 / 音乐TV」（18631 已退役）" >> "$LOG" 2>&1 || true
+echo "    设置页已并入面板「影视 / 相册 / 音乐TV」（18631 已退役）" >> "$LOG" 2>&1 || true
 
 cd "$APP_DIR" 2>/dev/null || true
 exec python3 "$ENTRY" "$@" >> "$LOG" 2>&1
@@ -990,6 +981,8 @@ VOICE_DEFAULTS = {
     "wake_word": "你好飞牛",
     "wake_reply": "主人我在",
     "aec": True,
+    # 识别模型内存模式：True=常驻内存；False=冷启动（用时加载、用完释放）
+    "asr_keep_warm": True,
 }
 VOICE_KEYS = tuple(VOICE_DEFAULTS)
 
@@ -1323,8 +1316,7 @@ DEFAULTS = {
     "panel_pwd": DEFAULT_PANEL_PWD,
     "panel_must_change": "0",
     "disabled_units": "",
-    # 电视桌面所有应用共用的 NAS 账号（启动器用它登录并注入会话 cookie，
-    # 相册代理也复用同一份凭据；不用在电视上敲键盘）
+    # 相册专用 NAS 账号：只写相册自己的凭据/会话，不联动影视TV、音乐TV
     "nas_user": "",
     "nas_pass": "",
     # 回答语音的音色（edge-tts 的 ShortName）。留空=默认 zh-CN-XiaoxiaoNeural。
@@ -1471,6 +1463,7 @@ def run(cmd, timeout=600, check=False, env=None):
     base["LC_ALL"] = "C.UTF-8"
     if env:
         base.update(env)
+    t0 = time.monotonic(); timeout_hit = False
     try:
         # start_new_session：让命令自成进程组。超时时必须 killpg 杀整组——
         # 真机实测 runuser pactl 超时后 pactl 孙进程仍握着管道，
@@ -1483,6 +1476,7 @@ def run(cmd, timeout=600, check=False, env=None):
             out = out_b.decode("utf-8", "replace")
             rc = proc.returncode
         except subprocess.TimeoutExpired:
+            timeout_hit = True
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
@@ -1493,6 +1487,11 @@ def run(cmd, timeout=600, check=False, env=None):
     except FileNotFoundError as exc:
         out = "[命令不存在] %s\n" % exc
         rc = 127
+    except Exception as exc:                       # noqa: BLE001
+        diag.command(cmd, 1, duration_ms=(time.monotonic() - t0) * 1000,
+                     action="执行命令", error="启动命令异常：%r" % (exc,))
+        raise
+    diag.finish_command(cmd, rc, t0, out, timeout=timeout_hit)
     if check and rc != 0:
         raise RuntimeError("命令失败(%s): %s\n%s" % (rc, " ".join(cmd), out[-2000:]))
     return rc, out
@@ -2704,8 +2703,6 @@ SYS_PATHS = [
     AUDIO_HELPER,
     XORG_DISPLAY_CONF,
 ]
-
-
 
 
 def _is_files_server_cmd(cmd, cwd=""):
@@ -4486,8 +4483,10 @@ def collect_status():
             import fnos_tv_bundle as _bundle
             _rt = _bundle.runtime_root(PKGVAR)
             _desk_on = _bundle.desktop_running(_rt)
+            _desk_state = _bundle.read_desktop_state(_rt)
         except Exception:                          # noqa: BLE001
             _desk_on = False
+            _desk_state = {}
         try:
             _audio = audio_state(user)
         except Exception:                          # noqa: BLE001
@@ -4508,6 +4507,9 @@ def collect_status():
             "session_runtime_missing": [],
             "tv_launcher_ready": tv_launcher_ready(),
             "desktop_running": _desk_on,
+            "desktop_starting": bool(_desk_state.get("starting")) and not _desk_on,
+            "desktop_error": str(_desk_state.get("error") or ""),
+            "desktop_renderer": str(_desk_state.get("renderer") or ""),
             "desktop_user": user,
             "desktop_uid": os.getuid(),
             "autostart_enabled": str(conf.get("autostart") or "1") == "1",
@@ -5069,11 +5071,8 @@ def cmd_apply(args):
     except OSError:
         pass
     if conf.get("nas_user"):
+        # 只写相册自己的凭据，不联动影视TV / 音乐TV
         apply_album_creds(conf)
-        try:
-            _write_media_tv_user_config(force=True)
-        except Exception as exc:                   # noqa: BLE001
-            log("同步影视TV账号失败：%r" % (exc,))
     print("配置已保存")
     return 0
 
@@ -5339,16 +5338,7 @@ def bootstrap_serve_state():
             local_auth.ensure()
         except Exception as exc:               # noqa: BLE001
             log("本机口令初始化失败：%r" % (exc,))
-    # 包用户架构升级不会重跑首装部署步骤：首次部署时面板账号还没填，
-    # 影视TV 的 config.json 里 username/password 可能一直是空串（2.7.163
-    # momo 真机踩到）。每次 serve 幂等补齐缺失项；用户自己在影视TV 里
-    # 填过的非空账号/服务器不动。
-    try:
-        if read_conf().get("nas_user"):
-            _write_media_tv_user_config()
-    except Exception as exc:                   # noqa: BLE001
-        log("同步影视TV账号失败：%r" % (exc,))
-
+    if ai_bridge is not None: ai_bridge.start_default_monitor()
 
 def main():
     ap = build_parser()
@@ -5357,7 +5347,7 @@ def main():
         ap.print_help()
         return 1
     if "serve" in sys.argv[1:]:
-        bootstrap_serve_state()
+        bootstrap_serve_state(); start_audio_watch(read_conf().get("user") or detect_user())
     try:
         return args.func(args) or 0
     except Exception as exc:  # noqa: BLE001
@@ -5410,6 +5400,8 @@ for _stem in ("panel_static", "panel_voice", "panel_install", "panel_audio",
     for _name in _part.__all__:
         globals()[_name] = getattr(_part, _name)
 
+if hw_driver is not None:
+    hw_driver.configure(va_env=va_env_for_probe)
 
 Handler.server_version = "fnos-desktop/" + _detect_version()
 
@@ -5460,7 +5452,6 @@ def build_services():
     nas = PanelNasClient(
         config,
         apply_album_creds=lambda conf: apply_album_creds(conf),
-        sync_media_config=lambda: _write_media_tv_user_config(force=True),
         login_media=lambda server, username, password: media_tv_login(
             server, username, password),
         login_media_via_helper=lambda server, username, password: media_tv_login_via_helper(

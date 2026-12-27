@@ -1009,12 +1009,13 @@ class DetailPage(Page):
                         return
                     # 记录里的 parent_guid 常常是另一个季容器 id，对不上片条目，
                     # 所以再按剧名比一次；列表本身按最近观看排序，取第一条。
-                    self._tv_resume = self._match_resume(data, guid)
+                    rec = self._match_resume(data, guid)
+                    self._tv_resume = rec
                     self._tv_resume_at = time.time()
-                    if best:
+                    if rec:
                         print("[resume] 服务器续播记录：第%s集 ts=%s/%s"
-                              % (best.get("episode_number"),
-                                 best.get("ts"), best.get("duration")), flush=True)
+                              % (rec.get("episode_number"),
+                                 rec.get("ts"), rec.get("duration")), flush=True)
                         self._build_play_button()
                         self._layout_children()
                         self._update_focus()

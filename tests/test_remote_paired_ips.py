@@ -70,6 +70,7 @@ def test_discovery_whitelists_source_not_local_iface():
     """
     with open(AGENT, encoding="utf-8") as fh:
         src = fh.read()
-    assert "open_ = _pair_window_left() > 0 or src in _paired_ips()" in src
+    assert "paired = src in _paired_ips()" in src
     assert "_remember_paired_ip(src)" in src
-    assert '"pair": open_' in src
+    assert '"pair": pair_open or paired' in src
+    assert "open_ = _pair_window_left() > 0 or src in _paired_ips()" not in src

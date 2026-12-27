@@ -18,10 +18,14 @@ DeepSeek、one-api 网关、本地 Ollama / LM Studio 的 /v1 都能用），在
 电视上的问答卡片是整段文字一次画出来的，逐字刷新对遥控器没有任何好处，反而
 要多维护一条 SSE 解析。这里 stream=false，一次拿完整答案。
 """
+import asyncio
+import gzip
 import json
 import re
 import os
+import shutil
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -29,6 +33,22 @@ import urllib.request
 
 CONF_NAME = "ai.conf"
 DEFAULT_TIMEOUT = 60
+
+# 默认接口：Kilo 网关（免密钥的 OpenAI 兼容网关，/v1 在 base 后面自动拼）。
+# 免费模型会轮换/限流，所以后台每 2 小时测速挑一个当前稳定且能关闭思考的模型。
+DEFAULT_GATEWAY_BASE = "https://api.kilo.ai/api/gateway"
+DEFAULT_TEST_INTERVAL = 2 * 3600
+DEFAULT_PROBE_TIMEOUT = 15
+API_MODES = ("default", "custom")
+# 自动路由模型每次落到哪个后端不确定，不适合作为「稳定的固定模型」。
+GATEWAY_EXCLUDE = ("kilo-auto/free", "openrouter/free")
+# 网关 /v1/models 拉不到时的兜底候选（都是实测免密钥可用的免费模型）。
+FALLBACK_GATEWAY_MODELS = (
+    "upstage/solar-mini-4-5-free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+)
 
 DEFAULT_PROMPT = (
     "你是「豆芽」，住在用户电视桌面上的一个小女孩：有点懒、话不多，被问了才"
@@ -62,15 +82,18 @@ ROUTE_CONTEXT_MUSIC = (
     "只有明显的问句、闲聊或知识提问才直接回答。"
 )
 
-# ---- 多轮记忆（"这次聊天"的边界）----------------------------------------
-# 只落在本机 @appconf 下、0600，存 role/content 与时间戳，不存别的东西。
-# 保留 6 轮：再多，prompt 就要顶到一千 token 以上，而电视上的问句都很短。
-HISTORY_TURNS = 6
-HISTORY_GAP_SEC = 600          # 距最后一条超过 10 分钟，就当换了一次聊天
-HISTORY_MSG_CHARS = 120        # 单条超长截断（模型回复顶多 60 字，留一倍余量）
+# ---- 多轮记忆（32K 上下文 + 超限摘要压缩）--------------------------------
+# 只落在本机 @appconf 下、0600，存 role/content、时间戳和一份较早对话摘要。
+# 上下文预算按 32K token 保守估算；超过后让当前模型把较早对话压成摘要，
+# 只保留最近一段原文，避免越聊越贵、最后把接口上下文撑爆。
+CONTEXT_MAX_TOKENS = 32 * 1024
+CONTEXT_RECENT_TOKENS = 16 * 1024       # 压缩后保留的最近原文预算
+CONTEXT_SUMMARY_CHARS = 2000            # 摘要最长字符数（提示词要求 300–500 字）
+HISTORY_MSG_CHARS = 4000                # 单条上限：与面板提问上限一致
 
 _conf_dir = ""
 _conf_lock = threading.Lock()
+_history_lock = threading.Lock()
 
 
 def set_conf_dir(path):
@@ -86,6 +109,9 @@ def conf_path():
 
 def load_config():
     data = {"base": "", "key": "", "model": "", "prompt": "", "timeout": "",
+            # 接口来源：default=内置 Kilo 网关；custom=用户自己填的 OpenAI 兼容接口。
+            # 老配置文件没有这一行：填过地址或模型就按自定义，否则走默认。
+            "api_mode": "",
             # 总开关：不想用 AI 助手的人把它关掉即可，插件联网与它无关。
             "enabled": "1",
             # 联网方式：server 走 DeepSeek 服务端搜索（deepseek_web_search，
@@ -95,10 +121,8 @@ def load_config():
             "search_mode": "",
             "search": "1", "search_engine": "auto", "search_key": "",
             "search_base": "", "weather_city": "",
-            # 思考强度：deepseek-flash 这类带 thinking 的模型默认只给低档。
-            # 实测同一句 reasoning token 138 → 71，1.29s → 0.90s，答案没变短。
-            # 老配置文件里没有这一行时，这里就是默认值（low），不用迁移。
-            "reasoning": "low",
+            # 思考强度：默认关闭，省时间也省 token；需要时可在面板调高。
+            "reasoning": "off",
             # 审计 FNTV-01（2026-12-10）：密钥归属。见 key_for()。
             "key_host": "", "search_host": ""}
     try:
@@ -112,6 +136,8 @@ def load_config():
                     data[k.strip()] = v.strip()
     except OSError:
         pass
+    if data.get("api_mode") not in API_MODES:
+        data["api_mode"] = "custom" if (data.get("base") or data.get("model")) else "default"
     return data
 
 
@@ -123,23 +149,286 @@ def _atomic_write(path, body, mode=0o600):
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------- 默认网关（Kilo）
+# 状态单独放 ai_gateway.json：用户改自定义接口/开关时不会把这些测速记录冲掉；
+# 它们只属于默认接口，切到自定义或关闭后后台不再发起任何默认接口请求。
+
+_gw_state_lock = threading.Lock()
+_gw_run_lock = threading.Lock()
+_gw_thread = None
+_gw_thread_lock = threading.Lock()
+_gw_wake = threading.Event()
+_gw_testing = False
+_monitor_enabled = False
+
+
+def gateway_state_path():
+    return os.path.join(os.path.dirname(conf_path()), "ai_gateway.json")
+
+
+def load_gateway_state():
+    try:
+        with open(gateway_state_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_gateway_state(state):
+    try:
+        os.makedirs(os.path.dirname(gateway_state_path()), exist_ok=True)
+        _atomic_write(gateway_state_path(),
+                      json.dumps(state, ensure_ascii=False, indent=1) + "\n")
+    except OSError:
+        pass
+
+
+def api_mode(cfg=None):
+    """接口来源：default=内置 Kilo 网关；custom=用户自定义 OpenAI 兼容接口。"""
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    return "default" if cfg.get("api_mode") == "default" else "custom"
+
+
+def default_active(cfg=None):
+    """默认接口的一切后台活动（测速等）只在「开启 + 默认接口」时允许。"""
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    return bool(enabled(cfg) and api_mode(cfg) == "default")
+
+
+def default_testing():
+    return bool(_gw_testing)
+
+
+def _gateway_model_ids(data):
+    """从 /v1/models 里筛出免费、可对话、非自动路由的候选模型。"""
+    out = []
+    items = data.get("data") if isinstance(data, dict) else None
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        mid = str(it.get("id") or "").strip()
+        if not mid or mid in GATEWAY_EXCLUDE:
+            continue
+        if it.get("isFree") is not True:
+            continue
+        arch = it.get("architecture") or {}
+        outs = arch.get("output_modalities") or it.get("output_modalities")
+        if isinstance(outs, list) and outs and "text" not in outs:
+            continue
+        low = mid.lower()
+        if any(x in low for x in ("lyria", "embed", "whisper", "tts", "image", "video")):
+            continue
+        if "toolcall" in low:          # 只支持工具调用，不会直接回话
+            continue
+        out.append(mid)
+    return sorted(set(out))
+
+
+def _default_candidates():
+    """优先按网关当前免费列表挑候选，拉不到清单就用兜底列表。"""
+    url = _models_endpoint(DEFAULT_GATEWAY_BASE)
+    try:
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/json",
+                          "Accept-Encoding": "gzip"},
+            method="GET")
+        with urllib.request.urlopen(req, timeout=20,
+                                    context=ssl.create_default_context()) as resp:
+            raw = resp.read()
+            enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        data = json.loads(raw.decode("utf-8", "replace"))
+        ids = _gateway_model_ids(data)
+        if ids:
+            return ids
+    except Exception:                       # noqa: BLE001 — 清单失败用兜底
+        pass
+    return list(FALLBACK_GATEWAY_MODELS)
+
+
+def _probe_gateway_model(model, timeout=DEFAULT_PROBE_TIMEOUT):
+    """测一次免费模型：必须快速返回正文，且思考真的被关掉。"""
+    payload = {
+        "model": model,
+        "stream": False,
+        "messages": [{"role": "user", "content": "只回复：你好"}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "reasoning": {"enabled": False},
+    }
+    req = urllib.request.Request(
+        _endpoint(DEFAULT_GATEWAY_BASE),
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8",
+                 "Accept": "application/json"},
+        method="POST")
+    started = time.time()
+    ms = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout,
+                                    context=ssl.create_default_context()) as resp:
+            raw = resp.read()
+            enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        ms = int((time.time() - started) * 1000)
+        data = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as exc:
+        ms = int((time.time() - started) * 1000)
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", "replace")
+        except Exception:                   # noqa: BLE001
+            pass
+        if "reasoning is mandatory" in body.lower():
+            return {"model": model, "ok": False, "ms": ms, "error": "模型强制思考"}
+        return {"model": model, "ok": False, "ms": ms,
+                "error": _friendly_http_error(exc.code, body)}
+    except Exception as exc:                # noqa: BLE001
+        ms = int((time.time() - started) * 1000)
+        return {"model": model, "ok": False, "ms": ms,
+                "error": "连不上接口（%s）" % (getattr(exc, "reason", None) or exc)}
+    msg = ((data.get("choices") or [{}])[0].get("message") or {})
+    content = _text_of(msg.get("content"))
+    usage = data.get("usage") or {}
+    rt = ((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    if rt or msg.get("reasoning") or msg.get("reasoning_details"):
+        return {"model": model, "ok": False, "ms": ms, "error": "模型强制思考"}
+    if not content:
+        err = data.get("error")
+        if isinstance(err, dict):
+            err = err.get("message") or json.dumps(err, ensure_ascii=False)
+        return {"model": model, "ok": False, "ms": ms,
+                "error": "没有返回正文：%s" % str(err or "空回复")[:120]}
+    return {"model": model, "ok": True, "ms": ms, "error": "",
+            "preview": content[:20]}
+
+
+def run_default_speedtest():
+    """并发测一遍免费模型，挑一个稳定且能关闭思考的；不活动时直接停。"""
+    global _gw_testing
+    if not default_active():
+        return None
+    with _gw_run_lock:
+        if not default_active():
+            return None
+        _gw_testing = True
+        try:
+            candidates = _default_candidates()
+            if not default_active():
+                return None
+            results = []
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            ex = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ai-gw-probe")
+            futs = {}
+            try:
+                for mid in candidates:
+                    if not default_active():
+                        break
+                    futs[ex.submit(_probe_gateway_model, mid)] = mid
+                for fut in as_completed(futs):
+                    try:
+                        results.append(fut.result())
+                    except Exception as exc:   # noqa: BLE001
+                        results.append({"model": futs[fut], "ok": False,
+                                        "ms": 0, "error": repr(exc)})
+            finally:
+                ex.shutdown(wait=False)
+            # 测速途中被关闭或切到自定义：整轮结果作废，不写盘、不继续。
+            if not default_active():
+                return None
+            now = int(time.time())
+            ok = [r for r in results if r.get("ok")]
+            prev = load_gateway_state()
+            prev_model = str(prev.get("model") or "")
+            if ok:
+                ok.sort(key=lambda r: int(r.get("ms") or 0))
+                best = ok[0]
+                chosen = best
+                # 稳定优先：上次选中的这次也通过、且没有明显慢，就继续用它，避免来回换。
+                for r in ok:
+                    if (r["model"] == prev_model
+                            and int(r["ms"]) <= max(int(best["ms"]) * 1.5,
+                                                    int(best["ms"]) + 800)):
+                        chosen = r
+                        break
+                state = {
+                    "base": DEFAULT_GATEWAY_BASE,
+                    "model": chosen["model"],
+                    "ms": int(chosen.get("ms") or 0),
+                    "tested_at": now,
+                    "next_at": now + DEFAULT_TEST_INTERVAL,
+                    "results": results,
+                    "error": "",
+                }
+            else:
+                errs = [r.get("error") for r in results if r.get("error")]
+                state = dict(prev)
+                state.update({
+                    "base": DEFAULT_GATEWAY_BASE,
+                    "tested_at": now,
+                    "next_at": now + DEFAULT_TEST_INTERVAL,
+                    "results": results,
+                    "error": "默认接口测速失败：" + (errs[0] if errs else "没有可用模型"),
+                })
+                state.setdefault("model", "")
+            with _gw_state_lock:
+                _save_gateway_state(state)
+            return state
+        finally:
+            _gw_testing = False
+
+
+def _default_monitor_loop():
+    while True:
+        try:
+            cfg = load_config()
+            if not default_active(cfg):
+                # 关闭或切到自定义：不测速、不请求，等人再改配置唤醒。
+                _gw_wake.wait()
+                _gw_wake.clear()
+                continue
+            st = load_gateway_state()
+            now = time.time()
+            tested = float(st.get("tested_at") or 0)
+            if tested and now < tested + DEFAULT_TEST_INTERVAL:
+                _gw_wake.wait(tested + DEFAULT_TEST_INTERVAL - now)
+                _gw_wake.clear()
+                continue
+            _gw_wake.clear()
+            run_default_speedtest()
+        except Exception:                   # noqa: BLE001 — 守护线程不能死
+            time.sleep(30)
+
+
+def start_default_monitor():
+    """面板服务启动时调用；线程只在「开启 + 默认接口」时做测速，其余时间休眠。"""
+    global _monitor_enabled, _gw_thread
+    _monitor_enabled = True
+    with _gw_thread_lock:
+        if _gw_thread is not None and _gw_thread.is_alive():
+            _gw_wake.set()
+            return
+        _gw_wake.clear()
+        _gw_thread = threading.Thread(target=_default_monitor_loop,
+                                      name="ai-default-gateway", daemon=True)
+        _gw_thread.start()
+
+
+def _notify_config_saved():
+    if _monitor_enabled:
+        _gw_wake.set()
+
+
 def history_path():
     return os.path.join(os.path.dirname(conf_path()), "ai-history.json")
 
 
-def load_history(now=None):
-    """读回"这次聊天"的消息。超时的那一段直接丢掉，不参与提示词。"""
-    try:
-        with open(history_path(), encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except (OSError, ValueError):
-        return []
-    items = raw.get("messages") if isinstance(raw, dict) else None
-    if not isinstance(items, list):
-        return []
-    now = time.time() if now is None else float(now)
+def _clean_history_items(items):
     out = []
-    for it in items:
+    for it in items or []:
         if not isinstance(it, dict):
             continue
         role = str(it.get("role") or "")
@@ -148,42 +437,208 @@ def load_history(now=None):
             ts = float(it.get("ts") or 0)
         except (TypeError, ValueError):
             ts = 0.0
-        if role not in ("user", "assistant") or not text or not ts:
-            continue
-        if now - ts > HISTORY_GAP_SEC:
+        if role not in ("user", "assistant") or not text:
             continue
         out.append({"role": role, "content": text[:HISTORY_MSG_CHARS], "ts": ts})
-    return out[-HISTORY_TURNS * 2:]
+    return out
 
 
-def save_history(items):
-    body = json.dumps({"messages": items[-HISTORY_TURNS * 2:]},
+def _load_history_state():
+    """读回对话记忆：messages 是原文，summary 是超限后压出来的较早摘要。"""
+    try:
+        with open(history_path(), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {"summary": "", "messages": []}
+    if not isinstance(raw, dict):
+        return {"summary": "", "messages": []}
+    summary = raw.get("summary")
+    summary = summary.strip()[:CONTEXT_SUMMARY_CHARS] if isinstance(summary, str) else ""
+    return {"summary": summary,
+            "messages": _clean_history_items(raw.get("messages"))}
+
+
+def _save_history_state(state):
+    messages = _clean_history_items((state or {}).get("messages"))
+    summary = str((state or {}).get("summary") or "").strip()[:CONTEXT_SUMMARY_CHARS]
+    body = json.dumps({"summary": summary, "messages": messages},
                       ensure_ascii=False, indent=1)
     _atomic_write(history_path(), body + "\n", 0o600)
 
 
+def load_history(now=None):
+    """兼容旧调用：只返回消息原文；摘要由 _load_history_state() 提供。"""
+    return _load_history_state()["messages"]
+
+
+def save_history(items):
+    _save_history_state({"summary": "", "messages": items})
+
+
 def clear_history():
-    """"忘掉刚才"：面板上的按钮和 10 分钟边界都走这里。"""
-    items = []
+    """"忘掉刚才"：面板按钮走这里，一次清掉引擎记忆/状态和旧摘要原文。"""
+    host = _ENGINE_HOST
+    if host is not None:
+        try:
+            host.clear_sync(_engine_storage_dir())
+        except Exception:                              # noqa: BLE001
+            pass
+    else:
+        try:
+            shutil.rmtree(_engine_storage_dir(), ignore_errors=True)
+        except Exception:                              # noqa: BLE001
+            pass
     try:
-        save_history(items)
+        _save_history_state({"summary": "", "messages": []})
     except OSError:
         pass
-    return items
+    return []
 
 
 def remember(question, answer):
     """一问一答记进去。失败只影响"下一句还记不记得"，不影响这次回答。"""
-    items = load_history()
     now = time.time()
-    items.append({"role": "user", "content": str(question)[:HISTORY_MSG_CHARS],
-                  "ts": now})
-    items.append({"role": "assistant", "content": str(answer)[:HISTORY_MSG_CHARS],
-                  "ts": now})
+    with _history_lock:
+        state = _load_history_state()
+        msgs = state["messages"]
+        msgs.append({"role": "user", "content": str(question)[:HISTORY_MSG_CHARS],
+                     "ts": now})
+        msgs.append({"role": "assistant",
+                     "content": str(answer)[:HISTORY_MSG_CHARS], "ts": now})
+        state["messages"] = _clean_history_items(msgs)
+        try:
+            _save_history_state(state)
+        except OSError:
+            pass
+
+
+def estimate_tokens(text):
+    """保守估算 token：非 ASCII 按 1 字 1 token，ASCII 按 3 字符 1 token。"""
+    s = str(text or "")
+    wide = sum(1 for ch in s if ord(ch) >= 0x2E80)
+    return wide + (len(s) - wide + 2) // 3
+
+
+def _history_tokens(state, sys_prompt, prompt):
+    total = estimate_tokens(sys_prompt) + estimate_tokens(prompt) + 8
+    summary = str(state.get("summary") or "")
+    if summary:
+        total += estimate_tokens(summary) + 16
+    for it in state.get("messages") or []:
+        total += estimate_tokens(it.get("content")) + 4
+    return total
+
+
+def _tail_by_tokens(text, budget):
+    if estimate_tokens(text) <= budget:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if estimate_tokens(text[mid:]) <= budget:
+            hi = mid
+        else:
+            lo = mid + 1
+    return text[lo:]
+
+
+def _render_history(items):
+    lines = []
+    for it in items:
+        who = "用户" if it.get("role") == "user" else "助手"
+        lines.append("%s：%s" % (who, it.get("content") or ""))
+    return "\n".join(lines)
+
+
+CONTEXT_COMPRESS_PROMPT = (
+    "你在压缩较早的对话记忆。请合并已有摘要和新增对话，保留用户身份与偏好、"
+    "关键事实、正在做的事、已达成的结论和未完成事项；不要编造。"
+    "用简洁中文输出一段纯文本摘要，300–500 字，不要 markdown、标题或列表。"
+    "只输出摘要正文。"
+)
+
+
+def _summarize_history(model, gateway, url, headers, limit, old_summary, older):
+    body = ""
+    if old_summary:
+        body += "已有摘要：\n%s\n\n" % old_summary
+    body += "新增的较早对话：\n" + _render_history(older)
+    budget = max(4096, CONTEXT_MAX_TOKENS - estimate_tokens(CONTEXT_COMPRESS_PROMPT) - 1024)
+    body = _tail_by_tokens(body, budget)
+    payload = {
+        "model": model,
+        "stream": False,
+        "temperature": 0.2,
+        "max_tokens": 1000,
+        "messages": [
+            {"role": "system", "content": CONTEXT_COMPRESS_PROMPT},
+            {"role": "user", "content": body},
+        ],
+    }
+    payload.update(_thinking_fields("off", gateway=gateway))
+    ok, data, err, _notes = _post_chat(url, headers, payload, limit)
+    if not ok:
+        return "", err
+    msg = ((data.get("choices") or [{}])[0].get("message") or {})
+    text = _text_of(msg.get("content")).strip()
+    if not text:
+        return "", "摘要为空"
+    return text[:CONTEXT_SUMMARY_CHARS], ""
+
+
+def _compress_history(model, gateway, url, headers, limit, state,
+                      sys_prompt, prompt):
+    """把较早对话压成摘要，最近原文保留在预算内；返回新状态和日志信息。"""
+    msgs = list(state.get("messages") or [])
+    recent = []
+    used = 0
+    for it in reversed(msgs):
+        cost = estimate_tokens(it.get("content")) + 4
+        if recent and used + cost > CONTEXT_RECENT_TOKENS:
+            break
+        recent.insert(0, it)
+        used += cost
+    idx = len(msgs) - len(recent)
+    while idx > 0 and msgs[idx].get("role") != "user":
+        idx -= 1
+        recent = msgs[idx:]
+    older = msgs[:idx]
+    info = {"compressed": True, "before": len(msgs), "summarized": 0}
+    summary = str(state.get("summary") or "")
+    if older:
+        new_summary, err = _summarize_history(
+            model, gateway, url, headers, limit, summary, older)
+        if new_summary:
+            summary = new_summary
+            info["summarized"] = len(older)
+        else:
+            info["fallback"] = True
+            info["error"] = str(err or "摘要失败")[:120]
+    new_state = {"summary": summary, "messages": recent}
+    while (new_state["messages"]
+           and _history_tokens(new_state, sys_prompt, prompt) > CONTEXT_MAX_TOKENS):
+        new_state["messages"].pop(0)
+    if (_history_tokens(new_state, sys_prompt, prompt) > CONTEXT_MAX_TOKENS
+            and new_state["summary"]):
+        new_state["summary"] = ""
+    info["after"] = len(new_state["messages"])
+    info["summary"] = bool(new_state["summary"])
     try:
-        save_history(items)
+        _save_history_state(new_state)
     except OSError:
         pass
+    return new_state, info
+
+
+def _fit_history_context(model, gateway, url, headers, limit,
+                         sys_prompt, prompt):
+    """读取历史并在超过 32K 预算时压缩；历史读写加锁防止并发覆盖。"""
+    with _history_lock:
+        state = _load_history_state()
+        if _history_tokens(state, sys_prompt, prompt) <= CONTEXT_MAX_TOKENS:
+            return state, {"compressed": False}
+        return _compress_history(model, gateway, url, headers, limit, state,
+                                 sys_prompt, prompt)
 
 
 _MOOD_TAGS = ("happy", "think", "calm")
@@ -268,6 +723,13 @@ def save_config(patch):
     old_host = _host_of(cur.get("base"))
     old_search_host = _host_of(cur.get("search_base"))
     key_given = bool(str(patch.get("key") or "").strip())
+    # 老调用方只传 base/key/model：按自定义接口处理，保持兼容。
+    if "api_mode" in patch:
+        mode = str(patch.get("api_mode") or "").strip().lower()
+        if mode in API_MODES:
+            cur["api_mode"] = mode
+    elif any(k in patch for k in ("base", "key", "model")):
+        cur["api_mode"] = "custom"
     for k in ("base", "key", "model", "prompt", "timeout", "enabled",
               "search_mode", "search", "search_engine", "search_key",
               "search_base", "weather_city", "reasoning"):
@@ -277,7 +739,7 @@ def save_config(patch):
         if k in ("key", "search_key") and not val:
             continue                # 密钥留空=不改，别把掩码写回去
         cur[k] = val
-    cur["reasoning"] = think_level(cur)     # 非法值一律落回 low
+    cur["reasoning"] = think_level(cur)     # 非法值一律落回 off
     cur["search_mode"] = search_mode(cur)   # 非法值一律落回 server
     cur["enabled"] = "1" if enabled(cur) else "0"
     new_host = _host_of(cur.get("base"))
@@ -299,8 +761,8 @@ def save_config(patch):
     else:
         cur["search_host"] = ""
     body = "".join("%s=%s\n" % (k, cur[k])
-                   for k in ("base", "key", "model", "prompt", "timeout",
-                             "enabled", "search_mode", "search",
+                   for k in ("api_mode", "base", "key", "model", "prompt",
+                             "timeout", "enabled", "search_mode", "search",
                              "search_engine", "search_key", "search_base",
                              "weather_city", "reasoning", "key_host",
                              "search_host"))
@@ -311,6 +773,11 @@ def save_config(patch):
     with _conf_lock:
         _atomic_write(conf_path(), "# fnos-desktop AI 助手配置（0600，勿手工改格式）\n"
                                    + body)
+    _notify_config_saved()
+    try:
+        _notify_engine_config_changed()
+    except Exception:                                  # noqa: BLE001
+        pass
     return cur
 
 
@@ -322,34 +789,67 @@ def _mask(key):
     return key[:4] + "…" + key[-4:]
 
 
+def _effective_search_mode(cfg):
+    """默认网关没有 DeepSeek 服务端搜索工具：server 自动降级为本机检索。"""
+    mode = search_mode(cfg)
+    if api_mode(cfg) == "default" and mode == "server":
+        return "local" if search_on(cfg) else "off"
+    return mode
+
+
 def status(refresh=False):
     """返回配置状态。字段沿用老契约（available / logged_in / account），
     面板与电视端都不用改调用方式。"""
     cfg = load_config()
     on = enabled(cfg)
-    ok = bool(on and cfg["base"] and cfg["model"])
-    err = ""
-    if not on:
-        err = "AI 助手已在面板关闭"
-    elif not cfg["base"]:
-        err = "还没填接口地址（面板「AI 助手」里填 OpenAI 兼容的 /v1 地址）"
-    elif not cfg["model"]:
-        err = "还没填模型名"
-    elif cfg["key"] and not key_for(cfg, cfg["base"]):
-        err = "接口地址换过主机，已存的密钥不再跟着走，请重新填一次密钥"
+    mode = api_mode(cfg)
+    gst = load_gateway_state()
+    gw_model = str(gst.get("model") or "")
+    if mode == "default":
+        base, model = DEFAULT_GATEWAY_BASE, gw_model
+        ok = bool(on and model)
+        if not on:
+            err = "AI 助手已在面板关闭"
+        elif not model:
+            err = str(gst.get("error") or "默认接口正在测速选模型")
+        else:
+            err = ""
+        key_orphaned = False
+    else:
+        base, model = cfg["base"], cfg["model"]
+        ok = bool(on and base and model)
+        if not on:
+            err = "AI 助手已在面板关闭"
+        elif not base:
+            err = "还没填接口地址（面板「AI 助手」里填 OpenAI 兼容的 /v1 地址）"
+        elif not model:
+            err = "还没填模型名"
+        elif cfg["key"] and not key_for(cfg, cfg["base"]):
+            err = "接口地址换过主机，已存的密钥不再跟着走，请重新填一次密钥"
+        else:
+            err = ""
+        key_orphaned = bool(cfg["key"]) and not key_for(cfg, cfg["base"])
     return {"available": ok, "configured": ok, "logged_in": ok,
-            "enabled": on, "search_mode": search_mode(cfg),
-            "account": cfg["model"], "model": cfg["model"],
-            "base": cfg["base"], "key": _mask(cfg["key"]),
+            "enabled": on, "api_mode": mode,
+            "search_mode": _effective_search_mode(cfg),
+            "account": model, "model": model, "base": base,
+            "custom_base": cfg["base"], "custom_model": cfg["model"],
+            "key": _mask(cfg["key"]),
             "has_key": bool(cfg["key"]), "prompt": cfg["prompt"],
-            "key_orphaned": bool(cfg["key"]) and not key_for(cfg, cfg["base"]),
+            "key_orphaned": key_orphaned,
             "timeout": cfg["timeout"], "error": err,
             "reasoning": think_level(cfg),
             "search": search_on(cfg), "search_engine": cfg["search_engine"] or "auto",
             "search_base": cfg["search_base"],
             "has_search_key": bool(cfg["search_key"]),
             "search_key": _mask(cfg["search_key"]),
-            "weather_city": cfg["weather_city"]}
+            "weather_city": cfg["weather_city"],
+            "default_model": gw_model,
+            "default_ms": int(gst.get("ms") or 0),
+            "default_tested_at": int(gst.get("tested_at") or 0),
+            "default_next_at": int(gst.get("next_at") or 0),
+            "default_testing": default_testing(),
+            "default_error": str(gst.get("error") or "")}
 
 
 def search_on(cfg=None):
@@ -457,11 +957,12 @@ def _post_chat(url, headers, payload, limit, attempts=3):
             if exc.code == 429 and attempt + 1 < attempts:
                 time.sleep(1.5)
                 continue
-            has_think = any(k in payload for k in ("reasoning_effort", "thinking"))
+            has_think = any(k in payload for k in ("reasoning_effort", "thinking", "reasoning"))
             if (exc.code == 400 and has_think and _rejects_think_arg(err_body)
                     and attempt + 1 < attempts):
                 payload.pop("reasoning_effort", None)
                 payload.pop("thinking", None)
+                payload.pop("reasoning", None)
                 notes["dropped_think"] = True
                 body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 continue
@@ -491,22 +992,28 @@ def _post_chat(url, headers, payload, limit, attempts=3):
 # 思考强度：low / medium / high 走 OpenAI 的 reasoning_effort，off 走
 # thinking.type=disabled，auto 什么都不传（老网关、非思考模型更安全）。
 THINK_LEVELS = ("low", "medium", "high", "off", "auto")
-THINK_DEFAULT = "low"
+THINK_DEFAULT = "off"
 
 
 def think_level(cfg=None):
-    """取思考强度。缺省、写错、大写一律落回 low —— 默认低思考度。"""
+    """取思考强度。缺省、写错一律落回 off —— 默认关闭思考。"""
     cfg = cfg if isinstance(cfg, dict) else load_config()
     val = str(cfg.get("reasoning") or "").strip().lower()
     return val if val in THINK_LEVELS else THINK_DEFAULT
 
 
-def _thinking_fields(level):
-    """思考强度 → chat/completions 请求体里要加的字段。"""
+def _thinking_fields(level, gateway=False):
+    """思考强度 → chat/completions 请求体里要加的字段。
+
+    Kilo 网关（OpenRouter 兼容）用 reasoning.enabled=false 关思考；DeepSeek 等
+    自定义接口沿用 thinking.type=disabled。
+    """
     level = level if level in THINK_LEVELS else THINK_DEFAULT
     if level in ("low", "medium", "high"):
         return {"reasoning_effort": level}
     if level == "off":
+        if gateway:
+            return {"reasoning": {"enabled": False}}
         return {"thinking": {"type": "disabled"}}
     return {}
 
@@ -756,9 +1263,31 @@ def _friendly_http_error(code, body):
     return "接口返回 HTTP %d：%s" % (code, body[:200] or "无内容")
 
 
-def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
-        **_ignored):
-    """问一句，返回 (ok, text, meta)。
+def _wait_default_model(timeout=15.0):
+    """默认接口还没选好模型时等后台测速一轮；非面板进程则同步测一轮。"""
+    st = load_gateway_state()
+    if st.get("model"):
+        return str(st["model"])
+    if not default_active():
+        return ""
+    if not _monitor_enabled:
+        run_default_speedtest()
+        return str(load_gateway_state().get("model") or "")
+    _gw_wake.set()
+    deadline = time.time() + timeout
+    while time.time() < deadline and default_active():
+        st = load_gateway_state()
+        if st.get("model"):
+            return str(st["model"])
+        if (int(st.get("tested_at") or 0) and not default_testing()):
+            break
+        time.sleep(0.2)
+    return str(load_gateway_state().get("model") or "")
+
+
+def _ask_direct(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
+                **_ignored):
+    """直接单次调用接口（语音路由与无历史探测用）。
 
     ok=False 时 text 是给人看的原因；meta 里只有耗时、字数、模型，面板拿它
     显示「2.3 秒 / 86 字」。search=False 给 route() 用：让它专心判断指令，
@@ -768,9 +1297,16 @@ def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
     if not enabled(cfg):
         return (False, "AI 助手已在面板关闭",
                 {"disabled": True, "seconds": 0.0, "chars": 0})
-    base, model = cfg["base"], cfg["model"]
-    if not base or not model:
-        return False, status()["error"] or "AI 助手还没配置接口地址和模型", {}
+    kind = api_mode(cfg)
+    if kind == "default":
+        base = DEFAULT_GATEWAY_BASE
+        model = _wait_default_model()
+        if not model:
+            return False, status()["error"] or "默认接口正在测速选模型，请稍后再试", {}
+    else:
+        base, model = cfg["base"], cfg["model"]
+        if not base or not model:
+            return False, status()["error"] or "AI 助手还没配置接口地址和模型", {}
     url = _endpoint(base)
     sys_prompt = sys_prompt or cfg["prompt"] or DEFAULT_PROMPT
     live = ""
@@ -786,7 +1322,15 @@ def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
                   "今天的区间和降水概率都用上面的数字，不要改写，也不要补上面"
                   "没给的数字；最多再加一句穿衣或带伞的提醒。")
     level = think_level(cfg)
-    mode = search_mode(cfg) if search is None else ("server" if search else "off")
+    if search is None:
+        mode = search_mode(cfg)
+        # 默认网关没有 DeepSeek 服务端搜索：只在确实要新鲜信息时走本机检索，
+        # 普通闲聊不联网，避免每次提问都等检索拖慢回答。
+        if kind == "default" and mode == "server":
+            mode = ("local" if (search_on(cfg) and _needs_fresh(prompt) and not live)
+                    else "off")
+    else:
+        mode = "server" if search else "off"
     smeta = {"mode": mode}
     if mode == "local":
         ctx, smeta = _search_context(cfg, prompt)
@@ -797,19 +1341,43 @@ def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
         limit = float(cfg["timeout"] or 0) or float(timeout or DEFAULT_TIMEOUT)
     except (TypeError, ValueError):
         limit = float(timeout or DEFAULT_TIMEOUT)
+    headers = {"Content-Type": "application/json; charset=utf-8",
+               "Accept": "application/json"}
+    key = "" if kind == "default" else key_for(cfg, base)
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    elif kind != "default" and cfg["key"]:
+        # 有 Key，但它属于另一台主机：宁可这次答不出来，也不把它送出去。
+        return (False,
+                "接口地址已经不是填密钥时那一台了（%s），已存的 Key 不会带来。"
+                "请在面板「AI 助手」里重新填一次地址和密钥。"
+                % (_host_of(base) or base), {})
+    started = time.time()
 
-    # 多轮：把"这次聊天"里最近的几句原样带上，模型才接得住"刚才那个""再说一遍"。
+    # 多轮：保留到 32K 上下文预算；超限时让当前模型压缩较早对话为摘要。
     # route() 走 use_history=False —— 判指令不需要上下文，带了只会更爱跑偏。
-    hist = load_history() if use_history else []
+    hist_state = {"summary": "", "messages": []}
+    ctx_info = {"limit": CONTEXT_MAX_TOKENS}
+    if use_history:
+        hist_state, cinfo = _fit_history_context(
+            model, kind == "default", url, headers, limit, sys_prompt, prompt)
+        ctx_info.update(cinfo)
+    hist = hist_state["messages"]
+    ctx_info["tokens"] = _history_tokens(hist_state, sys_prompt, prompt)
+    system_content = sys_prompt
+    if hist_state.get("summary"):
+        system_content = (sys_prompt
+                          + "\n\n更早对话摘要（供延续上下文，不要复述）：\n"
+                          + hist_state["summary"])
     payload = {
         "model": model,
         "stream": False,
-        "messages": ([{"role": "system", "content": sys_prompt}]
+        "messages": ([{"role": "system", "content": system_content}]
                      + [{"role": it["role"], "content": it["content"]}
                         for it in hist]
                      + [{"role": "user", "content": prompt}]),
     }
-    payload.update(_thinking_fields(level))
+    payload.update(_thinking_fields(level, gateway=(kind == "default")))
     # 联网工具的声明本身就是一千个 token（schema），纯常识题不该为此付钱：
     # 实测「NAS 和硬盘盒有什么区别」带 tools 时 prompt 1047，不带只有 47。
     # 只在问题明显要新鲜信息、并且本机没拿到实况时才声明。
@@ -823,19 +1391,6 @@ def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
             # 一次没搜、答「我无法获取实时天气」）。想既关思考又能搜，
             # 只能显式把 tool_choice 摆回 auto。
             payload["tool_choice"] = "auto"
-    headers = {"Content-Type": "application/json; charset=utf-8",
-               "Accept": "application/json"}
-    key = key_for(cfg, base)
-    if key:
-        headers["Authorization"] = "Bearer " + key
-    elif cfg["key"]:
-        # 有 Key，但它属于另一台主机：宁可这次答不出来，也不把它送出去。
-        return (False,
-                "接口地址已经不是填密钥时那一台了（%s），已存的 Key 不会带来。"
-                "请在面板「AI 助手」里重新填一次地址和密钥。"
-                % (_host_of(base) or base), {})
-
-    started = time.time()
     ok, data, err, notes = _post_chat(url, headers, payload, limit)
     dropped = dict(notes or {})       # 累计：后面还可能再发几次
     if not ok:
@@ -846,7 +1401,7 @@ def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
     if notes.get("dropped_tools") and mode == "server":
         ctx, lmeta = _search_context(cfg, prompt)
         if ctx:
-            payload["messages"][0]["content"] = sys_prompt + "\n\n" + ctx
+            payload["messages"][0]["content"] = system_content + "\n\n" + ctx
             ok, data, err, _ = _post_chat(url, headers, payload, limit)
             if not ok:
                 return False, err, {}
@@ -903,8 +1458,754 @@ def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
     level_used = "auto" if dropped.get("dropped_think") else level
     meta = {"seconds": seconds, "chars": len(text), "stopped": "http",
             "model": model, "reasoning": level_used, "search": smeta,
-            "usage": usage, "mood": mood, "turns": len(hist) // 2}
+            "usage": usage, "mood": mood,
+            "turns": sum(1 for it in hist if it.get("role") == "user"),
+            "context": ctx_info}
     return True, text, meta
+
+
+# ---- AI Character Engine 适配层 ------------------------------------------
+# 角色、记忆、情绪和状态持久化交给开源项目 ai-character-engine；
+# 本模块继续负责面板/语音入口、Kilo 默认网关、自定义 API、联网与思考开关。
+ENGINE_DIR_NAME = "ai-character-engine"
+ENGINE_ID = "ai-character-engine"
+ENGINE_VERSION = "1.6.0"
+ENGINE_BACKGROUND_WORKERS = ("emotion", "mood", "memory", "summary")
+_ENGINE_ROOT = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native", ENGINE_DIR_NAME)
+_ENGINE_IMPORT_ERROR = None
+_ENGINE_SYMBOLS = None
+_ENGINE_HOST = None
+_ENGINE_HOST_LOCK = threading.Lock()
+
+
+def _engine_storage_dir():
+    return os.path.join(os.path.dirname(conf_path()), "ai_character")
+
+
+def _load_engine_symbols():
+    """按需加载随包内置的 ai_character_engine，避免拖慢面板冷启动。"""
+    global _ENGINE_SYMBOLS, _ENGINE_IMPORT_ERROR
+    if _ENGINE_SYMBOLS is not None:
+        return _ENGINE_SYMBOLS
+    if _ENGINE_IMPORT_ERROR is not None:
+        raise RuntimeError(_ENGINE_IMPORT_ERROR)
+    try:
+        if _ENGINE_ROOT not in sys.path:
+            sys.path.insert(0, _ENGINE_ROOT)
+        from ai_character_engine.character.profile import CharacterProfile
+        from ai_character_engine.companion import (
+            CharacterCompanion, CompanionSettings,
+        )
+        from ai_character_engine.context.builder import ContextBuilder
+        from ai_character_engine.context.budget import ContextBudget
+        from ai_character_engine.llm.models import LLMResponse
+    except Exception as exc:                           # noqa: BLE001
+        _ENGINE_IMPORT_ERROR = "AI Character Engine 没加载：%r" % (exc,)
+        raise RuntimeError(_ENGINE_IMPORT_ERROR) from exc
+    _ENGINE_SYMBOLS = {
+        "CharacterProfile": CharacterProfile,
+        "CharacterCompanion": CharacterCompanion,
+        "CompanionSettings": CompanionSettings,
+        "ContextBuilder": ContextBuilder,
+        "ContextBudget": ContextBudget,
+        "LLMResponse": LLMResponse,
+    }
+    return _ENGINE_SYMBOLS
+
+
+def _engine_profile(CharacterProfile, custom_prompt):
+    custom = str(custom_prompt or "").strip()
+    if custom:
+        return CharacterProfile(id="douya", name="豆芽", description=custom)
+    return CharacterProfile(
+        id="douya",
+        name="豆芽",
+        description=(
+            "住在用户电视桌面上的一个小女孩：有点懒、话不多，被问了才认真答，"
+            "不主动凑热闹，也不装可爱。回答语音提问，只回答问题本身：不要执行操作、"
+            "不要读写文件、不要给与本机系统有关的命令步骤。"
+        ),
+        personality=["有点懒", "话不多", "被问了才认真答", "不主动凑热闹", "不装可爱"],
+        speaking_style=[
+            "正文 60 字以内（气泡只有三行），纯文本，不要 markdown、不要列表、不要分点",
+            "直接说内容，不要「好的」「当然」「让我来看看」这类开场，也不要复述问题",
+        ],
+        rules=[
+            "开头必须先给一个情绪标签，只能从 [mood:happy]、[mood:think]、"
+            "[mood:calm] 里挑一个——有意思、被夸、轻松的话题用 happy，"
+            "需要想一下、比较、算数用 think，其余用 calm。"
+        ],
+    )
+
+
+def _engine_mood_to_tv(emotion):
+    e = str(emotion or "").strip().lower()
+    if e in ("happy", "joyful", "excited", "glad", "pleased"):
+        return "happy"
+    if e in ("sad", "angry", "worried", "embarrassed", "surprised",
+             "anxious", "upset", "lonely"):
+        return "think"
+    return "calm"
+
+
+def _extract_reply_mood(raw_text, emotion):
+    """兼容豆芽的 [mood:xxx] 前缀；没写标签时用引擎当前情绪兜底。"""
+    raw = str(raw_text or "").strip()
+    if raw and re.search(r"[\[【(（]\s*mood\s*[:：]", raw, re.I):
+        mood, body = parse_mood(raw)
+        return mood, body or raw
+    return _engine_mood_to_tv(emotion), raw
+
+
+def _strip_reply_mood(raw_text):
+    body = parse_mood(raw_text)[1]
+    return body or str(raw_text or "").strip()
+
+
+class _EngineLLM:
+    """把引擎的 LLMClient.generate() 接到现有 Kilo / 自定义 OpenAI 兼容接口。
+
+    复用 _post_chat() 的兼容降级（不认思考参数/联网工具时摘掉重发），
+    不引入 openai / python-dotenv 依赖。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cfg = {}
+        self._url = ""
+        self._headers = {}
+        self._model = ""
+        self._gateway = False
+        self._level = "off"
+        self._limit = float(DEFAULT_TIMEOUT)
+        self._mode = "off"
+        self._use_tools = False
+        self._has_live = False
+        self._prompt = ""
+        self._fg = {}
+
+    def configure_turn(self, cfg, *, url, headers, model, gateway, limit,
+                       mode, use_tools, has_live, prompt):
+        with self._lock:
+            self._cfg = dict(cfg or {})
+            self._url = url
+            self._headers = dict(headers or {})
+            self._model = model
+            self._gateway = bool(gateway)
+            self._level = think_level(cfg)
+            try:
+                self._limit = float(limit or DEFAULT_TIMEOUT)
+            except (TypeError, ValueError):
+                self._limit = float(DEFAULT_TIMEOUT)
+            self._mode = mode or "off"
+            self._use_tools = bool(use_tools)
+            self._has_live = bool(has_live)
+            self._prompt = str(prompt or "")
+            self._fg = {
+                "usage": {}, "dropped_think": False, "search_mode": self._mode,
+                "retried": False, "searched": False, "calls": 0,
+                "citations": [], "error": "",
+            }
+
+    def foreground_meta(self):
+        with self._lock:
+            return dict(self._fg or {})
+
+    def _snapshot(self):
+        with self._lock:
+            return (dict(self._cfg), self._url, dict(self._headers),
+                    self._model, self._gateway, self._level, self._limit,
+                    self._mode, self._use_tools, self._has_live,
+                    self._prompt)
+
+    @staticmethod
+    def _is_foreground(messages):
+        if not messages:
+            return False
+        first = messages[0]
+        if getattr(first, "role", "") != "system":
+            return False
+        content = str(getattr(first, "content", "") or "")
+        return content.startswith("You are ") and "Character description:" in content
+
+    @staticmethod
+    def _to_openai(messages):
+        """转换成 OpenAI chat 消息；引擎的私有状态注记并入 system 消息。
+
+        一些 OpenAI 兼容服务不接受额外 system 或 event 角色，合并后更稳；
+        豆芽的 system 提示里仍保留「Character context」原文供模型参考。
+        """
+        system_parts = []
+        out = []
+        for m in messages:
+            role = str(getattr(m, "role", "user") or "user")
+            content = str(getattr(m, "content", "") or "")
+            if role == "system":
+                system_parts.append(content)
+                continue
+            if role == "user" and content.startswith("Character context for this turn."):
+                # 引擎按 transcript 布局把私有状态注记插在最新消息前；并入
+                # 唯一 system 消息，兼容要求单 system 的接口和旧调试契约。
+                system_parts.append(content)
+                continue
+            if role == "event":
+                out.append({"role": "user", "content": "[环境事件] " + content})
+            elif role == "tool":
+                tr = getattr(m, "tool_result", None)
+                text = str(getattr(tr, "output", "") or content)
+                out.append({"role": "user", "content": "[工具结果] " + text})
+            elif role == "assistant":
+                out.append({"role": "assistant", "content": content})
+            else:
+                out.append({"role": "user", "content": content})
+        system_text = "\n\n".join(x for x in system_parts if x.strip())
+        return [{"role": "system", "content": system_text}] + out
+
+    @staticmethod
+    def _payload(messages, model, level, gateway, tools=False):
+        payload = {
+            "model": model,
+            "stream": False,
+            "messages": messages,
+        }
+        payload.update(_thinking_fields(level, gateway=gateway))
+        if tools:
+            payload["tools"] = [dict(SERVER_SEARCH_TOOL)]
+            if level == "off":
+                # thinking=disabled 会把服务端工具一并关掉，显式摆回 auto。
+                payload["tool_choice"] = "auto"
+        return payload
+
+    def _generate_sync(self, messages, tools=None):
+        (cfg, url, headers, model, gateway, level, limit, mode,
+         use_tools, has_live, prompt) = self._snapshot()
+        foreground = self._is_foreground(messages)
+        openai_msgs = self._to_openai(messages)
+        # 只有前台回复才带联网工具；后台记忆/情绪提取保持纯 JSON 任务。
+        tools_on = bool(foreground and use_tools)
+        payload = self._payload(openai_msgs, model, level, gateway, tools=tools_on)
+        ok, data, err, notes = _post_chat(url, headers, payload, limit)
+        dropped_think = bool((notes or {}).get("dropped_think"))
+        dropped_tools = bool((notes or {}).get("dropped_tools"))
+        usage = {}
+        search_mode = mode
+        searched = False
+        calls = 0
+        cites = []
+        retried = False
+
+        if dropped_tools and foreground and mode == "server":
+            # 上游不认 tools（多数中转、Ollama）：退回本机检索补进系统提示。
+            ctx, lmeta = ("", {})
+            try:
+                ctx, lmeta = _search_context(cfg, prompt)
+            except Exception:                          # noqa: BLE001
+                ctx, lmeta = "", {}
+            if ctx:
+                msgs2 = [dict(m) for m in openai_msgs]
+                msgs2[0]["content"] = msgs2[0].get("content", "") + "\n\n" + ctx
+                payload2 = self._payload(msgs2, model, level, gateway, tools=False)
+                ok2, data2, err2, notes2 = _post_chat(
+                    url, headers, payload2, limit)
+                dropped_think = dropped_think or bool(
+                    (notes2 or {}).get("dropped_think"))
+                if ok2:
+                    ok, data, err = ok2, data2, err2
+                    usage = _usage_add(usage, _usage_of(data))
+                    search_mode = "local-fallback"
+                    lmeta = dict(lmeta or {})
+                else:
+                    ok, err = False, err2
+            else:
+                search_mode = "server-unsupported"
+            # 已经走过本机检索回退，不再触发下方「先联网」补问。
+            tools_on = False
+
+        if not ok:
+            if foreground:
+                with self._lock:
+                    self._fg["error"] = str(err or "接口请求失败")
+                    self._fg["search_mode"] = search_mode
+                    self._fg["dropped_think"] = dropped_think
+            raise RuntimeError(str(err or "接口请求失败"))
+
+        usage = _usage_add(usage, _usage_of(data))
+        msg = ((data.get("choices") or [{}])[0].get("message") or {})
+        text = _text_of(msg.get("content"))
+        server_calls = msg.get("server_tool_calls") or []
+        cites = _citations_of(msg)
+        calls = len(server_calls)
+        searched = bool(server_calls)
+
+        # 服务端一次都没搜、问题又要新鲜信息 → 补问一次，明说要联网。
+        if (foreground and tools_on and mode == "server" and not calls
+                and not cites and not has_live
+                and _needs_fresh(prompt)):
+            msgs2 = [dict(m) for m in openai_msgs]
+            for m in reversed(msgs2):
+                if m.get("role") == "user":
+                    m["content"] = (
+                        "先联网搜索确认最新信息，再简短回答（不超过 60 字）："
+                        + str(m.get("content") or ""))
+                    break
+            payload2 = self._payload(msgs2, model, level, gateway, tools=True)
+            ok2, data2, err2, notes2 = _post_chat(
+                url, headers, payload2, limit)
+            dropped_think = dropped_think or bool(
+                (notes2 or {}).get("dropped_think"))
+            retried = True
+            if ok2:
+                usage = _usage_add(usage, _usage_of(data2))
+                data = data2
+                msg = ((data.get("choices") or [{}])[0].get("message") or {})
+                text = _text_of(msg.get("content"))
+                server_calls = msg.get("server_tool_calls") or []
+                cites = _citations_of(msg)
+                calls = len(server_calls)
+                searched = bool(server_calls)
+
+        if foreground:
+            with self._lock:
+                self._fg["usage"] = _usage_add(self._fg.get("usage") or {}, usage)
+                self._fg["dropped_think"] = (
+                    bool(self._fg.get("dropped_think")) or dropped_think)
+                self._fg["search_mode"] = search_mode
+                self._fg["retried"] = bool(self._fg.get("retried")) or retried
+                self._fg["searched"] = searched
+                self._fg["calls"] = calls
+                self._fg["citations"] = cites
+
+        if not text:
+            err_obj = data.get("error") if isinstance(data, dict) else None
+            if isinstance(err_obj, dict):
+                err_obj = err_obj.get("message") or json.dumps(
+                    err_obj, ensure_ascii=False)
+            err = "接口没有返回内容：%s" % (str(err_obj or "空的 choices")[:200])
+            if foreground:
+                with self._lock:
+                    self._fg["error"] = err
+            raise RuntimeError(err)
+
+        LLMResponse = _ENGINE_SYMBOLS["LLMResponse"]
+        return LLMResponse(
+            text=text,
+            model=model,
+            input_tokens=int(usage.get("prompt") or 0),
+            output_tokens=int(usage.get("completion") or 0),
+            metadata={
+                "foreground": foreground,
+                "search_mode": search_mode,
+                "searched": searched,
+                "calls": calls,
+                "citations": cites,
+                "retried": retried,
+                "dropped_think": dropped_think,
+                "usage": usage,
+            },
+        )
+
+    async def generate(self, messages, *, tools=None):
+        return await asyncio.to_thread(self._generate_sync, messages, tools)
+
+
+class _CharacterEngineHost:
+    """常驻后台事件循环，串行驱动 CharacterCompanion 并持久化状态。"""
+
+    def __init__(self):
+        self._loop = None
+        self._thread = None
+        self._loop_ready = threading.Event()
+        self._loop_lock = threading.Lock()
+        self._companion = None
+        self._adapter = None
+        self._builder = None
+        self._key = None
+        self._op_lock = None
+        self._close_done = threading.Event()
+
+    def _ensure_loop(self):
+        with self._loop_lock:
+            if self._loop is not None and self._loop.is_running():
+                return self._loop
+            self._loop_ready.clear()
+
+            def run():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                self._loop_ready.set()
+                loop.run_forever()
+
+            self._thread = threading.Thread(
+                target=run, name="ai-character-engine", daemon=True)
+            self._thread.start()
+            if not self._loop_ready.wait(5.0) or self._loop is None:
+                raise RuntimeError("AI Character Engine 后台循环没启动")
+            return self._loop
+
+    def _make_context_builder(self, eng):
+        Base = eng["ContextBuilder"]
+        Budget = eng["ContextBudget"]
+
+        class _TVContextBuilder(Base):
+            def __init__(self):
+                super().__init__(budget=Budget(
+                    context_window_tokens=CONTEXT_MAX_TOKENS,
+                    reserved_output_tokens=2048,
+                    recent_history_target_tokens=CONTEXT_RECENT_TOKENS,
+                    max_memory_tokens=4096,
+                    max_belief_tokens=1024,
+                    max_goal_tokens=1024,
+                ))
+                self.host_note = ""
+
+            def build_system_prompt(self, character, state=None):
+                base = super().build_system_prompt(character, state)
+                if self.host_note:
+                    return base + "\n\n" + self.host_note
+                return base
+
+        return _TVContextBuilder()
+
+    async def _close_current(self):
+        comp = self._companion
+        self._companion = None
+        self._adapter = None
+        self._builder = None
+        self._key = None
+        if comp is not None:
+            try:
+                comp.retire()
+                await comp.close()
+            except Exception:                          # noqa: BLE001
+                pass
+
+    async def _ensure_companion(self, cfg, limit):
+        eng = _load_engine_symbols()
+        storage = _engine_storage_dir()
+        prompt = str(cfg.get("prompt") or "")
+        key = (storage, prompt)
+        if self._companion is not None and self._key == key:
+            return
+        await self._close_current()
+        os.makedirs(storage, exist_ok=True)
+        adapter = _EngineLLM()
+        builder = self._make_context_builder(eng)
+        profile = _engine_profile(eng["CharacterProfile"], prompt)
+        Settings = eng["CompanionSettings"]
+        settings = Settings(
+            emotion_every=1,
+            reply_check_every=0,
+            mood_every=2,
+            memory_every=2,
+            memory_conflicts=False,
+            goal_every=0,
+            reflection_every=0,
+            summary_every=6,
+            self_memory_every=0,
+            user_state_every=0,
+            diary_every_hours=0,
+            character_development=False,
+            call_timeout_seconds=150.0,
+            foreground_patience_seconds=30.0,
+            max_history_messages=40,
+            memories_recalled=40,
+            conversations_kept=4,
+            language="中文",
+        )
+        # 只开启记忆/情绪所需的后台认知，避免免费网关每轮被大量额外请求淹没。
+        background = {name: adapter for name in ENGINE_BACKGROUND_WORKERS}
+        comp = eng["CharacterCompanion"](
+            character=profile,
+            llm=adapter,
+            background_llm=background,
+            storage_dir=storage,
+            settings=settings,
+            context_builder=builder,
+        )
+        self._companion = comp
+        self._adapter = adapter
+        self._builder = builder
+        self._key = key
+
+    async def _ask_async(self, cfg, prompt, host_note, mode, use_tools,
+                         has_live, base, model, kind, url, headers, limit):
+        if self._op_lock is None:
+            self._op_lock = asyncio.Lock()
+        async with self._op_lock:
+            await self._ensure_companion(cfg, limit)
+            comp = self._companion
+            adapter = self._adapter
+            builder = self._builder
+            adapter.configure_turn(
+                cfg, url=url, headers=headers, model=model,
+                gateway=(kind == "default"), limit=limit, mode=mode,
+                use_tools=use_tools, has_live=has_live, prompt=prompt,
+            )
+
+            def set_note():
+                builder.host_note = host_note
+
+            set_note()
+            try:
+                result = await comp.reply(
+                    prompt,
+                    conversation_id="tv",
+                    remember_as=_strip_reply_mood,
+                    before_turn=set_note,
+                )
+            except Exception as exc:                   # noqa: BLE001
+                fg = adapter.foreground_meta()
+                err = fg.get("error") or ("AI 助手出错：%s" % str(exc)[:200])
+                return {"ok": False, "error": err, "meta": {}}
+
+            snap = comp.snapshot()
+            raw = str(result.text or "")
+            mood, text = _extract_reply_mood(raw, snap.emotion)
+            trace = result.context_trace
+            dropped_hist = int(getattr(trace, "dropped_history_messages", 0) or 0)
+            dropped_mem = int(getattr(trace, "dropped_memories", 0) or 0)
+            included_hist = int(getattr(trace, "included_history_messages", 0) or 0)
+            recalls = result.retrieved_memories or ()
+            has_summary = any(
+                getattr(getattr(rm, "record", None), "kind", "")
+                == "conversation_summary" for rm in recalls
+            )
+            context_info = {
+                "limit": CONTEXT_MAX_TOKENS,
+                "tokens": int(getattr(trace, "estimated_total_tokens", 0) or 0),
+                "compressed": dropped_hist > 0 or dropped_mem > 0,
+                "summarized": dropped_hist,
+                "summary": has_summary,
+                "included_history_messages": included_hist,
+                "included_memories": int(getattr(trace, "included_memories", 0) or 0),
+            }
+            fg = adapter.foreground_meta()
+            fg["emotion"] = snap.emotion
+            fg["context"] = context_info
+            fg["turns"] = max(0, included_hist // 3)
+            return {"ok": True, "text": text, "mood": mood, "meta": fg}
+
+    def ask_sync(self, cfg, prompt, host_note, mode, use_tools, has_live,
+                 base, model, kind, url, headers, limit, wait_timeout):
+        start = time.time()
+        try:
+            loop = self._ensure_loop()
+        except Exception as exc:                       # noqa: BLE001
+            return False, str(exc), {}
+        fut = asyncio.run_coroutine_threadsafe(
+            self._ask_async(cfg, prompt, host_note, mode, use_tools,
+                            has_live, base, model, kind, url, headers, limit),
+            loop)
+        try:
+            res = fut.result(timeout=wait_timeout)
+        except Exception as exc:                       # noqa: BLE001
+            try:
+                if not fut.done():
+                    fut.cancel()
+            except Exception:                          # noqa: BLE001
+                pass
+            if exc.__class__.__name__ in (
+                    "TimeoutError", "concurrent.futures.TimeoutError"):
+                msg = "回答超时（%.0f 秒），模型可能太慢或网络不通。" % wait_timeout
+            else:
+                msg = "AI 助手出错：%s" % str(exc)[:200]
+            return False, msg, {"seconds": round(time.time() - start, 1)}
+
+        if not res.get("ok"):
+            meta = {"seconds": round(time.time() - start, 1)}
+            meta.update(res.get("meta") or {})
+            return False, res.get("error") or "AI 助手出错", meta
+
+        fg = res.get("meta") or {}
+        smeta = {"mode": fg.get("search_mode") or mode,
+                 "tools": bool(use_tools)}
+        if fg.get("retried"):
+            smeta["retried"] = True
+        if smeta["mode"] == "server":
+            smeta.update({
+                "searched": bool(fg.get("searched")),
+                "calls": int(fg.get("calls") or 0),
+                "citations": list(fg.get("citations") or []),
+            })
+        elif smeta["mode"] == "local-fallback":
+            smeta["searched"] = True
+        level = think_level(cfg)
+        level_used = "auto" if fg.get("dropped_think") else level
+        usage = dict(fg.get("usage") or {})
+        meta = {
+            "seconds": round(time.time() - start, 1),
+            "chars": len(res.get("text") or ""),
+            "stopped": "http",
+            "model": model,
+            "reasoning": level_used,
+            "search": smeta,
+            "usage": usage,
+            "mood": res.get("mood") or "calm",
+            "turns": int(fg.get("turns") or 0),
+            "context": fg.get("context") or {"limit": CONTEXT_MAX_TOKENS},
+            "engine": ENGINE_ID,
+        }
+        return True, res.get("text") or "", meta
+
+    async def _retire_async(self):
+        if self._op_lock is None:
+            self._op_lock = asyncio.Lock()
+        async with self._op_lock:
+            await self._close_current()
+
+    def request_retire(self):
+        """配置变更/关闭时取消在跑的后台认知任务；下次提问再懒加载新配置。"""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self._retire_async(), loop)
+        except Exception:                              # noqa: BLE001
+            pass
+
+    async def _clear_async(self, storage):
+        if self._op_lock is None:
+            self._op_lock = asyncio.Lock()
+        async with self._op_lock:
+            await self._close_current()
+            shutil.rmtree(storage, ignore_errors=True)
+
+    def clear_sync(self, storage):
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._clear_async(storage), loop)
+                fut.result(timeout=15.0)
+                return
+            except Exception:                          # noqa: BLE001
+                pass
+        shutil.rmtree(storage, ignore_errors=True)
+
+    async def _close_async(self):
+        try:
+            if self._op_lock is None:
+                self._op_lock = asyncio.Lock()
+            async with self._op_lock:
+                await self._close_current()
+        finally:
+            self._close_done.set()
+            asyncio.get_running_loop().stop()
+
+    def close_sync(self):
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            self._close_done.clear()
+            try:
+                asyncio.run_coroutine_threadsafe(self._close_async(), loop)
+                self._close_done.wait(5.0)
+                if self._thread is not None:
+                    self._thread.join(timeout=1.0)
+            except Exception:                          # noqa: BLE001
+                pass
+
+
+def _get_engine_host():
+    global _ENGINE_HOST
+    with _ENGINE_HOST_LOCK:
+        if _ENGINE_HOST is None:
+            _ENGINE_HOST = _CharacterEngineHost()
+        return _ENGINE_HOST
+
+
+def _notify_engine_config_changed():
+    host = _ENGINE_HOST
+    if host is not None:
+        host.request_retire()
+
+
+def shutdown_engine():
+    """测试/进程收尾用：关闭后台事件循环与角色引擎。"""
+    global _ENGINE_HOST
+    with _ENGINE_HOST_LOCK:
+        host = _ENGINE_HOST
+        _ENGINE_HOST = None
+    if host is not None:
+        host.close_sync()
+
+
+def ask(prompt, timeout=None, sys_prompt=None, search=None, use_history=True,
+        **_ignored):
+    """AI 助手问答：多轮角色/记忆/状态走 AI Character Engine。
+
+    返回 (ok, text, meta)，保持面板/语音既有契约；route() 与无历史探测
+    仍走 _ask_direct() 单次直连，避免把指令判定写进角色记忆。
+    """
+    if sys_prompt or not use_history:
+        return _ask_direct(prompt, timeout=timeout, sys_prompt=sys_prompt,
+                           search=search, use_history=use_history, **_ignored)
+    try:
+        cfg = load_config()
+        if not enabled(cfg):
+            return (False, "AI 助手已在面板关闭",
+                    {"disabled": True, "seconds": 0.0, "chars": 0})
+        kind = api_mode(cfg)
+        if kind == "default":
+            base = DEFAULT_GATEWAY_BASE
+            model = _wait_default_model()
+            if not model:
+                return (False, status()["error"] or "默认接口正在测速选模型，请稍后再试", {})
+        else:
+            base, model = cfg["base"], cfg["model"]
+            if not base or not model:
+                return (False, status()["error"] or "AI 助手还没配置接口地址和模型", {})
+        url = _endpoint(base)
+        headers = {"Content-Type": "application/json; charset=utf-8",
+                   "Accept": "application/json"}
+        key = "" if kind == "default" else key_for(cfg, base)
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        elif kind != "default" and cfg["key"]:
+            return (False,
+                    "接口地址已经不是填密钥时那一台了（%s），已存的 Key 不会带来。"
+                    "请在面板「AI 助手」里重新填一次地址和密钥。"
+                    % (_host_of(base) or base), {})
+        live = ""
+        today = ""
+        if search is not False:
+            today = _today_line()
+            live = _weather_line(cfg, prompt)
+        level = think_level(cfg)
+        if search is None:
+            mode = search_mode(cfg)
+            if kind == "default" and mode == "server":
+                mode = ("local" if (search_on(cfg) and _needs_fresh(prompt) and not live)
+                        else "off")
+        else:
+            mode = "server" if search else "off"
+        host_note = today
+        if live:
+            host_note = (host_note + "\n本机刚取到的实况（以此为准，不要采用搜索里的旧天气）："
+                         + live
+                         + "\n天气问题就照着上面这句复述：温度、天气现象、湿度、体感、"
+                           "今天的区间和降水概率都用上面的数字，不要改写，也不要补上面"
+                           "没给的数字；最多再加一句穿衣或带伞的提醒。")
+            host_note = host_note.strip()
+        elif mode == "local":
+            ctx, _lmeta = _search_context(cfg, prompt)
+            if ctx:
+                host_note = (host_note + "\n\n" + ctx).strip()
+        try:
+            limit = float(cfg["timeout"] or 0) or float(timeout or DEFAULT_TIMEOUT)
+        except (TypeError, ValueError):
+            limit = float(timeout or DEFAULT_TIMEOUT)
+        use_tools = bool(mode == "server" and _needs_fresh(prompt) and not live)
+        host = _get_engine_host()
+        wait_timeout = max(5.0, limit + 15.0)
+        return host.ask_sync(
+            cfg, prompt, host_note, mode, use_tools, bool(live),
+            base, model, kind, url, headers, limit, wait_timeout)
+    except Exception as exc:                           # noqa: BLE001
+        return False, "AI 助手出错：%s" % str(exc)[:200], {}
+
 
 
 _ROUTE_CMD_KEYS = ("cmd", "command", "operation")
@@ -949,8 +2250,9 @@ def route(prompt, timeout=None, context=""):
     sys_prompt = ROUTE_PROMPT
     if str(context or "").strip().lower() == "music":
         sys_prompt = sys_prompt + "\n" + ROUTE_CONTEXT_MUSIC
-    ok, text, meta = ask(prompt, timeout=timeout, sys_prompt=sys_prompt,
-                          search=False, use_history=False)
+    ok, text, meta = ask(prompt, timeout=timeout,
+                         sys_prompt=sys_prompt, search=False,
+                         use_history=False)
     if not ok:
         return False, {"kind": "error", "text": text}, meta
     payload = _parse_route(text)

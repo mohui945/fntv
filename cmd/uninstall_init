@@ -1,10 +1,16 @@
 #!/bin/bash
-# 卸载前（包用户）：只停止本应用自己的守护进程/子进程，不杀系统进程。
+# 卸载前（包用户）：停止本应用守护进程并清理仍残留的孤儿进程。
 set -u
 APPDEST="${TRIM_APPDEST:-/var/apps/fnos-desktop/target}"
 [ -d "${APPDEST}/server" ] || APPDEST="${APPDEST}/target"
 export FNOS_TV_PACKAGE_MODE=1
+export FNOS_TV_APPDEST="$APPDEST"
 if [ -f "${APPDEST}/server/fnos_tv_bundle.py" ]; then
     /usr/bin/python3 "${APPDEST}/server/fnos_tv_bundle.py" stop >/dev/null 2>&1 || true
+fi
+# supervisor 退出后仍可能有脱离进程组的子进程（随包 pulseaudio、pactl
+# subscribe、GPU 探测等），这里只按本应用命令特征清理当前包用户的残留。
+if [ -f "${APPDEST}/server/fnos_tv_uninstall.py" ]; then
+    /usr/bin/python3 "${APPDEST}/server/fnos_tv_uninstall.py" --stop >/dev/null 2>&1 || true
 fi
 exit 0

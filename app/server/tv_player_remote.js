@@ -11,6 +11,9 @@
  */
 (function () {
   "use strict";
+  var TYPO = (window.__FNTV_TYPO && window.__FNTV_TYPO.roles) ||
+    { caption: 16, label: 18, body: 22, subtitle: 26, title: 30, heading: 40, display: 46 };
+  function tpx(name, fallback) { return ((TYPO[name] || fallback) + "px"); }
   // 登录页不跑重型注入：tv_inject/tv_native/tv_player_remote 加起来 66KB，
   // 在 NAS 的 Vue 登录页上会拖慢首屏（实测表单要 30 多秒才渲染出来），
   // 登录页只需要 tv_login_helper.js。
@@ -63,7 +66,7 @@
     if (!ST.osd) {
       ST.osd = doc.createElement("div");
       ST.osd.style.cssText = "position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);" +
-        "background:rgba(0,0,0,.75);color:#fff;font-size:30px;padding:18px 42px;border-radius:14px;" +
+        "background:rgba(0,0,0,.75);color:#fff;font-size:" + tpx("title", 30) + ";padding:18px 42px;border-radius:14px;" +
         "z-index:2147483600;pointer-events:none;transition:opacity .3s;";
       (doc.body || doc.documentElement).appendChild(ST.osd);
     }
@@ -123,7 +126,7 @@
     style.textContent = [
       "#gtv-player-bar { background: linear-gradient(180deg, rgba(10,11,13,0) 0%, rgba(10,11,13,.82) 34%, rgba(10,11,13,.97) 100%);",
       "  padding: 44px 96px 46px; }",
-      "#gtv-player-bar .gtv-time { font-size: 22px; color: #9aa0a6; margin-bottom: 14px;",
+      "#gtv-player-bar .gtv-time { font-size: " + tpx("body", 22) + "; color: #9aa0a6; margin-bottom: 14px;",
       "  font-variant-numeric: tabular-nums; letter-spacing: .5px; }",
       "#gtv-player-bar .gtv-time .gtv-cur { color: #fff; font-weight: 600; }",
       "#gtv-player-bar .gtv-progress { position: relative; height: 8px; background: rgba(255,255,255,.18);",
@@ -143,7 +146,7 @@
       "  transition: transform .12s ease, background .15s ease, color .15s ease; }",
       "#gtv-player-bar .gtv-pbtn-icon { width: 34px; height: 34px; }",
       "#gtv-player-bar .gtv-pbtn-icon svg { width: 100%; height: 100%; display: block; }",
-      "#gtv-player-bar .gtv-pbtn-label { font-size: 20px; }",
+      "#gtv-player-bar .gtv-pbtn-label { font-size: " + tpx("label", 18) + "; }",
       "#gtv-player-bar .gtv-pbtn.gtv-pbtn-hl { transform: translateY(-8px) scale(1.08);",
       "  color: #fff; background: rgba(74,163,255,.16); border-color: rgba(74,163,255,.55);",
       "  box-shadow: 0 14px 40px rgba(0,0,0,.55); }",
@@ -249,12 +252,12 @@
       ST.bar.appendChild(ST.epOverlay);
     }
     var eps = collectEpisodes();
-    var html = '<div style="font-size:30px;font-weight:600;margin-bottom:28px;">选集</div>';
+    var html = '<div style="font-size:' + tpx("title", 30) + ';font-weight:600;margin-bottom:28px;">选集</div>';
     html += '<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:24px;">';
     eps.forEach(function (ep, i) {
       html += '<div class="gtv-ep" data-i="' + i + '" style="border-radius:12px;padding:12px;' +
               'background:rgba(255,255,255,.06);">' +
-              '<div style="font-size:20px;color:#fff;overflow:hidden;white-space:nowrap;' +
+              '<div style="font-size:' + tpx("body", 22) + ';color:#fff;overflow:hidden;white-space:nowrap;' +
               'text-overflow:ellipsis;">' + escHtml(ep.title || ("第 " + (i + 1) + " 集")) + '</div></div>';
     });
     html += '</div>';

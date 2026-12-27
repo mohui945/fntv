@@ -28,8 +28,8 @@ def test_apps_module_has_no_launcher_global_dependency():
             top_imports.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             top_imports.append(node.module or "")
-    allowed = {"glob", "json", "os", "re", "shlex", "time", "urllib.parse",
-               "fntv_contracts"}
+    allowed = {"glob", "json", "os", "re", "shlex", "subprocess", "time",
+               "urllib.parse", "fntv_contracts"}
     assert set(top_imports) <= allowed, top_imports
 
 

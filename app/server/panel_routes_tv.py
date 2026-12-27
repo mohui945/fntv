@@ -50,19 +50,10 @@ class TVRoutesMixin:
                 if isinstance(n, str) and n in names]
         # BUG-3 修复：GET 不再写盘。fixed_icons>0 只说明响应里补了图标，
         # 落盘由 sync 循环（持同一把锁）完成，最坏延迟 60 秒。
-        warn = {"needs_nas_login": False, "apps": []}
-        try:
-            have_cred = self.services.nas.has_credentials()
-            if not have_cred:
-                gw = _P.gateway_thirdparty_names()
-                hit = [a.get("name") for a in apps
-                       if a.get("name") in gw]
-                if hit:
-                    warn = {"needs_nas_login": True, "apps": hit}
-        except Exception:
-            pass
+        # 每个应用各自登录：不再用相册账号预警或代填第三方网关应用
         self._json({"ok": True, "apps": apps, "home": home,
-                    "warning": warn, "conf_path": _P.TV_APPS_CONF})
+                    "warning": {"needs_nas_login": False, "apps": []},
+                    "conf_path": _P.TV_APPS_CONF})
         return
 
     def _get_tv_plugins(self, path=None, query=None, data=None):

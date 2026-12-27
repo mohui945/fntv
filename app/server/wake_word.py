@@ -910,16 +910,19 @@ class Listener:
         self.source = ""
         self.wav_path = wav or ""
         self.wav_fh = None
-        # 设备热插拔（tv_audio_devices 的订阅线程置位）：主循环每帧看一眼，
-        # 变成立刻复核输入源，而不是等下面那 15 秒一次的配置复核
+        # 设备热插拔（tv_audio_devices 的事件线程置位）：主循环每帧看一眼，
+        # 变成立刻复核输入源，不再按时间节流。
         self._dev_dirty = False
-        self._dev_checked_at = 0.0
+        self._dev_event = threading.Event()
 
     # --- 模型
     def load_model(self):
         if self.model is not None:
             return self.model
         model_dir = str(self.cfg.get("vosk_model") or "").strip()
+        if model_dir and not os.path.isdir(model_dir):
+            log("配置的 Vosk 目录不存在，改用默认目录：%s" % model_dir)
+            model_dir = ""
         if not model_dir:
             for _m in DEFAULT_VOSK_MODELS:
                 if _m.is_dir():
@@ -1020,9 +1023,10 @@ class Listener:
                 return
             except Exception as exc:        # noqa: BLE001
                 if first:
-                    log("暂时没有可用的麦克风（%s），等设备出现，期间不退出" % exc)
+                    log("暂时没有可用的麦克风（%s），等设备事件，期间不退出" % exc)
                     first = False
-                time.sleep(2.0)
+                self._dev_event.wait(1.0)
+                self._dev_event.clear()
         raise RuntimeError("已收到停止信号")
 
     # --- 输入源复核
@@ -1064,9 +1068,8 @@ class Listener:
 
     def _run(self):
         self.load_model()
-        self.open_mic_wait()
-        # 设备事件订阅：只置标志，不动状态机——回调在工作线程里跑，
-        # 这里改成直接去合输入源会和主线程抢 parecord 句柄。
+        # 先起事件订阅再等麦克风：开机没插 USB 麦克风时也能在插上那一刻
+        # 被事件唤醒，而不是靠 sleep 轮询。回调只置标志，不动状态机。
         if not self.wav_path:
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1074,10 +1077,12 @@ class Listener:
 
                 def _mark(_kinds):
                     self._dev_dirty = True
+                    self._dev_event.set()
 
                 tad.DeviceWatch(_mark, log=log).start()
             except Exception as exc:        # noqa: BLE001
                 log("设备监听没起来（不影响唤醒）：%s" % exc)
+        self.open_mic_wait()
         rec = self.new_recognizer()
         floor = -70.0
         tail_until = 0.0
@@ -1109,14 +1114,9 @@ class Listener:
                 rec = self.new_recognizer()
                 continue
 
-            # 设备热插拔：插上/拔掉声卡、音响、USB 麦克风立刻复核输入源。
-            # 以前只能等下面那 15 秒一次的配置复核，用户拔了麦克风再插回来，
-            # 中间十几秒唤醒词是聋的（「语音唤醒又用不了了」多半就是这段）。
-            # 2 秒一次就够：改音量也会刷 change 事件，没必要每帧都去合 pactl
-            if (self._dev_dirty
-                    and time.monotonic() - self._dev_checked_at > 2.0):
+            # 设备热插拔：事件到达后下一帧立刻复核输入源（不再按 2 秒节流）。
+            if self._dev_dirty:
                 self._dev_dirty = False
-                self._dev_checked_at = time.monotonic()
                 if self.resync_source():
                     rec = self.new_recognizer()
 

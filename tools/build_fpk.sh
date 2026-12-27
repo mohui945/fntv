@@ -59,6 +59,8 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/voice_trigger.py" \
     "$ROOT/app/server/music_voice.py" \
     "$ROOT/app/server/fnos_tv_voice_intent.py" \
+    "$ROOT/app/server/fnos_tv_uninstall.py" \
+    "$ROOT/app/server/fnos_tv_diag.py" \
     "$ROOT/app/server/fnos_tv_voice_registry.py" \
     "$ROOT/app/server/voice_call.py" \
     "$ROOT/app/server/tv_voice_register.py" \
@@ -356,6 +358,7 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "server/panel_install.py", "server/panel_audio.py",
                  "server/panel_display.py", "server/panel_voice.py",
                  "server/panel_static.py", "server/hw_driver.py",
+                 "server/fnos_tv_diag.py",
                  "server/fnos-tv-launcher.py",
                  "server/fnos_tv_launcher_processes.py",
                  "server/fnos_tv_launcher_display.py",
@@ -376,7 +379,8 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "lib/fntv_contracts/__init__.py", "lib/fntv_contracts/ports.py",
                  "lib/fntv_contracts/paths.py", "lib/fntv_contracts/api.py",
                  "lib/fntv_contracts/apps.py", "lib/fntv_contracts/boot.py",
-                 "lib/fntv_contracts/deps.py", "server/panel_deps.py",
+                 "lib/fntv_contracts/deps.py", "lib/fntv_contracts/typography.py",
+                 "server/panel_deps.py",
                  "www/album/static/js/app.js",
                  "www/files/server.py",
                  "www/files/static/index.html",
@@ -409,7 +413,8 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "lib/fntv_contracts/api.py",
                  "lib/fntv_contracts/apps.py",
                  "lib/fntv_contracts/state.py",
-                 "lib/fntv_contracts/nav.py"):
+                 "lib/fntv_contracts/nav.py",
+                 "lib/fntv_contracts/typography.py"):
         assert need in inner, "app.tgz 缺少 " + need
     # P2：随包第三方声明、许可证全文与随包契约必须一致
     assert "server/voice-assets/THIRD_PARTY_NOTICES.md" in inner, "缺少语音资源第三方声明"

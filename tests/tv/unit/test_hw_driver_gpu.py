@@ -85,3 +85,28 @@ def test_short_gpu_label(drm):
     gpus = drm._drm_gpus()
     assert gpus[0]["label"] == "AMD Oland"
     assert gpus[1]["label"] == "Intel HD Graphics 500"
+
+
+def test_virtual_bochs_gpu_is_software_only_not_i965_mismatch(tmp_path, monkeypatch):
+    """虚拟机 bochs 显卡没有 renderD 节点：应识别为软件解码，不拿 card0 误报 i965。"""
+    drm = tmp_path / "drm"
+    drm.mkdir()
+    dev = _mkdev(tmp_path, "0000:00:02.0", "0x1234", True, "bochs-drm")
+    card = drm / "card0"
+    card.mkdir()
+    (card / "device").symlink_to(dev)
+    conn = drm / "card0-Virtual-1"
+    conn.mkdir()
+    (conn / "status").write_text("connected\n")
+    spec = importlib.util.spec_from_file_location("hw_driver_vm_test", MODULE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "DRM_ROOT", str(drm))
+    monkeypatch.setattr(mod, "_run", lambda cmd, timeout=20: (0, "00:02.0 VGA compatible controller: Device [1234:1111]\n"))
+    out = mod._probe_va_child()
+    assert out["ok"] is False
+    assert out["software_only"] is True
+    assert "软件解码" in out["error"]
+    gpus = mod._drm_gpus()
+    assert gpus[0]["label"] == "虚拟机显卡（bochs）"
+    assert mod._va_candidate_nodes() == []

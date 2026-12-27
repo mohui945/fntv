@@ -357,6 +357,70 @@ def parse_command(text: str, context: str = "") -> dict:
     return {"action": "none", "query": "", "raw": raw}
 
 
+_APP_OPEN_PREFIX_RE = re.compile(
+    r"^(?:请|帮我|给我|我要|我想要|我想|打开|启动|进入|切到|去看)+")
+_APP_TRAIL_RE = re.compile(r"(?:吧|啊|呀|一下|看看)$")
+_APP_NEG_RE = re.compile(r"(?:关闭|关掉|退出|别开|不要开|退掉)")
+
+
+def _app_index(names):
+    out, seen = [], set()
+    for raw in names or []:
+        name = str(raw or "").strip()
+        key = normalize(name)
+        if name and key and key not in seen:
+            seen.add(key)
+            out.append((name, key))
+    return out
+
+
+def _match_app_key(candidate, apps):
+    for name, key in apps:
+        if candidate == key:
+            return name
+    best, best_len = "", 0
+    for name, key in apps:
+        hit = (key in candidate) or (len(candidate) >= 3 and candidate in key)
+        if hit and len(key) > best_len:
+            best, best_len = name, len(key)
+    return best
+
+
+def match_app_command(text, names):
+    """明确「打开/启动/进入 + 应用名」或整句就是应用名。
+
+    ASR 结果常带句号（「打开相册。」）、空格或全角符号，必须先用
+    normalize 归一化再比，不能拿原始字符串裸相等。部分应用名只在句首
+    有明确打开动词时才允许包含匹配，避免「播放相册」被当成打开相册。
+    """
+    full = normalize(text)
+    if not full or _APP_NEG_RE.search(full):
+        return ""
+    candidate = _APP_OPEN_PREFIX_RE.sub("", full)
+    candidate = _APP_TRAIL_RE.sub("", candidate)
+    if not candidate:
+        return ""
+    apps = _app_index(names)
+    for name, key in apps:
+        if candidate == key:
+            return name
+    if candidate == full:
+        return ""
+    return _match_app_key(candidate, apps)
+
+
+def match_app(text, names):
+    """非明确打开句的兜底应用名匹配（失败/否定一律返回空）。"""
+    full = normalize(text)
+    if not full or _APP_NEG_RE.search(full):
+        return ""
+    candidate = _APP_OPEN_PREFIX_RE.sub("", full)
+    candidate = _APP_TRAIL_RE.sub("", candidate)
+    if not candidate:
+        return ""
+    return _match_app_key(candidate, _app_index(names))
+
+
 def _channel_alias(query: str) -> str:
     q = _cn_numbers(normalize(query))
     m = re.search(r"(?:cctv|央视|中央)[-\s]?(\d{1,2}\+?)(?:台|套|频道)?", q)

@@ -130,7 +130,7 @@ def test_agent_skips_wake_when_screen_on(monkeypatch):
 
 def test_agent_all_input_paths_pre_wake():
     src = open(AGENT, encoding="utf-8").read()
-    fn = src.split("def _apply(req):", 1)[1].split("\nAPP_VERSION", 1)[0]
+    fn = src.split("def _apply(req", 1)[1].split("\nAPP_VERSION", 1)[0]
     for branch in ('if t == "key":', 'if t == "pointer":',
                    'if t == "click":', 'if t == "scroll":'):
         body = fn.split(branch, 1)[1].split("\n    if t ==", 1)[0]

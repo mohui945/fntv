@@ -23,7 +23,7 @@ from ui.widgets import draw_text
 LEFT_W = 555
 TITLE_X = 63
 TITLE_Y = 76
-TITLE_F = 48
+TITLE_F = T.role("heading")
 
 NAV_X = 57
 NAV_TOP = 193
@@ -38,9 +38,9 @@ GROUP_DESC_Y = (130, 634)
 OPT_TOP = (180, 684)
 OPT_H = 85
 OPT_STEP = 118
-OPT_F = 26
-GROUP_TITLE_F = 32
-DESC_F = 24
+OPT_F = T.role("subtitle")
+GROUP_TITLE_F = T.role("title")
+DESC_F = T.role("body")
 OPT_TEXT_X = 56        # 选项文字相对行左边距
 CHECK_RIGHT = 60       # ✓ 相对行右边距
 
@@ -54,7 +54,7 @@ SWITCH_W = 930
 SWITCH_Y0 = 165
 SWITCH_STEP = 124
 SWITCH_H = 99
-SWITCH_F = 26
+SWITCH_F = T.role("subtitle")
 
 PANEL_BG = QColor("#15171b")
 ROW_BG = QColor("#222428")

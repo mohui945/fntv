@@ -4,25 +4,7 @@
         "items": [
             {
                 "type": "tips",
-                "helpText": "本应用提供 TV 电视桌面（遥控器操作）。安装会通过 apt 把 X 服务、lightdm、openbox 与 Qt6 WebEngine 等依赖装到系统分区，需要 NAS 能访问系统软件源；期间 NAS 的文件与网络服务不受影响。"
-            },
-            {
-                "type": "text",
-                "field": "wizard_user",
-                "label": "桌面登录用户名（留空自动选第一个普通用户）",
-                "initValue": "",
-                "rules": [
-                    {
-                        "pattern": "^$|^[a-z_][a-z0-9_-]{0,31}$",
-                        "message": "用户名为小写字母/数字/下划线，1～32 位，或留空"
-                    }
-                ]
-            },
-            {
-                "type": "switch",
-                "field": "wizard_root_login",
-                "label": "允许 root 直接登录图形界面（不建议）",
-                "initValue": "false"
+                "helpText": "老米TV桌面自带运行环境（cage + XWayland / Qt），以专用包用户 fnos-desktop 运行，不需要安装系统桌面或改动系统分区。"
             },
             {
                 "type": "switch",
@@ -34,12 +16,6 @@
                 "type": "switch",
                 "field": "wizard_autostart",
                 "label": "开机自动启动桌面（安装完成后立即进入，建议保持开启）",
-                "initValue": "true"
-            },
-            {
-                "type": "switch",
-                "field": "wizard_stop_deps",
-                "label": "关闭桌面时一并停用依赖桌面的服务",
                 "initValue": "true"
             }
         ]

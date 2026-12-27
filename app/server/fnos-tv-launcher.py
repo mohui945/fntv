@@ -78,6 +78,11 @@ if _DEBUG_CDP:
           "本机任何账号都能接管电视会话；排查完请删掉这个环境变量并重启桌面",
           flush=True)
 
+# 软件渲染 WebEngine 帧呈现兜底：没有真实显示 GPU（虚拟机 bochs/llvmpipe）
+# 或用户关闭硬件加速时，Chromium 合成的新帧不会自动提交到 XWayland 窗口，
+# 屏幕会停在首帧。此时由软件呈现定时器周期性轻推窗口重绘。
+WEB_SOFTWARE_PRESENT = False
+
 import threading
 import time
 import sys as _sys
@@ -93,7 +98,7 @@ _LAUNCHER_DIR = os.path.dirname(os.path.abspath(__file__))
 if _LAUNCHER_DIR not in _sys.path:
     _sys.path.insert(0, _LAUNCHER_DIR)
 import fnos_tv_launcher_processes as _process_supervision
-from fntv_contracts import api as C_API, apps as C_APPS, nav as C_NAV, paths as C_PATHS, ports as C_PORTS, state as C_STATE
+from fntv_contracts import api as C_API, apps as C_APPS, nav as C_NAV, paths as C_PATHS, ports as C_PORTS, state as C_STATE, typography as C_TYPO
 import tempfile
 
 from PyQt6.QtCore import (QByteArray, QCoreApplication, QDateTime, QEvent, QObject,
@@ -186,7 +191,6 @@ def _rotate_quiet(path, limit=2 * 1024 * 1024, keep=1):
     except OSError:
         pass
 
-
 WAKE_SCRIPT = "/usr/local/bin/fnos-tv-wake-word.py"
 WAKE_LOG = "/tmp/fnos-tv-wake.out"
 # 识别服务单元的标准输出（它自己另外写 /tmp/fnos-tv-asr-<uid>.log）。
@@ -196,7 +200,7 @@ ASR_OUT_LOG = "/tmp/fnos-tv-asr.out"
 # 路径发过去拿文字；服务没起来时 voice_input.py 会自动回退本地加载。
 ASR_SERVER = "/usr/local/bin/fnos-tv-asr-server.py"
 ASR_SOCKET = "/tmp/fnos-tv-asr-%d.sock" % os.getuid()
-ASR_PROTOCOL = 5            # 和 voice_asr_server.py 的 PROTOCOL 对齐（5 = SenseVoice 指令 + Vosk 仅唤醒/排障）
+ASR_PROTOCOL = 6            # 和 voice_asr_server.py 的 PROTOCOL 对齐（6 = 指令识别 + 冷却/预热控制）
 # 常驻子服务（唤醒词 / 识别服务 / 本地后端 / 遥控代理）的重启与退避
 # 2.7.83 起不在启动器里算了：它们都是 systemd 用户单元（fntv-voice@wake、
 # fntv-voice@asr、fntv-side@<name>、fntv-remote），
@@ -228,7 +232,6 @@ VOICE_APP = {"name": "语音助手", "type": "voice", "icon": ""}
 CTL_SOCKET = "fnos-tv-ctl-%d" % os.getuid()
 # 宠物气泡说完后再挂多久（毫秒）：立刻收掉会让人来不及看最后一句
 BUBBLE_LINGER_MS = 2200
-
 
 class _NoVolume:
     """tv_volume 缺失时的替身。
@@ -296,7 +299,6 @@ class _NoVolume:
         def poll(self):
             return []
 
-
 try:
     import tv_volume       # 系统音量 + 会话级音量键抓取（唯一实现，别处不许再写 pactl）
 except Exception as _tv_exc:                    # noqa: BLE001 —— 缺文件不该拖垮桌面
@@ -344,7 +346,6 @@ TEST_STATE_PORT = int(os.environ.get("FNOS_TV_TEST_PORT") or 9334)
 IS_TEST = os.environ.get("FNOS_TV_TEST") == "1"
 IS_DEBUG = IS_TEST or os.environ.get("FNOS_TV_DEBUG") == "1"
 
-
 def _version():
     """版本号只有 manifest 一个来源，代码里不再写常量（曾与包版本脱节）。"""
     for path in MANIFEST_CANDIDATES:
@@ -359,7 +360,6 @@ def _version():
         except OSError:
             continue
     return "unknown"
-
 
 VERSION = _version()
 
@@ -381,7 +381,7 @@ WIDESCREEN_MODES = ["1920x1080", "1600x900", "1280x720"]
 DEFAULT_APPS = C_APPS.builtin_apps(with_source=False)
 
 # 应用可用性与原生启动命令校验拆到显式模块 fnos_tv_launcher_apps.py。
-from fnos_tv_launcher_apps import _native_argv, filter_available
+from fnos_tv_launcher_apps import _native_argv, filter_available, tv_status_snapshot, tv_status_tick
 
 # 卡片配色循环：无图标时按序取色画字，比全灰一列好认
 TILE_COLORS = ["#2b7de9", "#e67e22", "#27ae60", "#8e44ad",
@@ -401,7 +401,6 @@ HOME_COLS = getattr(_home_grid, "HOME_COLS", 5)
 HOME_ROWS = getattr(_home_grid, "HOME_ROWS", 4)
 MAX_HOME_TILES = HOME_COLS * HOME_ROWS
 
-
 # 输入/遥控路由与按键探针脚本拆到显式模块 fnos_tv_launcher_input.py。
 from fnos_tv_launcher_input import (
     BACK_PROBE_JS,
@@ -419,28 +418,20 @@ from fnos_tv_launcher_input import (
 
 
 # ---------------------------------------------------------------- UI 缩放
-# 原生首页是「按屏幕比例」算尺寸的（home_metrics：unit = 屏宽/9.3），换分辨率
-# 会自己变大；网页视图不会——各网页应用和 tv_inject.js 的 CSS 全是**固定 px、
-# 按 1080p 写的**。不补一个倍数，4K 上媒体库海报就只有屏宽的 6%（1080p 是 12%），
-# 用户看到的就是「分辨率高了，显示反而变小了」。
-#
-# 这里的坑是「逻辑像素」：Qt 报的 geometry 是逻辑尺寸，而 dpr 由 Xft.dpi 决定。
-# 这台机器 Xft.dpi=144 → dpr 恒 1.5，1080p 下 geometry.height()=720、4K 下 1440。
-# Chromium 渲染 CSS px 时还会再乘一次 dpr，所以正确的倍数是 **逻辑高/1080**
-# （1080p→0.667、4K→1.333），物理像素正好是「1080p 设计稿 × 物理高/1080」。
-# 以前按「物理高/1080 再取 0.25 的倍数」算：dpr=1 时对，dpr=1.5 时 1080p 得 0.75
-# （网页大 12.5%）、4K 得 1.25（小 6%），跟原生首页的比例对不上。
-UI_ZOOM_BASE_H = 1080
-UI_ZOOM_MIN = 0.5
-UI_ZOOM_MAX = 3.0
+# 原生/网页字号统一走公共契约（1080p 设计稿按屏高缩放，0.6~4.0 钳制）。
+UI_ZOOM_BASE_H = C_TYPO.BASE_HEIGHT
+UI_ZOOM_MIN = C_TYPO.MIN_SCALE
+UI_ZOOM_MAX = C_TYPO.MAX_SCALE
+
+
+def font_px_role(role, widget=None):
+    scr = widget.screen() if widget is not None else QApplication.primaryScreen()
+    h = int(scr.geometry().height()) if scr is not None else 0
+    return C_TYPO.role_px(role, C_TYPO.scale_for_height(h or 1080), 8)
 
 
 def ui_zoom_factor(screen_h, override=None):
-    """按屏幕**逻辑**高度算网页缩放倍数（纯函数，可单测）。
-
-    1080p（逻辑 720）-> 0.667，4K（逻辑 1440）-> 1.333。
-    override 来自 FNOS_TV_UI_ZOOM，`off`/`1`/`1.5` 都可以；非法值忽略。
-    """
+    """网页缩放（纯函数）：按公共字号契约定封顶，FNOS_TV_UI_ZOOM 可现场覆盖。"""
     if isinstance(override, str):
         ov = override.strip().lower()
         if ov in ("off", "no", "none", "0"):
@@ -450,15 +441,15 @@ def ui_zoom_factor(screen_h, override=None):
         except ValueError:
             val = 0.0
         if val > 0:
-            return max(UI_ZOOM_MIN, min(UI_ZOOM_MAX, val))
+            return C_TYPO.clamp_scale(val)
     try:
         h = float(screen_h or 0)
     except (TypeError, ValueError):
         h = 0.0
     if h <= 0:
         return 1.0
-    factor = round(h / UI_ZOOM_BASE_H, 3)
-    return max(UI_ZOOM_MIN, min(UI_ZOOM_MAX, factor))
+    return round(C_TYPO.scale_for_height(h), 3)
+
 
 # 返回键探针：页面自己处理(HANDLED) / 页面是应用首页(ROOT) / 都不会(NOT)
 # ---------------------------------------------------------------- 配置
@@ -531,7 +522,8 @@ def inject_js():
                       "live": C_PORTS.LIVE,
                       "sites": C_NAV.payload()["sites"]},
                      ensure_ascii=False)
-    return "window.__FNTV_PORTS = %s;\n%s" % (cfg, TV_INJECT_JS)
+    return ("window.__FNTV_PORTS = %s;\nwindow.__FNTV_TYPO = %s;\n%s"
+            % (cfg, json.dumps(C_TYPO.payload(), ensure_ascii=False), TV_INJECT_JS))
 # 光鸭云盘（127.0.0.1:8767）登录页：二维码必须**有人点一下**「获取登录二维码」
 # 才会生成，而电视上光标是隐藏的、遥控器没有指针 —— 于是永远停在
 # 「点击右侧刷新 获取登录二维码」，用户看到的就是「打不开」。
@@ -976,6 +968,9 @@ from fnos_tv_launcher_processes import (
     NATIVE_APP_CMDS,
     NATIVE_APP_MARKERS,
     NATIVE_APP_NOT,
+    mpv_idle_active,
+    mpv_playing_sock,
+    native_proc_playing,
     _proc_children_map,
     _proc_cmdline,
     _pids_with_arg,
@@ -1392,7 +1387,7 @@ class ElevatedOsd(QLabel):
     全屏 ARGB 窗口会直接显示成整屏黑（实测踩过）。
     """
 
-    def __init__(self, host, font_px=34, pad="20px 60px"):
+    def __init__(self, host, font_px=None, pad="20px 60px"):
         super().__init__(None,
                          Qt.WindowType.Tool
                          | Qt.WindowType.FramelessWindowHint
@@ -1401,6 +1396,8 @@ class ElevatedOsd(QLabel):
                          | Qt.WindowType.WindowTransparentForInput
                          | Qt.WindowType.WindowDoesNotAcceptFocus)
         self._host = host
+        if font_px is None:
+            font_px = font_px_role("title", host)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setStyleSheet(
@@ -1457,7 +1454,7 @@ class MuteBadge(QLabel):
 
     RAISE_MS = 1500
 
-    def __init__(self, host, font_px=36):
+    def __init__(self, host, font_px=None):
         super().__init__(None,
                          Qt.WindowType.Tool
                          | Qt.WindowType.FramelessWindowHint
@@ -1466,6 +1463,8 @@ class MuteBadge(QLabel):
                          | Qt.WindowType.WindowTransparentForInput
                          | Qt.WindowType.WindowDoesNotAcceptFocus)
         self._host = host
+        if font_px is None:
+            font_px = font_px_role("title", host)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # 为什么是实色而不是半透明圆角：这台机器的 override-redirect 小窗口
@@ -1618,17 +1617,17 @@ class VoiceOverlay(QWidget):
 
     # ---- 尺寸
     def _u(self):
-        return self._scale if self._scale > 0 else max(1.0, self.height() / 1080.0)
+        return self._scale if self._scale > 0 else C_TYPO.scale_for_height(self.height())
 
     def _f_title(self, u):
         f = QFont("Noto Sans CJK SC")
-        f.setPixelSize(int(32 * u))
+        f.setPixelSize(C_TYPO.role_px("title", u, 8))
         f.setBold(True)
         return f
 
     def _f_detail(self, u):
         f = QFont("Noto Sans CJK SC")
-        f.setPixelSize(int(21 * u))
+        f.setPixelSize(C_TYPO.role_px("body", u, 8))
         return f
 
     @staticmethod
@@ -2298,22 +2297,22 @@ class AnswerCard(QWidget):
 
     # ---- 字体
     def _u(self):
-        return max(1.0, self.height() / 1080.0)
+        return C_TYPO.scale_for_height(self.height())
 
     def _f_title(self, u):
         f = QFont("Noto Sans CJK SC")
-        f.setPixelSize(int(34 * u))
+        f.setPixelSize(C_TYPO.role_px("title", u, 8))
         f.setBold(True)
         return f
 
     def _f_body(self, u):
         f = QFont("Noto Sans CJK SC")
-        f.setPixelSize(int(30 * u))
+        f.setPixelSize(C_TYPO.role_px("body", u, 8))
         return f
 
     def _f_small(self, u):
         f = QFont("Noto Sans CJK SC")
-        f.setPixelSize(int(20 * u))
+        f.setPixelSize(C_TYPO.role_px("caption", u, 8))
         return f
 
     # ---- 排版
@@ -2533,7 +2532,8 @@ class VirtualKeyboard(QWidget):
 
     def _btn_style(self, bg="rgba(255,255,255,0.10)"):
         return ("QPushButton{background:%s;border:none;border-radius:8px;"
-                "color:#fff;font-size:18px;}" % bg) + \
+                "color:#fff;font-size:%dpx;}"
+                % (bg, font_px_role("label", self))) + \
             "QPushButton:focus{background:#2b7de9;border:2px solid #fff;}"
 
     def _build(self):
@@ -2813,7 +2813,7 @@ def home_metrics(width, height):
         "tile_w": cell_w, "tile_h": cell_h,
         "gap": gap, "mx": mx, "my": my, "side": side,
         "row_top": my, "row_w": HOME_COLS * cell_w + (HOME_COLS - 1) * gap,
-        "font": side * 0.135, "radius": cell_w / 9.0,
+        "font": float(C_TYPO.role_px("title", C_TYPO.scale_for_height(h))), "radius": cell_w / 9.0,
         "pad_top": side / 13.0, "border": max(1.0, cell_w / 85.0),
     }
 
@@ -2829,7 +2829,8 @@ def list_metrics(width, height, count=None):
     """
     w = float(max(320, int(width or 0)))
     h = float(max(240, int(height or 0)))
-    k = w / 1920.0                 # 只用于边距/字号这类“版式”比例
+    k = w / 1920.0                 # 只用于边距/标题占位这类“版式”比例
+    fs = C_TYPO.scale_for_height(h)
     unit = w / HOME_UNIT_DIV       # 与首页同一个 unit
     tile_w = unit * HOME_TILE_W
     tile_h = unit * HOME_TILE_H
@@ -2842,8 +2843,10 @@ def list_metrics(width, height, count=None):
     return {
         'cols': cols, 'rows': rows, 'unit': unit, 'gap': gap,
         'tile_w': tile_w, 'tile_h': tile_h,
-        'm_x': m_x, 'm_y': m_y, 'title_font': 30 * k, 'font': unit * 0.13,
-        'hint_font': 15 * k, 'radius': unit / 9.0, 'pad_top': unit / 13.0,
+        'm_x': m_x, 'm_y': m_y, 'title_font': float(C_TYPO.role_px('title', fs)),
+        'font': float(C_TYPO.role_px('title', fs)),
+        'hint_font': float(C_TYPO.role_px('caption', fs)),
+        'radius': unit / 9.0, 'pad_top': unit / 13.0,
         'border': max(1.0, unit / 85.0),
         'per_page': cols * rows,
     }
@@ -3151,7 +3154,7 @@ class HomeMixin:
         """占位卡片上按 OK 的提示（B 方案：弹一句「请在面板添加应用」）。"""
         hint = getattr(self, "_home_hint", None)
         if hint is None:
-            hint = ElevatedOsd(self, font_px=30, pad="18px 46px")
+            hint = ElevatedOsd(self, pad="18px 46px")
             self._home_hint = hint
         # 放在卡片行下方：压在磁贴上会挡住旁边的应用，看着像故障
         hint.flash("请在面板添加应用", ms=2200, y_ratio=0.88)
@@ -3308,7 +3311,7 @@ class HomeMixin:
     def _plugin_toast(self, text):
         hint = getattr(self, "_home_hint", None)
         if hint is None:
-            hint = ElevatedOsd(self, font_px=30, pad="18px 46px")
+            hint = ElevatedOsd(self, pad="18px 46px")
             self._home_hint = hint
         hint.flash(text, ms=1800, y_ratio=0.88)
 
@@ -4711,43 +4714,6 @@ class NativeAppMixin:
     """原生应用启动/退出/幕布/后端依赖与返回键栈。"""
 
     # ---- 页面切换
-    NAS_CK_TTL = 900          # 15 分钟主动续一次
-
-    def _ensure_nas_cookie(self, force=False):
-        """确保浏览器里有一份**有效**的 NAS 会话（ost）。
-
-        为什么要主动续：飞牛统一网关（/app/<pkg>/、/cgi/ThirdParty/...）校验的就是
-        ost，过期后整页只剩一行 "invalid token"——面板新添加的第三方应用全是这类
-        URL，用户看到的就是白屏 + invalid token。
-        这里用面板里的账号在服务端重新登录（0.12 秒）再把 cookie 注入 Chromium。
-        """
-        now = time.time()
-        if not force and now - getattr(self, "_nas_ck_at", 0.0) < self.NAS_CK_TTL:
-            return
-        if getattr(self, "_nas_ck_thread", None) is not None and                 self._nas_ck_thread.is_alive():
-            return
-
-        def _work():
-            try:
-                creds = self._album_creds()
-                if not creds:
-                    return
-                sys.path.insert(0, "/usr/local/bin/fnos-tv-album")
-                import cdp_cookies
-                import fnos_login
-                ck = fnos_login.login(self.nas_url, creds[0], creds[1])
-                if not ck:
-                    return
-                n = cdp_cookies.write_cookies(self.nas_host, ck)
-                if n:
-                    self._nas_ck_at = time.time()
-                    print("[tv] NAS 会话已续期并注入（%d）" % n, flush=True)
-            except Exception as exc:
-                print("[tv] 续期 NAS 会话失败：%r" % (exc,), flush=True)
-
-        self._nas_ck_thread = threading.Thread(target=_work, name="nas-ck", daemon=True)
-        self._nas_ck_thread.start()
-
     def _open_plugin(self, app, idx):
         """打开一个插件磁贴。返回 True 表示「当作网页页继续走 open_app 后半段」。
 
@@ -4797,6 +4763,7 @@ class NativeAppMixin:
             self._voice_active_name = self._active_window_name()
             self._voice_start(force_command=True)
             return
+        self._current_app_name = str(app.get("name") or "") if isinstance(app, dict) else ""
         if isinstance(app, dict) and app.get("type") == "plugin":
             if not self._open_plugin(app, idx):
                 return
@@ -4828,11 +4795,6 @@ class NativeAppMixin:
             if backend_ready:
                 # 端口在听不代表上游活着（壳型后端会回 503），这里再验一次。
                 backend_ready = self._ensure_upstream(url, backend_port)
-        try:
-            if url.startswith(self.nas_url):
-                self._ensure_nas_cookie()
-        except Exception:
-            pass
         # 记录本次应用的入口地址：返回键判断「上一页还在不在这个应用里」用
         self._app_entry_url = url
         if backend_ready:
@@ -5128,6 +5090,7 @@ class NativeAppMixin:
             return
         if getattr(self, "_native_proc", None) is not None:
             return
+        self._current_app_name = str(app.get("name") or "")
         # 黑幕必须第一个盖上去：下面的收尸、切页、特别是 enter_playback_mode()
         # 的 xrandr 切模式都是阻塞调用（4K30 下能花几百毫秒）。以前幕布放在它们
         # 后面，语音指令先在 _voice_launch_cmd 里把语音浮层收掉，再等 xrandr
@@ -5222,7 +5185,7 @@ class NativeAppMixin:
             pid = int(proc.processId())
         except (TypeError, ValueError, AttributeError):
             pid = 0
-        state = _mpv_idle_active(pid)
+        state = mpv_idle_active(pid)
         if state is False:
             print("[voice] 音乐tv 20 秒巡检：已经在播，不管它", flush=True)
             return
@@ -5302,7 +5265,8 @@ class NativeAppMixin:
                 pass
         code = proc.exitCode()
         self._native_proc = None
-        self._native_cmd = ""
+        self._native_cmd = self._current_app_name = ""
+        self._native_title = ""
         print("[tv] 原生应用退出 code=%s，回首页" % code, flush=True)
         # 原生应用独占前台时按键归应用消费，不经过启动器 notify()，所以
         # _last_activity_at 还停在进应用之前。退出那一下本身就是用户操作：
@@ -5473,6 +5437,7 @@ class NativeAppMixin:
                     pass
         except (AttributeError, RuntimeError):
             pass
+        self._current_app_name, self._web_status, self._native_title = "", None, ""
         self._web_destroy()              # 停掉 Chromium 渲染管线
         self._web_surface_hide()         # 把残留的合成面 unmapping 掉，不遮首页
         self.stack.setCurrentWidget(self.home)
@@ -5661,37 +5626,27 @@ class ScreenVolumeMixin:
             return 0
 
     def _screen_media_playing(self):
-        """当前是否「有视频在播」——原生应用、播放器侧 mpv，或网页 video。
+        """当前是否真的在播媒体：原生应用 mpv / 播放器 mpv / 网页 video。
 
-        返回 None 表示「网页那边还没问到结果」，此时不当作「没在播」：
-        刚启动就凭一个空值把屏幕关掉太蠢。
-
-        踩过的两个坑（1.9.67 真机，表现是「再也不会自动熄屏」）：
-        ① `_page_media` 会冻住。它只在 runJavaScript 的回调里赋值，而
-           `_screen_poll_media()` 在 web 视图被销毁后就直接 return —— 于是
-           最后一次读到的 True 永远留着，判定永远「有视频在播」，屏幕再也
-           不关（实测 idle 2539 秒、dpms 还是 On；手动 xset dpms force off
-           之后 6 秒就被启动器自己点亮，日志一条「唤醒显示器」）。现在视图
-           不存在就返回 False，并有 TTL 兜底：回调超过 60 秒没来，说明探测
-           早就停了，不能拿旧值当「在播」。
-        ② 光鸭云盘这类「网页壳 + 本地 mpv」是叠层播放（OverlayPlayer），
-           画面盖在网页上、网页里的 <video> 根本不播，只看 _page_media 会
-           反着漏判 —— 看着视频，10 分钟后屏幕黑了。所以播放器侧的 active
-           必须单独问。
+        「进程活着」不等于「正在播」：音乐TV 停在首页时 mpv 也是 idle，旧实现
+        把任何原生应用都当在播，结果进入应用后屏幕永不息屏。现在原生应用和
+        播放器都问各自 mpv JSON IPC 的真实状态（idle/pause/eof/core-idle）；
+        返回 None 表示暂时问不到，本轮不判定。
         """
-        if getattr(self, "_native_proc", None) is not None:
-            return True
-        # 播放器侧：_native.active 是全屏接管，_native._overlay.active 是叠层
-        try:
-            nat = getattr(self, "_native", None)
-            if nat is not None:
-                if getattr(nat, "active", False):
-                    return True
-                ov = getattr(nat, "_overlay", None)
-                if ov is not None and getattr(ov, "active", False):
-                    return True
-        except (AttributeError, RuntimeError):
-            pass
+        proc = getattr(self, "_native_proc", None)
+        if proc is not None:
+            try:
+                pid = int(proc.processId())
+            except (TypeError, ValueError, AttributeError):
+                pid = 0
+            return native_proc_playing(pid) if pid > 0 else None
+        nat = getattr(self, "_native", None)
+        if nat is not None:
+            for obj in (nat, getattr(nat, "_overlay", None)):
+                if obj is None or not getattr(obj, "active", False):
+                    continue
+                sock = str(getattr(obj, "_sock", "") or "")
+                return mpv_playing_sock(sock) if sock else None
         # 网页 video/audio：只有 web 视图还在、且探测还在更新时才采信
         if getattr(self, "web", None) is None:
             return False
@@ -5705,6 +5660,8 @@ class ScreenVolumeMixin:
     def _screen_poll_media(self):
         """问当前网页有没有 video/audio 正在播，结果异步回到 _screen_media_result。"""
         try:
+            if getattr(self, "_native_proc", None) is not None:
+                return
             view = getattr(self, "web", None)
             if view is None:
                 # 没有网页视图 = 没有网页视频。必须显式置 False：视图销毁后
@@ -5934,17 +5891,23 @@ class ScreenVolumeMixin:
                 idle = uii
             else:
                 idle = max(int(xidle), int(uii))
-            # 排障：touch /tmp/fnos-tv-screen-debug，就每 10 秒打一行判定依据
-            if os.path.exists("/tmp/fnos-tv-screen-debug"):
-                print("[tv] screen tick sec=%s playing=%r idle=%r (x=%r ui=%r)"
-                      % (sec, playing, idle, xidle, uii), flush=True)
             if playing is None:
                 return                      # 还没问到，先不决定
             if playing:
+                self._media_playing_at = time.monotonic()
                 self._screen_apply(False)
                 return
             if idle is None:
                 return                      # 拿不到 X 空闲，宁可不关
+            # 看完视频/听完歌后，空闲要从「播放停止」重新算，而不是沿用
+            # 播放期间攒下的 X 空闲；否则一暂停/播完就被立刻关屏。
+            last_play = getattr(self, "_media_playing_at", 0.0)
+            if last_play:
+                idle = min(int(idle), int(max(0.0, time.monotonic() - last_play) * 1000))
+            # 排障：touch /tmp/fnos-tv-screen-debug，就每 10 秒打一行判定依据
+            if os.path.exists("/tmp/fnos-tv-screen-debug"):
+                print("[tv] screen tick sec=%s playing=%r idle=%r (x=%r ui=%r)"
+                      % (sec, playing, idle, xidle, uii), flush=True)
             self._screen_apply(idle >= sec * 1000)
         except Exception:
             pass
@@ -6188,6 +6151,10 @@ class WebRuntimeMixin:
             self.web.loadFinished.disconnect(self._app_focus)
         except TypeError:
             pass
+        try:
+            self._sw_present_timer.stop()
+        except (AttributeError, RuntimeError):
+            pass
         self.stack.removeWidget(self.web)
         self.web.deleteLater()
         QCoreApplication.processEvents()  # 立即完成销毁，让 Chromium 管线停下来
@@ -6285,6 +6252,29 @@ class WebRuntimeMixin:
         self.web.loadStarted.connect(lambda: setattr(self, "loading", True))
         self.web.loadFinished.connect(self._on_load_finished)
         self.web.loadFinished.connect(self._app_focus)
+        if WEB_SOFTWARE_PRESENT:
+            self._sw_present_timer.start()
+
+    def _software_present_tick(self):
+        """软件渲染模式：周期性同步重绘 WebEngine 与顶层窗口。
+
+        无 GPU / XWayland 软件合成下 Chromium 提交的新帧不一定自动压到屏上，
+        页面会停在加载转圈或旧帧。同步 repaint()（不是缩放顶层窗口：反复
+        ConfigureNotify 会把 X/QtWebEngine 打崩 Bus error，且会撕裂画面）可
+        把最新帧和干净背景刷上屏。
+        """
+        if not WEB_SOFTWARE_PRESENT or self.web is None:
+            return
+        try:
+            if self.stack.currentWidget() is not self.web:
+                return
+            if not self.web.isVisible():
+                return
+            self.web.repaint()
+            self.web.update()
+            self.repaint()
+        except (RuntimeError, AttributeError):
+            pass
 
     def _web_back(self):
         if self.page_name() == "web" and self._web_back_stays_in_app():
@@ -6401,11 +6391,9 @@ class WebRuntimeMixin:
             # 原生播放接管：盯住 <video> 的「编码不支持」错误，交给 mpv 播
             if ok and self.web is not None:
                 self.web.page().runJavaScript(native_player.HOOK_JS)
+                if WEB_SOFTWARE_PRESENT:
+                    QTimer.singleShot(250, self._nudge_web_repaint)
         except (RuntimeError, AttributeError):
-            pass
-        try:
-            self._check_invalid_token(ok)
-        except Exception:
             pass
 
     def _scan_broken_video(self):
@@ -6459,45 +6447,6 @@ class WebRuntimeMixin:
         except (RuntimeError, AttributeError):
             pass
 
-    def _check_invalid_token(self, ok):
-        """页面只剩 "invalid token" 时：续期会话并重载一次。
-
-        飞牛统一网关对第三方应用（/app/<pkg>/）只认 ost；ost 过期时整页就是
-        这行字。自动重登+重载，用户完全无感，不用知道什么是 token。
-        """
-        if not ok or self.web is None:
-            return
-        url = self.web.url()
-        try:
-            if url.host() != self.nas_host:
-                return
-        except AttributeError:
-            return
-        key = url.toString()
-
-        def _on_text(txt, w=self, k=key):
-            if not isinstance(txt, str):
-                return
-            if txt.strip().lower() != "invalid token":
-                return
-            if getattr(w, "_token_fix_url", "") == k:
-                return                       # 同一个页面只修一次，防死循环
-            w._token_fix_url = k
-            print("[tv] 页面提示 invalid token，续期会话后重载：%s" % k[:80], flush=True)
-            w._ensure_nas_cookie(force=True)
-
-            def _reload(w2=w):
-                try:
-                    w2.web.reload()
-                except RuntimeError:
-                    pass
-            QTimer.singleShot(1800, _reload)
-
-        try:
-            self.web.page().runJavaScript(
-                "(document.body?document.body.innerText:'').slice(0,40)", 0, _on_text)
-        except RuntimeError:
-            pass
 
     def _is_tv_key_page(self):
         """方向键是否该由 TV 层接管（否则原样放行给 Chromium）。
@@ -6697,12 +6646,20 @@ class WebRuntimeMixin:
         合成面是独立 X 窗口：被 mpv（--ontop，整屏）盖过、或者被 unmap/remap
         过之后，Chromium 有时不再出帧，屏幕就定在被盖住前的最后一帧——按键
         其实还在生效，看起来却是「画面死了、退不出去」（真机 2026-11-30）。
-        缩放 1px 再还原会强制走一次完整重绘，比 hide/show 轻，也不会丢焦点。
+        真机走缩放 1px 再还原；无 GPU 软件合成走同步重绘，不能缩放顶层窗口
+        （反复 ConfigureNotify 会打崩 X/QtWebEngine，也会撕裂画面）。
         """
         web = self.web
         if web is None:
             return
         try:
+            if WEB_SOFTWARE_PRESENT:
+                if self.stack.currentWidget() is not web:
+                    return
+                web.repaint()
+                web.update()
+                self.repaint()
+                return
             w, h = web.width(), web.height()
 
             def _restore():
@@ -7357,6 +7314,7 @@ class VoiceControlMixin:
             # native 以前读的是 self._native_proc —— 这个属性根本不存在，于是
             # 一直在播也报 false，排查语音问题时被这个假信号带偏过。
             return {"ok": True, "page": self.page_name(),
+                    "status": tv_status_snapshot(self),
                     "native": self._voice_native() is not None,
                     "busy_voice": bool(getattr(self, "_voice_proc", None)),
                     # FNTV-10：把两个常驻子服务的健康度也报出来，面板/遥控
@@ -7884,51 +7842,26 @@ class VoiceControlMixin:
         elif name == "devices":
             pass
 
-    def _voice_exact_app(self, text):
-        """整句（剥掉「打开/启动」这类动词后）正好等于某个磁贴名时返回它。
+    def _voice_app_names(self):
+        return [str(a.get("name") or "").strip()
+                for a in getattr(self, "catalog", []) or []
+                if isinstance(a, dict) and a.get("type") != "voice"]
 
-        只认整串相等，不做子串匹配：说「红果搜赵传」不能被它吃掉。
+    def _voice_exact_app(self, text):
+        """明确「打开/看 + 应用名」或整句就是应用名，返回应用名。
+
+        标点/空白/全角归一和包含匹配统一放 fnos_tv_voice_intent，ASR 带
+        句号（「打开相册。」）也不会漏成当前应用里的搜索词。
         """
-        s = re.sub(r"^(请|帮我|给我|我要|我想|打开|启动|进入|切到)+",
-                   "", str(text or "").strip()).strip()
-        s = re.sub(r"(吧|啊|呀|一下|看看)$", "", s).strip()
-        if not s:
+        if voice_intent is None or not hasattr(voice_intent, "match_app_command"):
             return ""
-        for app in getattr(self, "catalog", []) or []:
-            if app.get("type") == "voice":
-                continue
-            if str(app.get("name") or "").strip() == s:
-                return s
-        return ""
+        return voice_intent.match_app_command(text, self._voice_app_names())
 
     def _voice_match_app(self, text):
-        """「打开相册」这种按应用名说的指令。
-
-        应用清单只有启动器自己有，意图解析模块刻意不碰 UI，所以应用匹配放在这一层：
-        先把「打开/启动/进入」这些动词剥掉，剩下的整串去和清单里的名字比。
-        宁可返回空也别乱猜——猜错就去搜影视了，用户会觉得「它听不懂人话」。
-        """
-        s = str(text or "").strip()
-        if not s:
+        """非明确打开句的兜底应用名匹配（parse 为 video/none 时）。"""
+        if voice_intent is None or not hasattr(voice_intent, "match_app"):
             return ""
-        norm = re.sub(r"^(请|帮我|给我|我要|我想要|我想|打开|启动|进入|切到|去看|去看一下|看看)+",
-                      "", s).strip()
-        norm = re.sub(r"(吧|啊|呀|一下|看看)$", "", norm).strip()
-        if not norm:
-            return ""
-        # 「关闭相册」「退出设置」是关掉，不是打开：不排除的话下面
-        # `name in norm` 会命中「相册」，把它们变成「打开相册」
-        if re.search(r"(关闭|关掉|退出|别开|不要开|退掉)", norm):
-            return ""
-        best = ""
-        for app in getattr(self, "catalog", []) or []:
-            name = str(app.get("name") or "").strip()
-            if not name or app.get("type") == "voice":
-                continue
-            hit = (norm == name) or (name in norm) or (len(norm) >= 3 and norm in name)
-            if hit and len(name) > len(best):
-                best = name
-        return best
+        return voice_intent.match_app(text, self._voice_app_names())
 
     # 语音问答的触发词。为什么要有前缀而不是「听不懂就丢给 AI」：
     # 本地意图不认识的话多了去了（口音、口误、背景音），一律走 AI 就会变成
@@ -9576,7 +9509,7 @@ class SessionLoginMixin:
             print("[tv] CDP 读 cookie 异常：%r" % (exc,), flush=True)
             return False
 
-    # ---- 开机静默登录：影视 / 音乐 / 相册共用同一份 NAS 会话
+    # ---- 开机静默登录：只恢复相册自己的 NAS 会话
     def _splash(self, text):
         """全屏遮罩。登录在它下面进行，用户看不到 NAS 登录页。"""
         try:
@@ -9585,7 +9518,8 @@ class SessionLoginMixin:
                 lbl = QLabel(self.central)
                 lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 lbl.setStyleSheet(
-                    "background:#141518;color:#e8e8ea;font-size:34px;letter-spacing:2px;")
+                    "background:#141518;color:#e8e8ea;font-size:%dpx;letter-spacing:2px;"
+                    % font_px_role("title", self))
                 self._splash_lbl = lbl
             lbl = self._splash_lbl
             lbl.setText(text)
@@ -9640,35 +9574,11 @@ class SessionLoginMixin:
             print("[tv] 服务端登录异常：%r" % (exc,), flush=True)
             return ""
 
-    def _ensure_app_cookies(self):
-        """补齐影视/音乐各自的 token（Trim-MC-token / music-token）。
-
-        这两个不是 NAS 的 ost，得分别调它们自己的登录接口；纯 HTTP，0.6 秒内
-        两个都能拿到。拿到后统一写进 Chromium，打开应用就是已登录状态。
-        """
-        try:
-            creds = self._album_creds()
-            if not creds:
-                return False
-            sys.path.insert(0, "/usr/local/bin/fnos-tv-album")
-            import cdp_cookies
-            import fnos_login
-            cookies = fnos_login.app_cookies(self.nas_url, creds[0], creds[1])
-            if not cookies:
-                return False
-            header = "; ".join("%s=%s" % (k, v) for k, v in cookies.items())
-            n = cdp_cookies.write_cookies(self.nas_host, header)
-            print("[tv] 影视/音乐 token 已注入：%d 个" % n, flush=True)
-            return n > 0
-        except Exception as exc:
-            print("[tv] 影视/音乐 token 注入失败：%r" % (exc,), flush=True)
-            return False
-
     def _inject_cached_cookies(self):
         """开机把上次登录留下的 cookie 直接写回 Chromium。
 
-        osrt 有效期约一年，所以绝大多数开机会走这条：影视/音乐/相册打开即已
-        登录，完全没有登录页、没有等待。只有缓存失效时才退回页面登录。
+        osrt 有效期约一年，所以绝大多数开机会走这条：相册打开即已登录。
+        只有缓存失效时才退回相册页面登录。
         """
         try:
             if self._album_cookies_ready():
@@ -9693,7 +9603,7 @@ class SessionLoginMixin:
         为什么必须「可见但被遮住」：QtWebEngine 里没有 view（或 view 尺寸 0x0）
         的页面不会真正布局，NAS 的 Vue 登录页连表单都渲染不出来（实测 inputs=0）。
         所以这里把 web 视图铺满屏幕、上面盖一层遮罩，Chromium 正常渲染并提交，
-        用户只看到一行「正在准备影视 / 音乐 / 相册…」。
+        用户只看到一行「正在准备相册…」。
         """
         # 关键：这里所有的 cookie 读写都要走 DevTools 协议，遇到 Chromium
         # 忙/端口未就绪时单次能卡好几秒。以前这些调用跑在 Qt 主线程里，
@@ -9706,7 +9616,7 @@ class SessionLoginMixin:
         self._boot_login_thread.start()
 
     def _boot_login_worker(self):
-        """后台线程：尽力把会话和 app token 注入 Chromium，不碰 UI。"""
+        """后台线程：尽力把相册会话 cookie 注入 Chromium，不碰 UI。"""
         ok = False
         for _ in range(40):
             try:
@@ -9714,7 +9624,7 @@ class SessionLoginMixin:
                     ok = True
                     break
                 if self._inject_cached_cookies():
-                    print("[tv] 开机已用 cookie 恢复会话（影视/音乐/相册免登录）",
+                    print("[tv] 开机已用 cookie 恢复相册会话（免登录）",
                           flush=True)
                     ok = True
                     break
@@ -9722,10 +9632,6 @@ class SessionLoginMixin:
                 pass
             time.sleep(0.8)
         if ok:
-            try:
-                self._ensure_app_cookies()
-            except Exception:
-                pass
             return
         # 拿不到会话再退回浏览器登录（真正需要 UI，回主线程做）
         self._boot_login_failed.emit()
@@ -9821,7 +9727,7 @@ class SessionLoginMixin:
                 self._splash_hide()
                 self.stack.setCurrentWidget(self.home)
                 self._restore_home_focus()
-                print("[tv] 开机静默登录完成（影视/音乐/相册都不用再登录）", flush=True)
+                print("[tv] 开机静默登录完成（相册免登录）", flush=True)
                 self._album_notify_backend()
                 return
             if time.time() > self._boot_login_deadline:
@@ -10235,11 +10141,11 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         # 网络层媒体地址嗅探（JS 抓不到的 m3u8 由它兜底）
         self._sniffer = native_player.MediaSniffer(self)
         self._native.sniffer = self._sniffer
-        self._native_hint = ElevatedOsd(self, font_px=28, pad="14px 34px")
+        self._native_hint = ElevatedOsd(self, pad="14px 34px")
         self._native_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._native_hint.setStyleSheet(
-            "QLabel{background:rgba(0,0,0,175);color:#fff;font-size:26px;"
-            "border-radius:14px;padding:22px 40px;}")
+            "QLabel{background:rgba(0,0,0,175);color:#fff;font-size:%dpx;"
+            "border-radius:14px;padding:22px 40px;}" % font_px_role("subtitle", self))
         self._native_hint.hide()
         self._native_hint_timer = QTimer(self)
         self._native_hint_timer.setSingleShot(True)
@@ -10253,6 +10159,11 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         self._native_scan = QTimer(self)
         self._native_scan.setInterval(1500)
         self._native_scan.timeout.connect(self._scan_broken_video)
+        # 软件渲染 WebEngine 的帧呈现兜底（无 GPU 虚拟机/llvmpipe）：
+        # Chromium 提交的新帧不会自动更新 XWayland 窗口，定时同步重绘一次。
+        self._sw_present_timer = QTimer(self)
+        self._sw_present_timer.setInterval(450)
+        self._sw_present_timer.timeout.connect(self._software_present_tick)
         # ---- 切原生应用时的"幕布" ----
         # 以前拉起应用是先 self.hide() 再 start()，应用建窗要 1~2 秒，这段时间
         # 屏幕上只剩 X 根窗口的灰织纹；退出时旧窗口已销毁、启动器还没 show，
@@ -10267,7 +10178,8 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         self._curtain_label = QLabel("")
         self._curtain_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._curtain_label.setStyleSheet(
-            "color:#9aa4ad;font-size:26px;background:transparent;")
+            "color:#9aa4ad;font-size:%dpx;background:transparent;"
+            % font_px_role("subtitle", self))
         _clay.addWidget(self._curtain_label)
         self._curtain.hide()
         self._curtain_ticks = 0
@@ -10289,7 +10201,7 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         # 相册免登录预热：拿面板里存的账号密码，在**隐藏页面**里完成 NAS 登录，
         # 登录一完成就用 CDP 读出 ost/osrt（不等 Chromium 落盘）。
         # 用户打开相册时后端已经有 cookie，一进去就是照片，没有登录页、没有等待。
-        # 开机静默登录：影视/音乐/相册共用同一套 NAS 会话，开机先把 cookie
+        # 开机静默登录：只恢复相册自己的 NAS 会话，开机先把 cookie
         # 拿好，之后这三个应用都不会再弹登录页。
         # 等 Chromium 内核真正起来再登录：实测开机 1 秒就导航时，登录页要
         # 30 多秒才渲染出表单（helper 直接放弃）；等 8 秒后再进通常 2~3 秒完成。
@@ -10373,13 +10285,17 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         self._active_tag_timer.setInterval(250)
         self._active_tag_timer.timeout.connect(self._sample_active_tag)
         self._active_tag_timer.start()
+        if WEB_SOFTWARE_PRESENT:
+            # 首屏 Web 视图在这里创建，_web_recreate 会因 self.web 非空直接返回；
+            # 重绘定时器必须在这里启动，否则第一次打开网页应用会冻在加载首帧。
+            self._sw_present_timer.start()
 
     def _init_overlays(self):
         """退出确认、音量 OSD 与静音角标。"""
         self._last_activity_at = time.monotonic()
         # 「双击返回退出应用」状态机
         self.exit_confirming = False
-        self.exit_hint = ElevatedOsd(self, font_px=30, pad="24px 48px")
+        self.exit_hint = ElevatedOsd(self, pad="24px 48px")
         self._exit_confirm_t0 = 0.0
         # 审计 #3：提示条 2 秒自动取消。此前没有任何隐藏机制，
         # 用户按一次返回后不动，提示条会永久挂在屏幕中央。
@@ -10388,8 +10304,9 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         self._exit_confirm_timer.timeout.connect(self._exit_confirm_cancel)
         self.exit_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.exit_hint.setStyleSheet(
-            "QLabel{background:rgba(0,0,0,170);color:#fff;font-size:28px;"
-            "border-radius:14px;padding:30px 56px;}")
+            "QLabel{background:rgba(0,0,0,170);color:#fff;font-size:%dpx;"
+            "border-radius:14px;padding:30px 56px;}"
+            % font_px_role("subtitle", self))
         self.exit_hint.hide()
         self.exit_hint.setGeometry(self.central.rect())
 
@@ -10399,7 +10316,7 @@ class MainWindow(HomeMixin, InputMixin, NativeAppMixin, ScreenVolumeMixin,
         if _VolumeCard is not None:
             self._volume_osd = _VolumeCard(None, top_level=True)
         else:
-            self._volume_osd = ElevatedOsd(self, font_px=36)
+            self._volume_osd = ElevatedOsd(self)
             self._volume_osd.flash = lambda text, ms=2000, pct=None, muted=False, **kw: ElevatedOsd.flash(self._volume_osd, text, ms)
         self._volume_osd_timer = QTimer(self)
         self._volume_osd_timer.setSingleShot(True)
@@ -10803,6 +10720,7 @@ from fnos_tv_launcher_audio import (
 
 
 def main():
+    global WEB_SOFTWARE_PRESENT
     # 音频：runuser/nohup 手动拉起时可能缺 XDG_RUNTIME_DIR，QtWebEngine 连不上
     # PulseAudio 会无声。正常 fnos-tv-session 启动链会设置它，这里兜底。
     uid = os.getuid()
@@ -10821,18 +10739,31 @@ def main():
     # 多卡机器上 Mesa 默认可能选 boot_vga（不一定是接显示器的那张），
     # Chromium 的 GL 与 VAAPI 会跟着默认卡走，于是“显示在 A 卡、解码在 B 卡”。
     # DRI_PRIME 用 PCI 地址指定显示卡，QtGL/Chromium/mpv 子进程都继承。
+    _sw_display = False
     try:
         from vaapi_gpu import display_env, select_decoder
         for _k, _v in display_env().items():
             os.environ[_k] = _v
         _dec = select_decoder()
+        _sw_display = bool(_dec.get("software"))
         for _k, _v in (_dec.get("env") or {}).items():
-            os.environ.setdefault(_k, _v)
+            os.environ[_k] = _v
         print("[tv] 显示 GPU：%s；解码：%s；DRI_PRIME=%s"
               % (_dec.get("label"), _dec.get("hwdec"), os.environ.get("DRI_PRIME", "默认")),
               flush=True)
     except Exception as _exc:
         print("[tv] 显示 GPU 选择失败（继续默认）：%r" % (_exc,), flush=True)
+
+    # 没有可用硬件 GPU（虚拟机虚拟显卡/无 render 节点）时，Chromium 的
+    # OpenGL 合成帧在 XWayland 上不会自动提交，页面会冻在首帧；必须切到
+    # 软件渲染并打开周期性重绘兜底。用户关闭硬件加速（hwaccel=false）同理。
+    WEB_SOFTWARE_PRESENT = _sw_display or not bool(conf.get("hwaccel", True))
+    # 原生应用同样运行在 XWayland/cage 软件合成上：标记给直播等原生应用，
+    # 让它们对原生子窗口浮层走异步 remap 兜底，避免新帧不提交到屏幕。
+    if WEB_SOFTWARE_PRESENT:
+        os.environ["FNOS_TV_SOFTWARE_RENDER"] = "1"
+    else:
+        os.environ.pop("FNOS_TV_SOFTWARE_RENDER", None)
 
     # Chromium 内存上限：JS 堆、渲染进程数、磁盘/媒体缓存上限。
     # 电视盒子内存有限，默认值会随页面越开越大（实测单页可涨到 300MB+）。
@@ -10851,7 +10782,7 @@ def main():
                    # 播放设置侧栏 + 黑画面定格，按键其实在生效但画面不动）。
                    "CalculateNativeWinOcclusion")
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags
-    if conf["hwaccel"]:
+    if conf["hwaccel"] and not WEB_SOFTWARE_PRESENT:
         # Chromium 默认把 Linux 视频解码判成“Software only”，电视上所有
         # 网页视频（H.264）都在 CPU 软解，GPU 全程不动。真机 chrome://gpu
         # 实测：加下面这组开关后 Video Decode 变成 Hardware accelerated，
@@ -10877,7 +10808,11 @@ def main():
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = flags
     else:
         flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
-        os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = flags + " --disable-gpu"
+        if "--disable-gpu" not in flags:
+            flags += " --disable-gpu"
+        os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = flags
+        print("[tv] WebEngine 使用软件渲染（无可用显示 GPU 或已关闭硬件加速）",
+              flush=True)
 
     # 原生播放接管：fnosnative:// 自定义协议必须在 QApplication 之前注册
     try:
@@ -10908,45 +10843,49 @@ def main():
     # 自动发现并设置默认音频输出（优先 3.5mm 耳机孔，其次 HDMI）
     ensure_audio(verbose=True)
 
-    # 每 5 秒核对一次输出设备：插拔 HDMI / 蓝牙耳机、插拔 3.5mm 后能立刻跟上。
-    # 原来是 30 秒，插上音响后要等半分钟才切，而这半分钟里若巡检正好读到
-    # codec 的旧 jack 值，就会被判成「HDMI 已接显示器」把声音抢走 ——
-    # 现在有插孔复读（JACK_SETTLE_SEC）和切换静默期（PROFILE_LOCK_SEC），
-    # 周期短一点才能做到「插上立刻走音响、拔掉立刻回 HDMI」。
-    # 放后台线程执行，避免 pactl 卡住主线程。
-    #
-    # 2.7.98 起再加一层事件：pactl subscribe 说「有设备来了/走了」就当场复核，
-    # 5 秒轮询退成兜底（事件流断了、pulseaudio 重启过也不至于失聪）。插拔是
-    # 用户手上有动作、耳里立刻有期待的事，等 5 秒足以让他认定「没反应」。
+    # 音频热插拔全走事件（PulseAudio subscribe + 内核 udev + evdev 插孔开关），
+    # 不设周期轮询。启动时先按当前设备选一次，之后插拔立即在后台线程复核。
     try:
         import tv_audio_devices as _tad
     except Exception:                       # noqa: BLE001
         _tad = None
-    _audio_busy = {"on": False}
+    _audio_lock = threading.Lock()
+    _audio_pending = {"reason": ""}
+    _audio_worker = {"on": False}
     _audio_snap = {"at": _tad.snapshot() if _tad else {}}
 
     def _audio_apply(reason=""):
-        def _work():
-            if _audio_busy["on"]:
+        with _audio_lock:
+            if reason:
+                _audio_pending["reason"] = reason
+            if _audio_worker["on"]:
                 return
-            _audio_busy["on"] = True
-            try:
-                if reason:
-                    print("[tv] %s" % reason, flush=True)
-                ensure_audio()
-                if reason and _tad:
-                    now = _tad.snapshot()
-                    _audio_snap["at"] = now
-                    sink = now.get("default_sink") or ""
-                    desc = next((i.get("desc") or "" for i in now.get("sinks") or []
-                                 if i.get("name") == sink), "")
-                    print("[tv] 当前音频输出：%s%s"
-                          % (sink or "(无)", ("（%s）" % desc) if desc else ""),
-                          flush=True)
-            except Exception:               # noqa: BLE001
-                pass
-            finally:
-                _audio_busy["on"] = False
+            _audio_worker["on"] = True
+
+        def _work():
+            while True:
+                with _audio_lock:
+                    why = _audio_pending["reason"]
+                    _audio_pending["reason"] = ""
+                try:
+                    if why:
+                        print("[tv] %s" % why, flush=True)
+                    ensure_audio()
+                    if why and _tad:
+                        now = _tad.snapshot()
+                        _audio_snap["at"] = now
+                        sink = now.get("default_sink") or ""
+                        desc = next((i.get("desc") or "" for i in now.get("sinks") or []
+                                     if i.get("name") == sink), "")
+                        print("[tv] 当前音频输出：%s%s"
+                              % (sink or "(无)", ("（%s）" % desc) if desc else ""),
+                              flush=True)
+                except Exception:           # noqa: BLE001
+                    pass
+                with _audio_lock:
+                    if not _audio_pending["reason"]:
+                        _audio_worker["on"] = False
+                        return
         threading.Thread(target=_work, name="audio-apply", daemon=True).start()
 
     def _on_dev_change(kinds):
@@ -10955,27 +10894,18 @@ def main():
         before = _audio_snap["at"] or {}
         after = _tad.snapshot()
         text = _tad.describe_change(before, after) if before else ""
-        # 设备集合没变、默认输出也没变，只是 change（改音量、切端口）：不值得
-        # 重挑一次路由。遥控器长按音量键每秒要刷好几条 change，每条都跑
-        # ensure_audio 会跟音量键抢 pactl，还可能被「音量<=0 就补到 70%」的
-        # 兜底改回去——用户只会觉得音量键不听话。
+        # 设备/端口/默认都没变的孤立 change（音量、播放状态）忽略；插孔/udev/
+        # 声卡/服务事件一律复核，3.5mm、HDMI/DP、USB、蓝牙都能当场跟上。
         if before and not text and kinds <= {"sink", "source"}:
             _audio_snap["at"] = after
             return
         _audio_snap["at"] = after
-        # 只是 sink_input 起落这类与路由无关的事件不会走到这里（DeviceWatch 已过滤），
-        # 剩下的都值得把「谁走了、谁来了」写进日志——用户插拔后第一句问的就是这个。
         _audio_apply("音频设备变化（%s）%s"
                      % ("、".join(sorted(kinds)), ("：" + text) if text else ""))
 
     if _tad:
         _tad.DeviceWatch(_on_dev_change,
                          log=lambda m: print("[tv] %s" % m, flush=True)).start()
-
-    def _audio_watch():
-        _audio_apply("")
-        QTimer.singleShot(5000, _audio_watch)
-    QTimer.singleShot(5000, _audio_watch)
 
     # 隐藏鼠标光标（unclutter 装了就用；失败不影响启动）
     set_unclutter(True)
@@ -10999,7 +10929,7 @@ def main():
 
     win = MainWindow(conf, nas_url)
     # 面板那边通过控制口发来的 audio_apply 要落到这个闭包上（它在 main 里，
-    # 窗口对象够不到），否则面板点了「手动切换」只会写配置，要等 5 秒巡检。
+    # 窗口对象够不到），否则面板点了「手动切换」只会写配置，桌面不会立即复核。
     win._audio_apply_hook = _audio_apply
     if IS_TEST:
         win.probe = StateProbe(win)
@@ -11122,6 +11052,7 @@ def main():
         _display_watch.setInterval(1000)
         _display_watch.timeout.connect(win._display_guard_tick)
         _display_watch.start()
+        _display_watch.timeout.connect(lambda: tv_status_tick(win))
         QTimer.singleShot(200, win._display_guard_tick)
     except (AttributeError, RuntimeError):
         pass

@@ -10,6 +10,46 @@ import threading
 import uuid
 
 APP_NAME = "fn-music-tv"
+DEFAULT_GATEWAY_PORT = 5666
+DEFAULT_MUSIC_PATH = "/music"
+
+
+def _has_port(hostport: str) -> bool:
+    """hostport 是否已显式带端口（支持 [IPv6]:port）。"""
+    if hostport.startswith("["):
+        return "]:" in hostport
+    return ":" in hostport
+
+
+def normalize_server(raw: str) -> str:
+    """只填 IP/主机时补全 fnOS 网关地址：http://<IP>:5666/music。
+
+    已显式写端口或 https 的主机保持原样；路径为空时补 /music。
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        scheme, rest = s.split("://", 1)
+    else:
+        scheme, rest = "http", s
+    hostport, sep, path = rest.partition("/")
+    if hostport and scheme.lower() == "http" and not _has_port(hostport):
+        if hostport.count(":") > 1 and not hostport.startswith("["):
+            hostport = "[" + hostport + "]"
+        hostport += ":%d" % DEFAULT_GATEWAY_PORT
+    path = ("/" + path) if sep else ""
+    s = "%s://%s%s" % (scheme, hostport, path)
+    s = s.rstrip("/")
+    if "://" not in s:
+        return s
+    # 只保留主机/根路径时补音乐路径；自定义路径原样保留
+    rest = s.split("://", 1)[1]
+    if "/" not in rest:
+        s += DEFAULT_MUSIC_PATH
+    return s
+
+
 DEFAULT_CONFIG = {
     # 飞牛音乐（trim.music）网关地址。默认留空：由「网页设置」(webconfig.py) 写入，
     # 不再把某台机器的 IP 写死在包里——换了地址/换 NAS 只需在浏览器里改一次。
@@ -103,7 +143,7 @@ class Config:
 
     @property
     def server(self) -> str:
-        return (self.data.get("server") or "").rstrip("/")
+        return normalize_server(self.data.get("server") or "")
 
     @property
     def token(self) -> str:
