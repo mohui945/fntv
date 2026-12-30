@@ -298,6 +298,15 @@ class _SubView(QWidget):
             traceback.print_exc()
             return True
 
+    def pointer_click(self, pos) -> bool:
+        if self.kind == "about":
+            for i, w in ((0, 321), (1, 306)):
+                if self._about_button_rect(i, w).contains(pos):
+                    self.button_index = i
+                    self.handle_key("ok")
+                    return True
+        return True
+
     # ---- 绘制 ----
     def paintEvent(self, ev):
         try:

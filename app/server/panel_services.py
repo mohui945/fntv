@@ -421,3 +421,90 @@ def open_remote_pair(path, seconds, write_file, log=None):
     if log:
         log("手机遥控配对窗口已打开：%d 秒" % seconds)
     return seconds, code
+
+
+def migrate_native_entries(*, default_entries, conf_path, write_fn, on_saved, log_fn,
+                           discover=None):
+    """纯原生模式：把旧清单里的网页入口迁成原生命令，并丢弃其他网页条目。
+
+    返回变更条数（含丢弃）。保留用户拖好的 pos/icon/added_by 与插件/语音条目。
+    非内置应用（如光鸭云盘）若匹配到已安装的同名原生客户端也就地迁移，
+    避免升级时把用户的首页钉位和应用条目一起丢掉。
+    依赖由调用方显式注入，避免模块反向读取面板全局。
+    """
+    try:
+        with open(conf_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict) or not isinstance(data.get("apps"), list):
+        return 0
+    builtin = {e["name"]: e for e in default_entries}
+    native_cmds = {}
+    if callable(discover):
+        try:
+            for item in discover() or []:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("type") or "").strip().lower() != "native":
+                    continue
+                name = str(item.get("name") or "").strip()
+                cmd = str(item.get("cmd") or "").strip()
+                if name and cmd and name not in native_cmds:
+                    native_cmds[name] = cmd
+        except Exception:                           # noqa: BLE001
+            pass
+    out = []
+    changed = 0
+    for app in data["apps"]:
+        if not isinstance(app, dict):
+            changed += 1
+            continue
+        name = str(app.get("name") or "")
+        typ = str(app.get("type") or "").strip().lower()
+        if typ in ("plugin", "voice"):
+            out.append(app)
+            continue
+        bi = builtin.get(name)
+        if bi is not None:
+            target_cmd = str(bi.get("cmd") or "")
+        elif typ != "native":
+            target_cmd = native_cmds.get(name, "")
+        else:
+            target_cmd = ""
+        if target_cmd and (typ != "native" or app.get("cmd") != target_cmd):
+            migrated = dict(app)
+            migrated["type"] = "native"
+            migrated["cmd"] = target_cmd
+            migrated.pop("url", None)
+            if not migrated.get("icon") and bi is not None and bi.get("icon"):
+                migrated["icon"] = bi["icon"]
+            if "voice" not in migrated and bi is not None and bi.get("voice"):
+                migrated["voice"] = bi["voice"]
+            if not migrated.get("added_by"):
+                migrated["added_by"] = "default" if bi is not None else "user"
+            out.append(migrated)
+            changed += 1
+            continue
+        if bi is not None:
+            out.append(app)
+            continue
+        # 非内置且没有原生 cmd 的网页/坏条目：纯原生桌面不再支持
+        if typ == "native" and str(app.get("cmd") or "").strip():
+            out.append(app)
+        elif app.get("url") or typ in ("web", ""):
+            changed += 1
+            continue
+        else:
+            out.append(app)
+    if changed:
+        data["apps"] = out
+        try:
+            write_fn(conf_path, json.dumps(data, ensure_ascii=False, indent=2),
+                     mode=0o644)
+            on_saved()
+            log_fn("纯原生清单迁移：更新/移除 %d 条网页入口" % changed)
+        except OSError as exc:
+            log_fn("纯原生清单迁移写盘失败：%r" % (exc,))
+            return 0
+    return changed

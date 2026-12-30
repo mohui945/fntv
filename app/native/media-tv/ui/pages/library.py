@@ -221,6 +221,21 @@ class MenuPanel(QWidget):
         self.index = max(0, min(idx, len(self.items) - 1))
         self.update()
 
+    def pointer_click(self, pos) -> bool:
+        if not self.items:
+            return True
+        row = int((pos.y() - T.S(self.PAD_Y)) // max(1, T.S(self.ROW_H)))
+        if row < 0 or row >= len(self.items):
+            return True
+        self.index = row
+        page = self.parentWidget()
+        while page is not None and not hasattr(page, "_handle_menu_key"):
+            page = page.parentWidget()
+        if page is not None:
+            page.menu_index = row
+            page._handle_menu_key("ok")
+        return True
+
     def paintEvent(self, ev):
         try:
             p = QPainter(self)
@@ -295,6 +310,23 @@ class FilterPanel(QWidget):
             out.append(QRect(int(x), int(y + T.S(14)), int(w), int(T.S(44))))
             x += w + T.S(self.OPT_GAP)
         return out
+
+    def pointer_click(self, pos) -> bool:
+        for ri in range(len(self.rows)):
+            if self.rows[ri].get("disabled"):
+                continue
+            for ci, rect in enumerate(self._option_rects(ri)):
+                if rect.contains(pos):
+                    page = self.parentWidget()
+                    while page is not None and not hasattr(page, "_sync_filter_panel"):
+                        page = page.parentWidget()
+                    if page is not None:
+                        page.filter_row, page.filter_col = ri, ci
+                        page._sync_filter_panel()
+                        page._handle_filter_key("ok")
+                        page._sync_filter_panel()
+                    return True
+        return True
 
     def paintEvent(self, ev):
         try:

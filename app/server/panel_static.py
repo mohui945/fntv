@@ -448,7 +448,31 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
 </div>
 
 <div class="card" data-tab="media">
-  <h2>影视TV 设置</h2>
+  <h2>文件管理器连接</h2>
+  <div class="row">
+    <label>当前状态</label><span id="fmState" class="badge b-off">读取中</span>
+    <span id="fmWho" class="sub"></span>
+  </div>
+  <div class="row">
+    <label>服务器地址</label>
+    <input type="text" id="fmServer" placeholder="填 IP，自动补全" style="min-width:320px">
+  </div>
+  <div class="row">
+    <label>账号</label>
+    <input type="text" id="fmUser" placeholder="飞牛 NAS 用户名" style="width:200px">
+    <label style="min-width:auto;margin-left:12px">密码</label>
+    <input type="password" id="fmPass" placeholder="留空 = 不修改" style="width:200px">
+  </div>
+  <div class="row">
+    <label>操作</label>
+    <button id="fmLogin">保存并登录</button>
+    <button id="fmLogout" class="ghost">退出登录</button>
+  </div>
+  <div id="fmMsg"></div>
+</div>
+
+<div class="card" data-tab="media">
+  <h2>影视TV 连接</h2>
   <div class="row">
     <label>当前状态</label><span id="tvState" class="badge b-off">读取中</span>
     <span id="tvWho" class="sub"></span>
@@ -456,15 +480,23 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <div class="row">
     <label>服务器地址</label>
     <input type="text" id="tvServer" placeholder="填 IP，自动补全" style="min-width:320px">
-    
   </div>
   <div class="row">
     <label>账号</label>
     <input type="text" id="tvUser" placeholder="飞牛 NAS 用户名" style="width:200px">
     <label style="min-width:auto;margin-left:12px">密码</label>
     <input type="password" id="tvPass" placeholder="留空 = 不修改" style="width:200px">
-    <button id="tvLogin" class="ghost">测试并登录</button>
   </div>
+  <div class="row">
+    <label>操作</label>
+    <button id="tvLogin">保存并登录</button>
+    <button id="tvLogout" class="ghost">退出登录</button>
+  </div>
+  <div id="tvMsg"></div>
+</div>
+
+<div class="card" data-tab="media">
+  <h2>影视TV 播放设置</h2>
   <div class="row">
     <label>解码偏好</label>
     <select id="tvDecode">
@@ -472,7 +504,6 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
       <option value="hw">强制硬解</option>
       <option value="sw">强制软解</option>
     </select>
-    
   </div>
   <div class="row">
     <label>清晰度偏好</label>
@@ -482,7 +513,6 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
       <option value="720">720p</option>
       <option value="480">480p</option>
     </select>
-    
   </div>
   <div class="row">
     <label>画面比例</label>
@@ -532,11 +562,9 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   </div>
   <div class="row">
     <label>操作</label>
-    <button id="tvSave">保存影视TV设置</button>
-    <button id="tvLogout" class="ghost">退出登录</button>
-    
+    <button id="tvSave">保存设置</button>
   </div>
-  <div id="tvMsg"></div>
+  <div id="tvMsg2"></div>
 </div>
 <div class="card" data-tab="apps">
   <h2>电视桌面应用</h2>
@@ -544,25 +572,8 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
   <table id="homeSlots" style="margin-bottom:10px"></table>
   <div class="row" style="margin-bottom:6px">
     <button id="homeSave" class="ghost">保存首页设置</button>
-    
   </div>
   <div id="homeMsg" style="margin-bottom:10px"></div>
-  <h3 style="margin:16px 0 8px;font-size:16px">全部应用（电视上的第二页）</h3>
-  <table id="listApps" style="margin-bottom:10px"></table>
-  <div class="row">
-    <label>添加已安装应用</label>
-    <select id="addSel" style="min-width:220px"></select>
-    <button id="tvAdd" class="ghost">加入列表</button>
-    <button id="tvAppSave" class="ghost">保存</button>
-  </div>
-  <div class="row">
-    <label>添加原生应用</label>
-    <input type="text" id="natName" placeholder="名称" style="min-width:120px">
-    <input type="text" id="natCmd" placeholder="启动命令，如 /usr/local/bin/my-tv-app" style="min-width:320px">
-    <button id="natAdd" class="ghost">加入列表</button>
-    
-  </div>
-  <div id="tvMsg"></div>
 </div>
 </div>
 
@@ -627,7 +638,7 @@ pre{background:#1e1e1e;color:#d6d6d6;padding:12px;border-radius:6px;max-height:2
     <input type="text" id="voiceVosk" placeholder="/usr/local/share/fnos-tv/vosk-model-small-cn-0.22" style="min-width:360px">
     
     <label>麦克风设备</label>
-    <input type="text" id="voiceDevice" placeholder="留空 = 系统默认" style="min-width:220px">
+    <select id="voiceDevice" style="min-width:220px"></select>
   </div>
   <div class="row">
     <label>收音灵敏度</label>
@@ -1041,10 +1052,8 @@ $('btnDesktop').onclick=function(){
     setTimeout(refresh,1200);});};
 $('btnAuto').onclick=function(){post('/api/autostart',{},function(r){
   msg('msg',r.ok?'开机自启已切换为 '+r.enabled:(r.error),r.ok);setTimeout(refresh,800);});};
-// ---- 电视桌面应用：首页固定 5 格 + 全部应用（第二页）----
-var tvApps=[], tvHome=[], tvInstalled=[];
-function tvInstByName(n){for(var i=0;i<tvInstalled.length;i++){if(tvInstalled[i].name===n)return tvInstalled[i];}return null;}
-function tvInHome(n){return tvHome.indexOf(n)>=0;}
+// ---- 电视桌面应用：首页固定 5 格；第二页原生应用自动同步，不再手工管理 ----
+var tvApps=[], tvHome=[];
 function renderHome(){
   var tb=$('homeSlots'); if(!tb) return; tb.innerHTML='';
   for(var i=0;i<5;i++){
@@ -1070,7 +1079,7 @@ function renderHome(){
           }
         }
         tvHome[idx]=nv;
-        renderHome(); renderList(); tvAutoSave();
+        renderHome(); tvAutoSave();
       };
     })(i);
     td2.appendChild(sel); tr.appendChild(td2);
@@ -1150,67 +1159,11 @@ function renderAudio(a){
   });
   rows.push('</div>');
   setIfChanged(box, rows.join(''), false);
+  // 麦克风下拉框跟着 /api/status 的 input 列表实时刷新，插拔 USB 麦克风后 2 秒内出现/消失。
+  if($('voiceDevice'))
+    fillVoiceMics($('voiceDevice'), $('voiceDevice').value||'', a.mic_detail||[]);
 }
 
-function renderList(){
-  var tb=$('listApps'); if(!tb) return; tb.innerHTML='';
-  if(!tvApps.length){
-    var tr=document.createElement('tr'); var td=document.createElement('td');
-    td.textContent='（还没有应用，从下面选一个加入）'; tr.appendChild(td); tb.appendChild(tr);
-    return;
-  }
-  tvApps.forEach(function(a,i){
-    var tr=document.createElement('tr');
-    var td1=document.createElement('td'); td1.textContent=a.name; tr.appendChild(td1);
-    var td2=document.createElement('td'); td2.className='hint';
-    td2.textContent = (a.type === 'native' ? '原生' : '') +
-      (tvInHome(a.name) ? (a.type === 'native' ? ' / 首页' : '首页') : '') +
-      (a.available === false ? ' · 应用未安装，桌面暂不显示' : '');
-    tr.appendChild(td2);
-    var td3=document.createElement('td');
-    var del=document.createElement('button'); del.className='danger'; del.textContent='删除';
-    (function(idx, nm){
-      del.onclick=function(){
-        tvHome=tvHome.map(function(n){return n===nm?'':n;});
-        tvApps.splice(idx,1);
-        renderHome(); renderList(); tvAutoSave();
-      };
-    })(i, a.name);
-    td3.appendChild(del); tr.appendChild(td3);
-    tb.appendChild(tr);
-  });
-}
-function tvAddNative(name, cmd){
-  name = (name || '').trim(); cmd = (cmd || '').trim();
-  if(!name || !cmd) return;
-  for(var i=0;i<tvApps.length;i++){ if(tvApps[i].name===name) return; }
-  tvApps.push({name:name, type:'native', cmd:cmd});
-  renderList(); tvAutoSave();
-}
-if($('natAdd')){
-  $('natAdd').onclick=function(){
-    tvAddNative($('natName').value, $('natCmd').value);
-    if($('natName')) $('natName').value='';
-    if($('natCmd')) $('natCmd').value='';
-    if($('tvMsg')) msg('tvMsg','已加入列表，点「保存」生效',true);
-  };
-}
-function tvAddByName(name){
-  if(!name) return;
-  for(var i=0;i<tvApps.length;i++){ if(tvApps[i].name===name) return; }
-  var it=tvInstByName(name);
-  if(!it) return;
-  // 候选是原生应用时只拷 name 就会丢 type/cmd，后端 normalize 直接当废条丢掉，
-  // 面板这边却显示「已加入」——真机加红果TV 就卡在这（2026-12-08）。
-  var e={name:it.name, icon:it.icon||'', icon_src:it.icon_src||''};
-  if(it.type==='native' && it.cmd){ e.type='native'; e.cmd=it.cmd; }
-  else { e.url=it.url; }
-  tvApps.push(e);
-}
-if($('tvAdd')) $('tvAdd').onclick=function(){
-  var sel=$('addSel'); if(!sel) return;
-  tvAddByName(sel.value); renderHome(); renderList();
-};
 var _tvSaveTimer=null;
 function tvAutoSave(){
   if(_tvSaveTimer) clearTimeout(_tvSaveTimer);
@@ -1220,34 +1173,12 @@ function tvSave(silent){
   var home=tvHome.filter(function(n){return !!n;});
   // 防御：历史上闭包 bug 可能把数组写成 6 个，这里裁到 5 格
   home=home.slice(0,5);
-  post('/api/tv-apps',{home:home,apps:tvApps},function(r){
-    // 用服务端真正写进去的条数：以前显示的是本地数组长度，后端丢掉条目
-    // （例如原生候选没了 cmd）时页面仍报「全部应用 7 个」，纯属假成功。
-    var saved=(r && typeof r.count==='number')?r.count:tvApps.length;
-    var drop=(r.ok && saved!==tvApps.length)?('（提交 '+tvApps.length+' 条，后端只收下 '+saved+' 条）'):'';
-    var text=r.ok?('已保存：首页 '+home.length+' 个，全部应用 '+saved+' 个'+drop+(silent?'（电视 3 秒内自动刷新）':'')):(r.error||'保存失败');
-    msg('tvMsg', text, r.ok);
+  post('/api/tv-apps',{home:home},function(r){
+    var text=r.ok?('已保存：首页 '+home.length+' 个'+(silent?'（电视 3 秒内自动刷新）':'')):(r.error||'保存失败');
     msg('homeMsg', text, r.ok);
   });
 }
-if($('tvAppSave')) $('tvAppSave').onclick=function(){ tvSave(false); };
 if($('homeSave')) $('homeSave').onclick=function(){ tvSave(false); };
-function loadInstalled(){
-  return fetch('/api/installed-apps',{credentials:'same-origin'}).then(function(r){return r.json();})
-    .then(function(d){
-      if(!d||!d.ok) return;
-      tvInstalled=d.apps||[];
-      var sel=$('addSel'); if(!sel) return;
-      sel.innerHTML='';
-      var known={}; tvApps.forEach(function(a){known[a.name]=1;});
-      tvInstalled.forEach(function(a){
-        if(known[a.name]) return;
-        var o=document.createElement('option'); o.value=a.name;
-        o.textContent=a.name+(a.source?('（'+a.source+'）'):'');
-        sel.appendChild(o);
-      });
-    });
-}
 function loadApps(){
   fetch('/api/tv-apps',{credentials:'same-origin'}).then(function(r){return r.json();})
     .then(function(d){
@@ -1255,8 +1186,7 @@ function loadApps(){
       tvApps=d.apps||[];
       tvHome=(d.home||[]).slice(0,5);
       while(tvHome.length<5) tvHome.push('');
-      renderHome(); renderList();
-      return loadInstalled();
+      renderHome();
     });
 }
 function loadLive(){
@@ -1279,6 +1209,27 @@ if($('liveSave')){
     });
   };
 }
+function fillVoiceMics(sel, cur, mics){
+  if(!sel) return;
+  var sig=(cur||'')+'|'+mics.map(function(m){return (m.name||'')+'='+(m.desc||'');}).join('~');
+  if(sel._sig===sig) return;
+  sel._sig=sig;
+  var html='', seen={};
+  if(!mics.length){
+    html='<option value="">未检测到麦克风</option>';
+  }else{
+    html='<option value="">自动（系统默认）</option>';
+    mics.forEach(function(m){
+      if(!m||!m.name||seen[m.name]) return;
+      seen[m.name]=1;
+      html+='<option value="'+esc(m.name)+'">'+esc(m.desc||m.name)+'</option>';
+    });
+    if(cur&&!seen[cur])
+      html+='<option value="'+esc(cur)+'">已保存（当前未连接）</option>';
+  }
+  sel.innerHTML=html;
+  sel.value=cur||'';
+}
 function loadVoice(){
   fetch('/api/voice',{credentials:'same-origin'}).then(function(r){return r.json();})
     .then(function(d){
@@ -1290,7 +1241,7 @@ function loadVoice(){
       if($('voiceLang')) $('voiceLang').value=d.http_language||'';
       if($('voiceCmd')) $('voiceCmd').value=d.command||'';
       if($('voiceVosk')) $('voiceVosk').value=d.vosk_model||'';
-      if($('voiceDevice')) $('voiceDevice').value=d.device||'';
+      fillVoiceMics($('voiceDevice'), d.device||'', d.mics||[]);
       if($('voiceThreshold')) $('voiceThreshold').value=String(d.threshold_db||-38);
       if($('voiceSilence')) $('voiceSilence').value=String(d.silence_ms||1200);
       if($('wakeOn')) $('wakeOn').checked=!!d.wake_enabled;
@@ -2262,8 +2213,9 @@ function autoServerInput(id, kind){
 }
 if($('tvServer')) $('tvServer').addEventListener('blur', function(){ autoServerInput('tvServer','media'); });
 if($('muServer')) $('muServer').addEventListener('blur', function(){ autoServerInput('muServer','music'); });
-function tvMsg(text, ok){
-  var el=$('tvMsg');
+if($('fmServer')) $('fmServer').addEventListener('blur', function(){ autoServerInput('fmServer','media'); });
+function tvMsg(n, text, ok){
+  var el=$(n===2?'tvMsg2':'tvMsg');
   if(!el) return;
   el.textContent=text||'';
   el.className=ok?'ok':'er';
@@ -2295,6 +2247,47 @@ function loadMediaTv(){
         (d.server?('服务器 '+d.server):'还没填服务器');
     }).catch(function(){});
 }
+function loadFiles(){
+  fetch('/api/files',{credentials:'same-origin'}).then(function(r){return r.json();})
+    .then(function(d){
+      if(!d||d.ok===false) return;
+      if($('fmServer')) $('fmServer').value=d.server||'';
+      if($('fmUser')) $('fmUser').value=d.username||'';
+      if($('fmPass')){ $('fmPass').value='';
+        $('fmPass').placeholder=d.has_password?'已保存，留空不修改':'留空 = 不修改'; }
+      var st=$('fmState');
+      if(st){
+        if(d.logged_in){ st.textContent='已登录'; st.className='badge b-on'; }
+        else { st.textContent=d.has_password?'有账号未登录':'未配置'; st.className='badge b-off'; }
+      }
+      if($('fmWho')) $('fmWho').textContent=(d.username?('账号 '+d.username+' · '):'')+
+        (d.server?('服务器 '+d.server):'还没填服务器');
+    }).catch(function(){});
+}
+if($('fmLogin')){
+  $('fmLogin').onclick=function(){
+    var body={server:autoServerInput('fmServer','media'), username:($('fmUser').value||'').trim(),
+      password:($('fmPass').value||'')};
+    msg('fmMsg','正在登录…',true);
+    post('/api/files/login', body, function(r){
+      if(!r||r.ok===false){ msg('fmMsg',(r&&r.error)||'登录失败',false); return; }
+      msg('fmMsg','已登录',true);
+      loadFiles();
+    });
+  };
+}
+if($('fmLogout')){
+  $('fmLogout').onclick=function(){
+    if(!confirm('退出登录？')) return;
+    msg('fmMsg','正在退出…',true);
+    post('/api/files/logout', {}, function(r){
+      if(!r||r.ok===false){ msg('fmMsg',(r&&r.error)||'退出失败',false); return; }
+      msg('fmMsg','已退出登录',true);
+      loadFiles();
+    });
+  };
+}
+loadFiles();
 if($('pairOpen')){
   $('pairOpen').onclick=function(){
     post('/api/remote/pair', {seconds:120}, function(r){
@@ -2503,29 +2496,28 @@ loadRd();
 
 if($('tvSave')){
   $('tvSave').onclick=function(){
-    var body={server:autoServerInput('tvServer','media'), username:($('tvUser').value||'').trim(),
-      password:($('tvPass').value||''),
+    var body={
       decode_mode:$('tvDecode').value, quality:$('tvQuality').value,
       aspect:$('tvAspect').value, audio_channels:$('tvChan').value,
       image_mode:$('tvImage').value, audio_spdif:$('tvSpdif').value,
       auto_next:$('tvNext').value, show_play_info:$('tvInfo').value,
       subtitle_language:($('tvSubLang').value||'').trim(),
       audio_language:($('tvAudLang').value||'').trim()};
-    tvMsg('正在保存…', true);
+    tvMsg(2,'正在保存…',true);
     post('/api/mediatv/save', body, function(r){
-      if(!r||r.ok===false){ tvMsg((r&&r.error)||'保存失败', false); return; }
-      tvMsg('已保存。到电视上重开一次「影视TV」生效；改了账号/服务器记得点「测试并登录」。', true);
+      if(!r||r.ok===false){ tvMsg(2,(r&&r.error)||'保存失败',false); return; }
+      tvMsg(2,'已保存',true);
       loadMediaTv();
     });
   };
 }
 if($('tvLogout')){
   $('tvLogout').onclick=function(){
-    if(!confirm('退出登录会清掉电视端保存的 token，电视上要重新登录。继续？')) return;
-    tvMsg('正在退出…', true);
+    if(!confirm('退出登录？')) return;
+    tvMsg(1,'正在退出…',true);
     post('/api/mediatv/logout', {}, function(r){
-      if(!r||r.ok===false){ tvMsg((r&&r.error)||'退出失败', false); return; }
-      tvMsg('已退出登录。', true);
+      if(!r||r.ok===false){ tvMsg(1,(r&&r.error)||'退出失败',false); return; }
+      tvMsg(1,'已退出登录',true);
       loadMediaTv();
     });
   };
@@ -2534,10 +2526,10 @@ if($('tvLogin')){
   $('tvLogin').onclick=function(){
     var body={server:autoServerInput('tvServer','media'), username:($('tvUser').value||'').trim(),
       password:($('tvPass').value||'')};
-    tvMsg('正在登录…', true);
+    tvMsg(1,'正在登录…',true);
     post('/api/mediatv/login', body, function(r){
-      if(!r||r.ok===false){ tvMsg((r&&r.error)||'登录失败', false); return; }
-      tvMsg('登录成功，token 已写入电视配置。到电视上重开一次「影视TV」即可。', true);
+      if(!r||r.ok===false){ tvMsg(1,(r&&r.error)||'登录失败',false); return; }
+      tvMsg(1,'已登录',true);
       loadMediaTv();
     });
   };

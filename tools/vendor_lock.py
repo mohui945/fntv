@@ -764,7 +764,7 @@ def _write_notice(root, baseline, manifest):
     lines.append("- 仓库根目录 `LICENSE` 的 MIT 许可证**只覆盖本项目原创源码与资源**（`app/` 中除")
     lines.append("  `vendor/`、`vendor-licenses/`、`server/voice-assets/` 之外的项目代码、`tools/`、")
     lines.append("  `cmd/`、`plugins/` 等），**不覆盖随包第三方组件**，也不表示整个 FPK 都是 MIT。")
-    lines.append("- 随包第三方二进制与数据（Qt6 / QtWebEngine / PyQt6 / Chromium、mpv、FFmpeg、")
+    lines.append("- 随包第三方二进制与数据（Qt6 / PyQt6、mpv、FFmpeg、")
     lines.append("  PulseAudio、cage、Xwayland、bubblewrap、ALSA、X11 工具、espeak-ng 等）仍受")
     lines.append("  各自许可证约束（含 LGPL-3.0、GPL-2.0/3.0、BSD、MIT 等），逐一列在下文。")
     lines.append("- 每个 Debian 组件的版权与许可证原文位于 `app/vendor-licenses/debian/<包名>.txt`；")
@@ -801,12 +801,9 @@ def _write_notice(root, baseline, manifest):
                                                "libqt6network6", "libqt6dbus6", "libqt6opengl6",
                                                "libqt6sql6", "libqt6printsupport6", "libqt6test6",
                                                "libqt6xml6", "libqt6openglwidgets6"]),
-        ("qt6webengine", "QtWebEngine（Chromium）", ["libqt6webenginecore6", "libqt6webenginewidgets6",
-                                                     "libqt6webenginequick6", "libqt6webengine6-data"]),
         ("qt6decl", "Qt 6 QML / Quick", ["libqt6qml6", "libqt6quick6", "libqt6quickwidgets6",
                                          "libqt6webchannel6", "libqt6qmlmodels6", "libqt6positioning6"]),
-        ("pyqt6", "PyQt6 / PyQt6-WebEngine", ["python3-pyqt6", "python3-pyqt6.qtwebengine",
-                                              "python3-pyqt6.qtqml"]),
+        ("pyqt6", "PyQt6", ["python3-pyqt6", "python3-pyqt6.qtqml"]),
         ("mpv", "mpv 播放器", ["mpv"]),
         ("ffmpeg", "FFmpeg（Debian 包内二进制）", ["ffmpeg"]),
         ("pulse", "PulseAudio", ["pulseaudio", "libpulse0"]),

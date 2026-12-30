@@ -27,6 +27,14 @@ class AiVoiceRoutesMixin:
     def _get_voice(self, path=None, query=None, data=None):
         data = _P.read_voice_config()
         out = _P.voice_public_config(data)
+        # 面板「麦克风设备」下拉框的候选：直接来自 PulseAudio 当前真实输入源，
+        # 不再让用户手填机器名。
+        try:
+            st = _P.audio_state(_P.read_conf().get("user") or _P.detect_user())
+            out["mics"] = st.get("mic_detail") or [
+                {"name": n, "desc": n} for n in (st.get("mics") or [])]
+        except Exception:                       # noqa: BLE001
+            out["mics"] = []
         out["ok"] = True
         self._json(out)
         return

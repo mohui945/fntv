@@ -27,7 +27,6 @@ REQUIRED = [
     "app/www/album/server.py",
     "app/www/album/static/index.html",
     # 启动器 import 的（缺一个 import 就失败）
-    "app/server/native_player.py",
     "app/server/live_native.py",
     "app/server/tv_volume.py",
     # 公共契约包（所有进程都 import 它）

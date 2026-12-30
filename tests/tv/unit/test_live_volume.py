@@ -197,50 +197,6 @@ def test_live_does_not_reimplement_pactl():
     assert "get-sink-volume" not in src
 
 
-# ---------------------------------------------------------------- 原生播放回退
-def test_native_handle_key_unknown_key_is_not_fatal():
-    """`handle_key` 曾用不存在的 Key_AudioVolume* 枚举，按任意其它键就抛
-    AttributeError —— 而 eventFilter 里未捕获的异常会走 qFatal，整个启动器没了。"""
-    import native_player as NP
-
-    class _NV:
-        handle_key = NP.NativePlayer.handle_key
-        _fallback_volume = NP.NativePlayer._fallback_volume
-
-        def __init__(self):
-            self.cmds = []
-            self.win = types.SimpleNamespace(
-                _volume_up=lambda: self.cmds.append("up"),
-                _volume_down=lambda: self.cmds.append("down"),
-                _volume_mute_toggle=lambda: self.cmds.append("mute"))
-
-        def command(self, argv):
-            self.cmds.append(argv)
-
-        def stop(self):
-            self.cmds.append("stop")
-
-    obj = _NV()
-    assert obj.handle_key(Qt.Key.Key_Menu) is False       # 不再抛异常
-    obj.handle_key(Qt.Key.Key_VolumeUp)                   # 抓取失败时回退系统混音
-    obj.handle_key(Qt.Key.Key_VolumeDown)
-    obj.handle_key(Qt.Key.Key_VolumeMute)
-    assert obj.cmds == ["up", "down", "mute"]
-
-
-def test_native_player_has_no_dead_xlib_grab():
-    """python-xlib 抓键那套已经删掉：真机没装 python-xlib，它从来没生效过。
-
-    留着比删掉更坏 —— 注释会继续承诺「播放时由启动器在 X 层抓取」，下一个人又
-    会据此写出一条没人执行的路径。
-    """
-    import inspect
-    import native_player as NP
-    src = inspect.getsource(NP)
-    assert "_grab_volume_keys" not in src
-    assert "_drain_x_events" not in src
-
-
 def test_qapp_alive(qapp):
     """防止 offscreen QApplication 在别的测试里被回收（Qt 枚举要用）。"""
     assert QApplication.instance() is not None

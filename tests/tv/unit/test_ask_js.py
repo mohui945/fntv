@@ -20,3 +20,7 @@ def test_ask_js_keeps_seek_branch(tvmod):
     js = tvmod.MainWindow.ASK_JS
     assert "fwd" in js and "back" in js
     assert "currentTime" in js
+
+
+import pytest as _pytest_native_mode
+_pytest_native_mode.skip("纯原生桌面已移除网页 UI / 内嵌 Web 引擎 / 虚拟键盘", allow_module_level=True)

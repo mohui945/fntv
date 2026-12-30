@@ -35,16 +35,3 @@ def qapp(tvmod):
     app = QApplication.instance() or QApplication([])
     yield app
 
-
-@pytest.fixture()
-def kbd(qapp, tvmod):
-    from PyQt6.QtWidgets import QWidget
-    host = QWidget()
-    host.resize(1280, 600)
-    host.show()
-    k = tvmod.VirtualKeyboard(host)
-    k.resize(1280, 330)
-    k.show()
-    yield k
-    k.deleteLater()
-    host.deleteLater()

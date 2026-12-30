@@ -93,6 +93,10 @@ ROUTES = (
     ("POST", "/api/mediatv/login", "session"),
     ("POST", "/api/mediatv/logout", "session"),
     ("POST", "/api/mediatv/save", "admin"),
+    # 文件管理器连接（NAS 文件服务登录，写凭据）
+    ("GET", "/api/files", "session"),
+    ("POST", "/api/files/login", "admin"),
+    ("POST", "/api/files/logout", "session"),
     # 音乐TV 设置（原 webconfig :18631 并入面板，2.7.107）
     ("GET", P_MUSIC_STATE, "session"),
     ("POST", P_MUSIC_TEST, "session"),

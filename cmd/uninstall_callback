@@ -4,6 +4,14 @@
 # 存放在 ~/.config/fn-hongguo-tv 与 ~/.local/share/fn-hongguo-tv。
 set -u
 
+# 应用中心升级（含 Web UI 手动覆盖安装）也会走到本回调，此时不会展示卸载向导，
+# wizard_action 为空。只有卸载向导明确提交 clean（默认选项）才清用户数据；
+# 升级/保留模式绝不能动面板配置、各应用账号与登录态。
+case "${wizard_action:-keep}" in
+    clean|purge|remove) ;;
+    *) exit 0 ;;
+esac
+
 APP_USER="fnos-desktop"
 PKGVAR="${FNTV_UNINSTALL_VAR:-${TRIM_PKGVAR:-/vol1/@appdata/${APP_USER}}}"
 APPHOME="${FNTV_UNINSTALL_HOME:-/vol1/@apphome/${APP_USER}}"

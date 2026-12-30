@@ -121,6 +121,9 @@ def filter_available(apps, *, available_fn=None):
         if not isinstance(a, dict):
             continue
         t = str(a.get("type") or "").strip().lower()
+        # 纯原生模式：旧清单里的网页入口不再进桌面，只保留原生/插件/语音。
+        if t not in ("native", "plugin", "voice"):
+            continue
         if t == "plugin":
             # 插件磁贴没有 URL，可用性由插件进程自己体现（未响应画黄点）。
             # 去重键必须带上插件 id：早期一律按 URL 去重时，空串会把除第一个
@@ -131,7 +134,12 @@ def filter_available(apps, *, available_fn=None):
             seen[key] = a
             out.append(a)
             continue
-        if t != "native" and not available(a.get("url")):
+        if t == "voice":
+            key = "voice:" + str(a.get("name") or "").strip()
+            if key in seen:
+                continue
+            seen[key] = a
+            out.append(a)
             continue
         # 原生条目没有 URL：早期一律按 URL 去重，key 都是空串 →
         # 只保留第一个原生应用，其余的屏幕上根本不出现（真机反馈）。
@@ -230,6 +238,10 @@ def clean_media_title(raw, app=""):
             s = s[len(prefix):].strip()
     if s.lower() in ("mpv", "vlc", "fnos-tv-launcher"):
         s = ""
+    # 窗口标题常直接就是应用名（音乐TV 的窗口叫「音乐tv」），别让遥控器
+    # 显示成「音乐TV · 正在播放 音乐tv」。
+    if s and app and s.casefold() == str(app).strip().casefold():
+        s = ""
     if len(s) > 120:
         s = s[:119] + "…"
     return s
@@ -285,16 +297,46 @@ def _active_window_title(win):
     return ""
 
 
+def native_display_name(app_name, cmd):
+    """原生应用在前台/遥控器状态里显示的名字。"""
+    name = str(app_name or "").strip()
+    low = str(cmd or "").lower()
+    if "fnos-tv-voice-music.py" in low or "fn-music-tv" in low:
+        return "音乐TV"
+    return name
+
+
+def parse_music_voice_title(text):
+    """从语音点歌进程的输出里提取当前曲名（如「算你狠 - 陈小春」）。"""
+    out = ""
+    for line in str(text or "").splitlines():
+        m = re.match(r"^\[music-voice\]\s+(.+?)(?:\s+\(scanned \d+\))?\s*$",
+                     line.strip())
+        if m and m.group(1).strip():
+            out = m.group(1).strip()
+    return out
+
+
 def tv_status_tick(win):
     """由启动器定时器调用；1 秒最多轮询一次，失败静默不影响遥控。"""
     now = time.monotonic()
-    if now - float(getattr(win, "_tv_status_poll_at", 0.0) or 0.0) < 1.0:
+    last = getattr(win, "_tv_status_poll_at", None)
+    if last is not None and now - float(last) < 1.0:
         return
     win._tv_status_poll_at = now
     try:
         page = str(win.page_name() or "")
     except Exception:
         page = ""
+    if getattr(win, "_native_proc", None) is not None:
+        # 原生应用前台时启动器窗口是隐藏的，stack 停在 home；状态只能看
+        # _native_proc，不能按 page_name() 判成首页。
+        title = _active_window_title(win)
+        app = str(getattr(win, "_current_app_name", "") or "")
+        cleaned = clean_media_title(title, app)
+        if cleaned:
+            win._native_title = cleaned
+        return
     if page == "web":
         try:
             web = getattr(win, "web", None)
@@ -303,10 +345,6 @@ def tv_status_tick(win):
                     _MEDIA_STATUS_JS, 0, lambda raw, w=win: web_status_callback(w, raw))
         except Exception:
             pass
-    elif getattr(win, "_native_proc", None) is not None:
-        title = _active_window_title(win)
-        if title:
-            win._native_title = title
 
 
 def tv_status_snapshot(win):
@@ -315,9 +353,12 @@ def tv_status_snapshot(win):
         page = str(win.page_name() or "home")
     except Exception:
         page = "home"
-    if page in ("home", "list"):
+    native = getattr(win, "_native_proc", None)
+    if page in ("home", "list") and native is None:
         return {"mode": "home", "page": page, "app": "", "content": "",
                 "playing": False}
+    if native is not None:
+        page = "native"
     app = str(getattr(win, "_current_app_name", "") or "")
     playing = False
     content = ""
@@ -329,11 +370,11 @@ def tv_status_snapshot(win):
         content = clean_media_title(
             st.get("media_title") or st.get("og_title") or st.get("doc_title"), app)
     else:
-        playing = getattr(win, "_native_proc", None) is not None
+        playing = native is not None
         content = clean_media_title(getattr(win, "_native_title", ""), app)
     if content and app and content == app:
         content = ""
-    if playing and not content:
-        content = "正在播放"
     return {"mode": "app", "page": page, "app": app, "content": content,
             "playing": playing}
+
+

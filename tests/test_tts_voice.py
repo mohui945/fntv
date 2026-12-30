@@ -83,3 +83,50 @@ def test_edge_ready_false_without_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(tts_engine, "EDGE_DIRS", (tmp_path / "nope",))
     monkeypatch.setattr(tts_engine, "_edge_paths", lambda: None)
     assert tts_engine.edge_ready() is False
+
+
+def test_bundled_edge_runtime_ready(monkeypatch):
+    """随包 edge-tts 运行时必须能直接 import，换设备不再退回机械音。"""
+    runtime = ROOT / "app" / "server" / "voice-assets" / "edge-tts"
+    monkeypatch.setattr(tts_engine, "EDGE_DIRS", (runtime,))
+    assert tts_engine.edge_ready() is True
+    import subprocess
+    proc = subprocess.run(
+        [str(runtime / "bin" / "python"), "-c",
+         "import edge_tts, aiohttp; print(edge_tts.__name__)"],
+        capture_output=True, text=True, timeout=20)
+    assert proc.returncode == 0, proc.stderr
+    assert "edge_tts" in proc.stdout
+
+
+def test_deploy_edge_runtime_preserves_voice(monkeypatch, tmp_path):
+    """安装部署 edge-tts 时保留已选音色，补齐 python 执行位和版本标记。"""
+    import importlib.util
+    import os
+    import shutil
+    from types import SimpleNamespace
+
+    spec = importlib.util.spec_from_file_location(
+        "panel_display_under_test",
+        ROOT / "app" / "server" / "panel_display.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    logs = []
+    monkeypatch.setattr(mod, "_P", SimpleNamespace(
+        os=os, shutil=shutil, log=logs.append,
+        _detect_version=lambda: "9.9.9"), raising=False)
+
+    src = tmp_path / "voice-assets" / "edge-tts"
+    (src / "bin").mkdir(parents=True)
+    (src / "bin" / "python").write_text("x", encoding="utf-8")
+    (src / "lib").mkdir()
+    dst = tmp_path / "runtime-voice" / "edge-tts"
+    dst.mkdir(parents=True)
+    (dst / "voice.txt").write_text("zh-CN-YunjianNeural\n", encoding="utf-8")
+
+    mod._deploy_edge_tts_bundle(str(tmp_path / "voice-assets"), dst=str(dst))
+    assert (dst / "bin" / "python").is_file()
+    assert (dst / "bin" / "python").stat().st_mode & 0o111
+    assert (dst / "voice.txt").read_text(encoding="utf-8").strip() == "zh-CN-YunjianNeural"
+    assert (dst / ".bundle-version").read_text(encoding="utf-8").strip() == "9.9.9"
+    assert logs

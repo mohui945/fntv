@@ -172,22 +172,49 @@ def test_group_roots_excludes_personal_and_splits_by_mount(tmp_path, monkeypatch
     e1.mkdir(parents=True)
     e2 = tmp_path / "vol2" / "影视大全"
     e2.mkdir(parents=True)
-    d1 = tmp_path / "vol3" / "1000"
+    d1 = tmp_path / "vol3" / "USB"
     d1.mkdir(parents=True)
+    d_normal = tmp_path / "vol3" / "1000"
+    d_normal.mkdir(parents=True)
     monkeypatch.setattr(os, "getuid", lambda: 1000)
     root = str(tmp_path)
     pr = fs.personal_root(root)
-    roots = [os.path.realpath(str(x)) for x in (p, e1, e2, d1)]
+    roots = [os.path.realpath(str(x)) for x in (p, e1, e2, d1, d_normal)]
     mounts = [
         ("//192.168.1.5/share", os.path.realpath(str(e1)), "cifs"),
         ("GuangyapanDrive", os.path.dirname(os.path.realpath(str(e2))), "fuse.guangyapan"),
-        ("/dev/sdb1", os.path.dirname(os.path.realpath(str(d1))), "ext4"),
+        ("/dev/sdb1", os.path.realpath(str(d1)), "ext4"),
+        ("/dev/sda1", str(tmp_path / "vol3"), "btrfs"),
     ]
     remote, disk = fs._group_roots(roots, pr=pr, mounts=mounts)
     assert os.path.realpath(str(p)) not in remote + disk
     assert os.path.realpath(str(e1)) in remote
     assert os.path.realpath(str(e2)) in remote
     assert os.path.realpath(str(d1)) in disk
+    # 卷内普通目录（如 HOME 回退值）不能算外接存储，只有挂载点本身算
+    assert os.path.realpath(str(d_normal)) not in remote + disk
+
+
+def test_external_mount_roots_discovers_usb_and_ignores_main_volumes(monkeypatch):
+    mounts = [
+        ("/dev/mapper/trim_root", "/vol1", "btrfs"),
+        ("/dev/sdb1", "/vol00/HIKSEMI", "exfat"),
+        ("/dev/sdb2", "/vol00/HIKSEMI_1", "vfat"),
+        ("//192.168.5.17/share", "/vol02/1000-0-abc", "cifs"),
+        ("tmpfs", "/run", "tmpfs"),
+    ]
+    monkeypatch.setattr(fs, "_mount_entries", lambda *a, **k: mounts)
+    monkeypatch.setattr(fs, "_is_efi_partition", lambda src: src == "/dev/sdb2")
+    assert fs._external_mount_roots(mounts) == ["/vol00/HIKSEMI"]
+    entries = fs._remote_external_entries()
+    assert [e["name"] for e in entries] == ["HIKSEMI"]
+    assert entries[0]["path"] == "fnfile:vol00/HIKSEMI"
+    assert entries[0]["kind"] == "disk" and entries[0]["sub"] == "外接存储"
+    monkeypatch.setattr(fs, "_remote_session", lambda: {"root_rel": "vol1/1000"})
+    monkeypatch.setattr(fs, "_remote_mount_roots", lambda *a, **k: [])
+    parts = fs.partitions()
+    ext = [p for p in parts if p["key"] == "external"][0]
+    assert ext["roots"] == ["fnfile:vol00/HIKSEMI"]
 
 
 def test_mount_kind_classifies():

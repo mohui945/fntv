@@ -483,6 +483,39 @@ class SearchPage(Page):
         except Exception:
             traceback.print_exc()
 
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：虚拟键盘与右侧结果卡（卡片走通用激活）。"""
+        try:
+            for i, r in enumerate(self._clear_rects()):
+                if r.contains(pos):
+                    self.focus_area = "keyboard"
+                    self.kb_row, self.kb_col = 0, i
+                    self._press_current()
+                    return True
+            for row in range(1, 7):
+                cols = self._row_cols(row)
+                for ci in range(cols):
+                    if self._key_rect(row, ci).contains(pos):
+                        self.focus_area = "keyboard"
+                        self.kb_row, self.kb_col = row, ci
+                        self._remember_col()
+                        self._press_current()
+                        return True
+            sys_rect = QRect(T.S(MARGIN_X), T.S(SYS_TOP), T.S(KB_W), T.S(SYS_H))
+            if sys_rect.contains(pos):
+                self.focus_area = "keyboard"
+                self.kb_row, self.kb_col = 7, 0
+                self._press_current()
+                return True
+            if self._right_area().contains(pos):
+                self.focus_area = "grid"
+                self.update()
+                return False
+            return True
+        except Exception:
+            traceback.print_exc()
+            return True
+
     # ---------------- 按键 ----------------
     def handle_key(self, action: str) -> bool:
         try:

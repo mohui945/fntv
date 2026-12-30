@@ -850,14 +850,17 @@ def voice_models_payload():
     wake_on = bool(rt["wake_running"] and cfg.get("wake_enabled", True))
     vosk_in_asr = "vosk" in loaded_asr
     sense_in_asr = "sensevoice" in loaded_asr
-    vosk_resident = bool(vosk_in_asr or (wake_on and vosk_ready))
+    # 没有可用麦克风时唤醒进程只等设备、不加载 Vosk（RSS 约 12MB）；
+    # 不能只凭 wake 进程在运行就标成常驻，按实际模型占用判断是否已加载。
+    wake_vosk = bool(wake_on and vosk_ready and rt["wake_rss_mb"] >= 80)
+    vosk_resident = bool(vosk_in_asr or wake_vosk)
     vosk_mb = (rt["asr_rss_mb"] if vosk_in_asr else 0) + (
-        rt["wake_rss_mb"] if (wake_on and vosk_ready) else 0)
+        rt["wake_rss_mb"] if wake_vosk else 0)
     items[0].update({
         "in_use": effective == "vosk",
         "resident": vosk_resident,
         "resident_mb": int(vosk_mb) if vosk_resident else 0,
-        "resident_by": "wake" if (wake_on and vosk_ready) else (
+        "resident_by": "wake" if wake_vosk else (
             "asr" if vosk_in_asr else ""),
     })
     items[1].update({
@@ -869,7 +872,7 @@ def voice_models_payload():
     return {"ok": True, "items": items, "job": _P._voice_job_pub(),
             "engine": engine, "effective": effective,
             "runtime": rt,
-            "keep_warm": bool(cfg.get("asr_keep_warm", True)),
+            "keep_warm": bool(cfg.get("asr_keep_warm", False)),
             "free_mb": round(free_mb, 0), "root": _P.VOICE_STORE,
             "threads": int(cfg.get("sense_threads") or 3)}
 
@@ -938,15 +941,15 @@ def voice_model_use(engine):
     merged = dict(cfg)
     merged.update(datas)
     _P.write_voice_config(merged)
-    # 切引擎时让常驻识别服务立刻丢掉旧模型；常驻模式再后台预热新引擎。
+    # 切引擎时让识别服务立刻丢掉旧模型；常驻模式再后台预热新引擎。
     _voice_asr_control({"t": "unload"})
-    if bool(merged.get("asr_keep_warm", True)):
+    if bool(merged.get("asr_keep_warm", False)):
         _voice_asr_control({"t": "warm"}, timeout=20)
     return engine
 
 
 def voice_set_keep_warm(keep):
-    """切换识别模型内存模式：True=常驻内存，False=冷启动（用时加载、用后释放）。"""
+    """切换识别模型内存模式：True=常驻内存，False=按需加载（录音前预热、空闲释放）。"""
     keep = bool(keep)
     cfg = _P.read_voice_config()
     cfg["asr_keep_warm"] = keep

@@ -177,6 +177,21 @@ class PetLayer(QWidget):
     def _keep_on_top(self):
         if self._awake and self.isVisible():
             self.raise_()
+            self._raise_pet_bubbles()
+
+    def _raise_pet_bubbles(self):
+        """气泡必须压在宠物上面，别被 3 秒一次的置顶盖住。"""
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        try:
+            for w in parent.findChildren(
+                    QWidget, "",
+                    Qt.FindChildOption.FindDirectChildrenOnly):
+                if w is not self and w.isVisible() and getattr(w, "_pet_bubble", False):
+                    w.raise_()
+        except RuntimeError:
+            pass
 
     # ---- 配置（manifests 里的 pet 段）
     def configure(self, size=200, fps=8, speed=240, height_ref=None):
@@ -481,7 +496,8 @@ class PetLayer(QWidget):
 
 
 class PetBubble(QWidget):
-    _pet_no_bake = True          # 骨骼宠物拼底盘时跳过气泡（别把上一句话烤进底）
+    _pet_no_bake = True          # 骨骼宠物算障碍物时跳过气泡
+    _pet_bubble = True           # 宠物置顶后要再把气泡提回最上面
 
     """宠物头顶的小气泡：AI 回答时猫替它说话，文字一点点冒出来、往上滚。
 

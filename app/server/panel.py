@@ -26,6 +26,7 @@ else:                                            # 契约包缺失就不启动�
 from fntv_contracts import api as C_API, apps as C_APPS, legacy_apt as C_LEGACY, paths as C_PATHS, ports as C_PORTS, state as C_STATE
 
 import argparse, fnos_tv_diag as diag  # 诊断事件日志（独立 governed 模块，panel 只负责装配）
+import fnos_tv_native_apps as _native_apps  # 原生应用目录合并（独立 governed 模块）
 import glob
 import grp
 import hashlib
@@ -58,7 +59,8 @@ from urllib.parse import urlparse, parse_qs, urlsplit
 from panel_services import (
     PanelAuthService, PanelConfigStore, PanelInstaller, PanelNasClient, PanelServices,
     PanelTaskManager, open_remote_pair, read_remote_pair,
-    remote_pair_code as pair_file_code, remote_pair_left as pair_file_left)
+    remote_pair_code as pair_file_code, remote_pair_left as pair_file_left,
+    migrate_native_entries)
 
 
 # 视频/音频驱动体检模块（同目录 hw_driver.py）。这里用 try 包住是刻意的：
@@ -800,6 +802,8 @@ exec python3 /usr/local/bin/fnos-tv-live-native.py "$@"
 # 之前它是独立仓库 + 独立 deploy.sh 用 root 落盘，这次并进来，装一次就有。
 MEDIA_TV_DIR = "/usr/local/bin/fnos-tv-media"
 MEDIA_TV_RUN = "/usr/local/bin/fnos-tv-media-run"
+ALBUM_NATIVE_RUN = "/usr/local/bin/fnos-tv-album-native"
+FILES_NATIVE_RUN = "/usr/local/bin/fnos-tv-files-native"
 MEDIA_TV_LOG = "/tmp/fnos-tv-media.log"
 # 入口壳的职责见文件内注释；和独立部署时那份平台模板等价，只是把路径写死成
 # 包内位置，不需要部署脚本再渲染占位符。
@@ -981,8 +985,8 @@ VOICE_DEFAULTS = {
     "wake_word": "你好飞牛",
     "wake_reply": "主人我在",
     "aec": True,
-    # 识别模型内存模式：True=常驻内存；False=冷启动（用时加载、用完释放）
-    "asr_keep_warm": True,
+    # 识别模型内存模式：True=常驻内存；False=按需加载（录音前预热、空闲 60s 释放）
+    "asr_keep_warm": False,
 }
 VOICE_KEYS = tuple(VOICE_DEFAULTS)
 
@@ -2404,7 +2408,7 @@ USER_XDG_DIRS = (".config", ".cache", ".local", ".local/share", ".local/state",
 
 
 # TV 桌面用的会话脚本：与 ensure_user_files 生成的内容一致，
-# 但不含任何 fcitx/输入法内容（遥控器用启动器自带虚拟键盘）。
+# 但不含任何 fcitx/输入法内容（电视桌面不启用系统输入法）。
 # TV 桌面会话环境脚本（ensure_user_files 写进 ~/.xsessionrc）。
 TV_XSESSIONRC = (
     '# 由 fnos-desktop 生成：电视桌面会话环境\n'
@@ -2557,7 +2561,7 @@ Icon=video-display
 # 多屏/分辨率变化没人兜底；也不能 Exec=openbox-session——openbox 只会跑
 # XDG autostart，启动器不在其中（真机实测：登录后只有 openbox 没有 UI）。
 # 所以由本脚本把两者串起来：后台起启动器，exec openbox 管窗口。
-TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC="${TRIM_APPDEST:-/var/apps/fnos-desktop/target}/server"\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in album_client.py cdp_cookies.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 会话服务组：遥控代理（fntv-remote）、本地后端（fntv-side@）、语音\n# （fntv-voice@）都是 systemd 用户单元，不再由这个脚本 pkill / while 循环\n# 各管一套。脚本只负责两件事：会话开始时 start，会话结束时 stop。\n#\n# 为什么要显式 stop：这台机器 logind 开了 Linger（loginctl show-user 显示\n# Linger=yes），注销后 user manager 和它的单元照样活着；不 stop 就会留下\n# 一整组服务占着端口和内存，下一个会话直接撞端口。\nXDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"\nexport XDG_RUNTIME_DIR\nsystemctl --user stop fntv-session.target 2>/dev/null\n# 旧版本（<2.7.83）的后端/遥控代理是会话脚本 Popen、while 循环拉起来的，\n# 不归 systemd 管。单元刚停干净，此刻还活着的只能是旧代码留下的孤儿，\n# 清一次免得撞端口；新版本里这几条永远打不到东西（进程都在单元的 cgroup\n# 里，已随上一条一起停掉）。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n# 单元文件装在 /etc/systemd/user（随包安装），用户管理器要重扫一次才认得\n# 新版本；第一次会话尤其需要。\nsystemctl --user daemon-reload 2>/dev/null\nsystemctl --user import-environment DISPLAY XAUTHORITY LANG LC_ALL 2>/dev/null\nif systemctl --user start fntv-session.target 2>/dev/null; then\n    echo "[fnos-tv-session] 会话服务组已启动（fntv-session.target）"\nelse\n    echo "[fnos-tv-session] 会话服务组启动失败：单元没装？语音/遥控/本地后端将不可用"\nfi\nstop_group() {\n    systemctl --user stop fntv-session.target 2>/dev/null\n}\n# EXIT / TERM / INT 都要收：面板「停止桌面」发的是 TERM，正常退出走 EXIT。\n# 不靠「会话结束自动清理」——Linger=yes 的机器上那条路根本不存在。\ntrap \'stop_group\' EXIT\ntrap \'stop_group; exit 0\' TERM INT HUP\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        # 临时文件不能写死 /tmp：以前是 /tmp/fnos-tv-picom.conf，某次用 root 跑会话\n        # 留下 644 的 root 文件，之后桌面用户每个会话都写不进去 —— picom 一次都没\n        # 起来过（日志里三条 Permission denied），没有合成器，半透明浮层只能退回\n        # 抓屏、脏帧更容易留在屏上。改放 $XDG_RUNTIME_DIR（每用户 0700，logout 自清）。\n        PICOM_DIR="${XDG_RUNTIME_DIR:-/tmp}/fnos-tv"\n        mkdir -p "$PICOM_DIR" 2>/dev/null || PICOM_DIR=/tmp\n        PICOM_CONF="$PICOM_DIR/picom.conf"\n        PICOM_LOG="$PICOM_DIR/picom.log"\n        rm -f "$PICOM_CONF" "$PICOM_LOG" 2>/dev/null\n        cat > "$PICOM_CONF" <<\'PICOM\'\n# xrender 是 CPU 合成：4K 一帧要搬整屏，桌面每秒重绘 15 次（宠物走动）时\n# 实测 GPU 有 21~27% 的采样卡在 100%、启动器吃 9~12% 单核；glx 同一场景\n# 只有 6.8% / 4.6%。老机器起不来 glx 会自动退 xrender（见下）。\nvsync = true;\n# 全屏 kiosk 窗口本来就没什么可合成的：不加这一句，宠物每走一帧 picom 都要\n# 重做一遍整屏 4K，实测 24fps 走动时 GPU 均值 35%；加上之后同一场景 11.6%。\n# 有 ARGB 浮层（语音/音量）时它会自动回到合成状态，浮层的真透明不受影响。\nunredir-if-possible = true;\nuse-damage = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config "$PICOM_CONF" --backend glx >>"$PICOM_LOG" 2>&1 &\n        # 不在主流程里等合成器：launcher 已经先起，首帧不该被这 1.4 秒挡住。\n        # glx 起不来（没 EGL 的老机器）退一档 xrender，再不行退 xcompmgr。\n        (\n            sleep 0.8\n            if ! pgrep -x picom >/dev/null 2>&1; then\n                setsid picom --config "$PICOM_CONF" --backend xrender >>"$PICOM_LOG" 2>&1 &\n                sleep 0.6\n                if ! pgrep -x picom >/dev/null 2>&1 && command -v xcompmgr >/dev/null 2>&1; then\n                    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\n                fi\n            fi\n        ) &\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\n# 不能 exec：exec 把 shell 换掉之后 trap 就永远不会跑，fntv-session.target\n# 会跨会话活下去（Linger=yes）。这里前台跑 openbox，回来再收尾。\nif [ -f "$RC" ]; then\n    openbox --config-file "$RC"\nelse\n    openbox-session\nfi\ncode=$?\necho "[fnos-tv-session] openbox 退出（code=$code），结束会话"\n# 启动器看门狗在后台子 shell 里，openbox 走了它不会自己退：先收它，\n# 再由 stop_group / EXIT trap 收掉整组服务。\npkill -f \'/usr/local/bin/fnos-tv-launcher\' 2>/dev/null\nstop_group\nexit 0\n'
+TV_SESSION_BODY = '#!/bin/sh\n# 由 fnos-desktop 生成：fnos TV 会话入口\n#\n# 后端（直播 8765 / 相册 8766 / 光鸭反代 8767）改为**按需启动**：\n# 启动器在打开对应应用前拉起、首页空闲 5 分钟自动回收。\n# 常驻三个 Python 进程要 ~70MB 内存，而绝大多数时间电视只停在首页。\n#\n# 应用中心升级后 /usr/local/bin/fnos-tv-album 可能还是旧副本（实测出现过\n# album_client.py 缺 has_session，导致相册页「无法读取相册 / 服务未就绪」），\n# 启动前和后端目录对齐一次，避免手工/半升级造成的版本漂移。\n# 电视桌面不启用输入法（启动器里摘掉 IM 环境变量）\nALBUM_SRC="${TRIM_APPDEST:-/var/apps/fnos-desktop/target}/server"\nALBUM_DST=/usr/local/bin/fnos-tv-album\nif [ -d "$ALBUM_SRC" ] && [ -d "$ALBUM_DST" ]; then\n    for f in album_client.py fnos_login.py tls_pin.py tvuser.py; do\n        [ -f "$ALBUM_SRC/$f" ] || continue\n        cmp -s "$ALBUM_SRC/$f" "$ALBUM_DST/$f" || cp -f "$ALBUM_SRC/$f" "$ALBUM_DST/$f"\n    done\nfi\n# 会话服务组：遥控代理（fntv-remote）、本地后端（fntv-side@）、语音\n# （fntv-voice@）都是 systemd 用户单元，不再由这个脚本 pkill / while 循环\n# 各管一套。脚本只负责两件事：会话开始时 start，会话结束时 stop。\n#\n# 为什么要显式 stop：这台机器 logind 开了 Linger（loginctl show-user 显示\n# Linger=yes），注销后 user manager 和它的单元照样活着；不 stop 就会留下\n# 一整组服务占着端口和内存，下一个会话直接撞端口。\nXDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"\nexport XDG_RUNTIME_DIR\nsystemctl --user stop fntv-session.target 2>/dev/null\n# 旧版本（<2.7.83）的后端/遥控代理是会话脚本 Popen、while 循环拉起来的，\n# 不归 systemd 管。单元刚停干净，此刻还活着的只能是旧代码留下的孤儿，\n# 清一次免得撞端口；新版本里这几条永远打不到东西（进程都在单元的 cgroup\n# 里，已随上一条一起停掉）。\npkill -f \'fnos-tv-live/server.py\' 2>/dev/null\npkill -f \'fnos-tv-album/server.py\' 2>/dev/null\npkill -f \'fnos-tv-guangya/server.py\' 2>/dev/null\npkill -f \'fnos-tv-files/server.py\' 2>/dev/null\npkill -f \'tv_remote_agent.py\' 2>/dev/null\n# 单元文件装在 /etc/systemd/user（随包安装），用户管理器要重扫一次才认得\n# 新版本；第一次会话尤其需要。\nsystemctl --user daemon-reload 2>/dev/null\nsystemctl --user import-environment DISPLAY XAUTHORITY LANG LC_ALL 2>/dev/null\nif systemctl --user start fntv-session.target 2>/dev/null; then\n    echo "[fnos-tv-session] 会话服务组已启动（fntv-session.target）"\nelse\n    echo "[fnos-tv-session] 会话服务组启动失败：单元没装？语音/遥控/本地后端将不可用"\nfi\nstop_group() {\n    systemctl --user stop fntv-session.target 2>/dev/null\n}\n# EXIT / TERM / INT 都要收：面板「停止桌面」发的是 TERM，正常退出走 EXIT。\n# 不靠「会话结束自动清理」——Linger=yes 的机器上那条路根本不存在。\ntrap \'stop_group\' EXIT\ntrap \'stop_group; exit 0\' TERM INT HUP\n#\n# 启动器看门狗：自绘 kiosk 一旦异常退出就是整屏黑，遥控器怎么按都没反应，\n# 用户只能拔电源。所以这里用 restart 循环 + 3 秒退避兜底，并把退出码写进\n# 会话日志（~/.xsession-errors / journalctl）方便事后定位。\n(\n    while :; do\n        /usr/local/bin/fnos-tv-launcher\n        code=$?\n        # 不能用「退出码 >=128 就不重启」判断：真机验证时 kill -9 得到的是\n        # 137，同样属于异常退出，必须重启。唯一该停的情况是 X 会话已经没了\n        # （关机/注销），此时 xset 连不上，直接退出即可。\n        if ! xset q >/dev/null 2>&1; then\n            echo "[fnos-tv-session] X 已不可用，停止重启（code=$code）"\n            exit 0\n        fi\n        echo "[fnos-tv-session] launcher 退出（code=$code），3 秒后重启"\n        sleep 3\n    done\n) &\n# 合成器：语音浮层的真透明（ARGB）只有存在合成器时才成立。没有合成器时\n# X 会直接忽略 alpha，浮层就是一块死黑，所以启动器发现没合成器会自动退回\n# 「抓屏磨砂」模式 —— 那条路不需要合成器，但边缘和实时性都差一档。\n# picom 优先（带 kernel/gaussian 真模糊，浮层是块磨砂玻璃），xcompmgr 只当\n# 退路（更轻，但只能硬透明）。两个都没装也不影响桌面启动。\nif command -v picom >/dev/null 2>&1; then\n    if ! pgrep -x picom >/dev/null 2>&1; then\n        # 临时文件不能写死 /tmp：以前是 /tmp/fnos-tv-picom.conf，某次用 root 跑会话\n        # 留下 644 的 root 文件，之后桌面用户每个会话都写不进去 —— picom 一次都没\n        # 起来过（日志里三条 Permission denied），没有合成器，半透明浮层只能退回\n        # 抓屏、脏帧更容易留在屏上。改放 $XDG_RUNTIME_DIR（每用户 0700，logout 自清）。\n        PICOM_DIR="${XDG_RUNTIME_DIR:-/tmp}/fnos-tv"\n        mkdir -p "$PICOM_DIR" 2>/dev/null || PICOM_DIR=/tmp\n        PICOM_CONF="$PICOM_DIR/picom.conf"\n        PICOM_LOG="$PICOM_DIR/picom.log"\n        rm -f "$PICOM_CONF" "$PICOM_LOG" 2>/dev/null\n        cat > "$PICOM_CONF" <<\'PICOM\'\n# xrender 是 CPU 合成：4K 一帧要搬整屏，桌面每秒重绘 15 次（宠物走动）时\n# 实测 GPU 有 21~27% 的采样卡在 100%、启动器吃 9~12% 单核；glx 同一场景\n# 只有 6.8% / 4.6%。老机器起不来 glx 会自动退 xrender（见下）。\nvsync = true;\n# 全屏 kiosk 窗口本来就没什么可合成的：不加这一句，宠物每走一帧 picom 都要\n# 重做一遍整屏 4K，实测 24fps 走动时 GPU 均值 35%；加上之后同一场景 11.6%。\n# 有 ARGB 浮层（语音/音量）时它会自动回到合成状态，浮层的真透明不受影响。\nunredir-if-possible = true;\nuse-damage = true;\nblur-background = true;\nblur-method = "kernel";\nblur-kernel = "gaussian";\nblur-radius = 10;\nblur-strength = 1;\nshadow = false;\nfading = false;\nPICOM\n        setsid picom --config "$PICOM_CONF" --backend glx >>"$PICOM_LOG" 2>&1 &\n        # 不在主流程里等合成器：launcher 已经先起，首帧不该被这 1.4 秒挡住。\n        # glx 起不来（没 EGL 的老机器）退一档 xrender，再不行退 xcompmgr。\n        (\n            sleep 0.8\n            if ! pgrep -x picom >/dev/null 2>&1; then\n                setsid picom --config "$PICOM_CONF" --backend xrender >>"$PICOM_LOG" 2>&1 &\n                sleep 0.6\n                if ! pgrep -x picom >/dev/null 2>&1 && command -v xcompmgr >/dev/null 2>&1; then\n                    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\n                fi\n            fi\n        ) &\n    fi\nelif command -v xcompmgr >/dev/null 2>&1; then\n    pgrep -x xcompmgr >/dev/null 2>&1 || setsid xcompmgr -n -C >/dev/null 2>&1 &\nfi\n\n# 窗口管理器配置：kiosk 窗口要作为「普通窗口 + 无边框」存在。\n# 不能用 Qt 的 FramelessWindowHint（xcb 会标成\n# _KDE_NET_WM_WINDOW_TYPE_OVERRIDE，openbox 当作不受管理的置顶\n# 窗口，mpv 的 --ontop 叠层会被压在下面）；也不能用 fullscreen\n# （全屏窗口在最高层）。改用 openbox 应用规则去边框。\nRC=/usr/local/bin/fnos-tv-openbox-rc.xml\n# 不能 exec：exec 把 shell 换掉之后 trap 就永远不会跑，fntv-session.target\n# 会跨会话活下去（Linger=yes）。这里前台跑 openbox，回来再收尾。\nif [ -f "$RC" ]; then\n    openbox --config-file "$RC"\nelse\n    openbox-session\nfi\ncode=$?\necho "[fnos-tv-session] openbox 退出（code=$code），结束会话"\n# 启动器看门狗在后台子 shell 里，openbox 走了它不会自己退：先收它，\n# 再由 stop_group / EXIT trap 收掉整组服务。\npkill -f \'/usr/local/bin/fnos-tv-launcher\' 2>/dev/null\nstop_group\nexit 0\n'
 
 
 
@@ -2651,7 +2655,6 @@ SHIP_PATHS = [
     MEDIA_TV_RUN,
     MEDIA_TV_DIR,
     TV_VOLUME_MODULE,
-    "/usr/local/bin/native_player.py",
     "/usr/local/bin/vaapi_gpu.py",
     # 遥控器语音键：启动器直接读 /dev/input，模块漏部署就完全静默
     "/usr/local/bin/tv_remote_keys.py",
@@ -2852,23 +2855,22 @@ TV_OPENBOX_RC = "/usr/local/bin/fnos-tv-openbox-rc.xml"
 # 30 多条）；2 = 精简版，只认用户手动添加的三个默认项。升级时按 1→2 收敛一次。
 TV_APPS_SCHEMA = 2
 
-# 精简版默认给四个应用：影视TV / 直播 / 相册 / 音乐TV，这是「电视一开机就能用」
-# 的集合；光鸭云盘、文件管理、桌面面板仍不占磁贴（面板本体照旧自启）。
-DEFAULT_TV_APP_NAMES = ("影视TV", "直播", "相册", "音乐TV")
-# 默认集合修订号：1 = 三个默认，2 = 新增音乐TV。老清单只补一次，用户删掉后不重复加。
-TV_DEFAULTS_REV = 2
+# 默认给五个应用：影视TV / 直播 / 相册 / 音乐TV / 文件管理器，首页五格一次填满。
+DEFAULT_TV_APP_NAMES = ("影视TV", "直播", "相册", "音乐TV", "文件管理器")
+# 默认集合修订号：1 = 三个默认，2 = 新增音乐TV，3 = 新增文件管理器。
+# 老清单只补一次，用户删掉后不重复加。
+TV_DEFAULTS_REV_MUSIC = 2
+TV_DEFAULTS_REV = 3
 
-# 四个默认应用的首装位置（5×4 网格的左上角坐标）：第三排，左上起依次是
-# 影视TV、相册、直播、音乐TV。这是用户 2026-12-12 定下的首装观感——片子居中偏下，
-# 视线落点舒服。以前默认项都不带 pos，plan_home_grid 按行优先把它们塞到第一排，
-# 真机首装一打开就是「贴着屏幕顶，下面空一大片」。
+# 五个默认应用的首装位置（5×4 网格的左上角坐标）：第三排，左上起依次是
+# 影视TV、相册、直播、音乐TV、文件管理器。
 DEFAULT_TV_APP_POS = {"影视TV": [0, 2], "相册": [1, 2], "直播": [2, 2],
-                      "音乐TV": [3, 2]}
+                      "音乐TV": [3, 2], "文件管理器": [4, 2]}
 
-# 每条记录的来源：default = 随包自带的默认应用；user = 用户在面板里点「添加」的。
-# 清单是用户的记录，扫描 / 重启 / 升级都不许自己加、也不许自己删。
+# 来源标记：default=随包默认，auto=已安装原生自动发现，user=旧版手动添加。
 TV_ENTRY_DEFAULT = "default"
 TV_ENTRY_USER = "user"
+TV_ENTRY_AUTO = "auto"
 
 
 def default_tv_app_entries():
@@ -2885,13 +2887,16 @@ def default_tv_app_entries():
          "icon": "live.png", "added_by": TV_ENTRY_DEFAULT,
          "pos": list(DEFAULT_TV_APP_POS["直播"]),
          "voice": default_voice_decl("直播")},
-        {"name": "相册", "url": "http://127.0.0.1:%d/" % C_PORTS.ALBUM,
+        {"name": "相册", "type": "native", "cmd": ALBUM_NATIVE_RUN,
          "icon": "photos.png", "added_by": TV_ENTRY_DEFAULT,
          "pos": list(DEFAULT_TV_APP_POS["相册"])},
         {"name": "音乐TV", "type": "native", "cmd": MUSIC_TV_RUN,
          "icon": "music.png", "added_by": TV_ENTRY_DEFAULT,
          "pos": list(DEFAULT_TV_APP_POS["音乐TV"]),
          "voice": default_voice_decl("音乐tv")},
+        {"name": "文件管理器", "type": "native", "cmd": FILES_NATIVE_RUN,
+         "icon": "files.png", "added_by": TV_ENTRY_DEFAULT,
+         "pos": list(DEFAULT_TV_APP_POS["文件管理器"])},
     ]
 
 
@@ -3212,7 +3217,7 @@ def ensure_default_music_tv():
         rev = int(data.get("defaults_rev") or 1)
     except (TypeError, ValueError):
         rev = 1
-    if rev >= TV_DEFAULTS_REV:
+    if rev >= TV_DEFAULTS_REV_MUSIC:
         return 0
     apps = data.get("apps")
     if not isinstance(apps, list):
@@ -3245,7 +3250,7 @@ def ensure_default_music_tv():
         if len(home) < 5:
             home.append("音乐TV")
             added = 1
-    data["defaults_rev"] = TV_DEFAULTS_REV
+    data["defaults_rev"] = TV_DEFAULTS_REV_MUSIC
     try:
         atomic_write(TV_APPS_CONF, json.dumps(data, ensure_ascii=False, indent=2),
                      mode=0o644)
@@ -3256,6 +3261,79 @@ def ensure_default_music_tv():
             log("默认应用升级：当前清单已自定义，跳过补入 音乐TV")
         else:
             log("默认应用升级：音乐TV 已在清单中，仅更新默认修订号")
+    except OSError as exc:
+        log("默认应用升级写盘失败：%r" % (exc,))
+        return 0
+    return added
+
+
+def _is_files_tv_entry(app):
+    if not isinstance(app, dict):
+        return False
+    name = re.sub(r"\s+", "", str(app.get("name") or "")).lower()
+    if name in ("文件管理器", "文件管理"):
+        return True
+    return "fnos-tv-files-native" in str(app.get("cmd") or "")
+
+
+def ensure_default_files_tv():
+    """2.7.286：把文件管理器作为第五个默认应用补进老清单（一次性）。
+
+    只在 defaults_rev < 3 且仍保留四个默认应用的机器上补，首页有空位才追加；
+    补完写标记，用户删掉后不会再被加回来。
+    """
+    try:
+        with open(TV_APPS_CONF, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    try:
+        rev = int(data.get("defaults_rev") or 1)
+    except (TypeError, ValueError):
+        rev = 1
+    if rev >= TV_DEFAULTS_REV:
+        return 0
+    apps = data.get("apps")
+    if not isinstance(apps, list):
+        apps = []
+        data["apps"] = apps
+    home = data.get("home")
+    if not isinstance(home, list):
+        home = []
+        data["home"] = home
+    added = 0
+    old_defaults = ("影视TV", "直播", "相册", "音乐TV")
+    app_names = {str(a.get("name") or "") for a in apps if isinstance(a, dict)}
+    keep_custom = not all(n in app_names for n in old_defaults)
+    if not keep_custom and not any(_is_files_tv_entry(a) for a in apps):
+        entry = next((e for e in default_tv_app_entries()
+                      if e.get("name") == "文件管理器"), None)
+        if entry:
+            pos = _free_default_pos(apps, DEFAULT_TV_APP_POS["文件管理器"])
+            if pos is None:
+                entry.pop("pos", None)
+            else:
+                entry["pos"] = pos
+            apps.append(entry)
+            added = 1
+    if not keep_custom and not any(
+            str(n or "").strip() in ("文件管理器", "文件管理") for n in home):
+        if len(home) < 5:
+            home.append("文件管理器")
+            added = 1
+    data["defaults_rev"] = TV_DEFAULTS_REV
+    try:
+        atomic_write(TV_APPS_CONF, json.dumps(data, ensure_ascii=False, indent=2),
+                     mode=0o644)
+        sync_tv_conf_mirror()
+        if added:
+            log("默认应用升级：补入 文件管理器（第 %d 个默认应用）" % len(DEFAULT_TV_APP_NAMES))
+        elif keep_custom:
+            log("默认应用升级：当前清单已自定义，跳过补入 文件管理器")
+        else:
+            log("默认应用升级：文件管理器 已在清单中，仅更新默认修订号")
     except OSError as exc:
         log("默认应用升级写盘失败：%r" % (exc,))
         return 0
@@ -3285,13 +3363,24 @@ def ensure_tv_apps_conf():
             ensure_default_music_tv()
         except Exception as exc:                     # noqa: BLE001
             log("补默认音乐TV异常：%r" % (exc,))
+        try:
+            # 2.7.286：第五个默认应用 文件管理器（一次性补齐，用户删掉后不再加）。
+            ensure_default_files_tv()
+        except Exception as exc:                     # noqa: BLE001
+            log("补默认文件管理器异常：%r" % (exc,))
+        try:
+            migrate_native_entries(default_entries=default_tv_app_entries(), conf_path=TV_APPS_CONF,
+                                   write_fn=atomic_write, on_saved=sync_tv_conf_mirror,
+                                   log_fn=log, discover=discover_installed_apps)
+        except Exception as exc:                     # noqa: BLE001
+            log("纯原生清单迁移异常：%r" % (exc,))
         sync_tv_conf_mirror()
         return True
     default = default_tv_apps()
     os.makedirs(os.path.dirname(TV_APPS_CONF), exist_ok=True)
     atomic_write(TV_APPS_CONF, json.dumps(default, ensure_ascii=False, indent=2),
                  mode=0o644)
-    log("已生成 TV 应用清单：%s（默认四个应用）" % TV_APPS_CONF)
+    log("已生成 TV 应用清单：%s（默认五个应用）" % TV_APPS_CONF)
     sync_tv_conf_mirror()
     return True
 
@@ -3441,10 +3530,10 @@ def tv_entry_origin(item, prev=None):
     用户加的」会把三个随包默认项也染成 user，之后没法区分默认和手动添加。
     """
     got = str(item.get("added_by") or "").strip().lower() if isinstance(item, dict) else ""
-    if got in (TV_ENTRY_DEFAULT, TV_ENTRY_USER):
+    if got in (TV_ENTRY_DEFAULT, TV_ENTRY_USER, TV_ENTRY_AUTO):
         return got
     prev = str(prev or "").strip().lower()
-    if prev in (TV_ENTRY_DEFAULT, TV_ENTRY_USER):
+    if prev in (TV_ENTRY_DEFAULT, TV_ENTRY_USER, TV_ENTRY_AUTO):
         return prev
     return TV_ENTRY_USER
 
@@ -3460,7 +3549,7 @@ def ensure_entry_origins(apps):
     for a in (apps or []):
         if not isinstance(a, dict):
             continue
-        if a.get("added_by") in (TV_ENTRY_DEFAULT, TV_ENTRY_USER):
+        if a.get("added_by") in (TV_ENTRY_DEFAULT, TV_ENTRY_USER, TV_ENTRY_AUTO):
             continue
         a["added_by"] = (TV_ENTRY_DEFAULT
                          if a.get("name") in DEFAULT_TV_APP_NAMES
@@ -3489,6 +3578,7 @@ def tv_app_key(entry):
 # 电视「全部应用」里还是旧名和文字块）。
 TV_APP_RENAMES = {
     "豆包 CLI": "逗包 CLI",
+    "光鸭云盘 TV": "光鸭云盘",
 }
 
 
@@ -3992,26 +4082,22 @@ def _manifest_display_name(pkg_dir, pkg):
 
 
 def _native_tv_runner(pkg, base_root="/var/apps"):
-    """应用自带的电视端启动器，没有就空。
-
-    约定写法是 target/bin/<包名>-run（音乐TV 就这么写的），但第三方自己做的
-    原生应用会自己起名——红果TV 是 fn-hongguo-tv-run。包里只要有一个可执行
-    的 *-run 就认，优先和包名同名的那个。
-    """
+    """应用自带电视端 *-run 启动器：先查 target/bin，再查 target/tv。"""
     if not pkg:
         return ""
-    base = os.path.join(base_root, pkg, "target", "bin")
-    strict = os.path.join(base, pkg + "-run")
-    if os.path.isfile(strict) and os.access(strict, os.X_OK):
-        return strict
-    try:
-        names = sorted(os.listdir(base))
-    except OSError:
-        return ""
-    for name in names:
-        path = os.path.join(base, name)
-        if name.endswith("-run") and os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
+    for sub in ("bin", "tv"):
+        base = os.path.join(base_root, pkg, "target", sub)
+        strict = os.path.join(base, pkg + "-run")
+        if os.path.isfile(strict) and os.access(strict, os.X_OK):
+            return strict
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(base, name)
+            if name.endswith("-run") and os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
     return ""
 
 
@@ -4081,6 +4167,9 @@ def discover_installed_apps():
     seen = set()
 
     def _add(name, url, icon="", icon_src="", source="", extra=None):
+        # 应用中心改名后，老 tv_apps.json/home 仍用旧名字：扫描结果统一成
+        # 老名字，原生目录合并才能按名字迁移并保留首页钉位。
+        name = TV_APP_RENAMES.get(name, name)
         if not name or name in seen:
             return
         seen.add(name)
@@ -4171,6 +4260,12 @@ def discover_installed_apps():
             icon_src = find_app_icon(pkg_dir, ent)
             _add(title, url, "", icon_src, "应用中心")
     return out
+
+
+def native_catalog(existing_apps=None):
+    return _native_apps.merge_native_catalog(
+        existing_apps, discover_installed_apps, auto_origin=TV_ENTRY_AUTO,
+        resolve_icon=resolve_icon_field, log=log)
 
 
 def get_running_desktop():

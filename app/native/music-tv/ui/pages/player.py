@@ -738,6 +738,52 @@ class PlayerPage(Page):
         self._lyric_bg = pm
         return pm
 
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：控制条按钮、进度条、中央暂停与播放队列。"""
+        pb = getattr(self.ctx, "playback", None)
+        if pb is None:
+            return False
+        if self._queue_open:
+            panel, list_rect, row_h, visible = self._queue_metrics()
+            if not panel.contains(pos):
+                self._close_queue()
+                return True
+            if list_rect.contains(pos) and row_h > 0:
+                row = int((pos.y() - list_rect.top()) // row_h)
+                idx = self._queue_first + row
+                queue = list(getattr(pb, "queue", []) or [])
+                if 0 <= idx < len(queue):
+                    self._queue_focus = idx
+                    self.update()
+                    self._key_queue("ok", pb)
+                return True
+            return True
+        if not self._bar_visible:
+            self._show_bar()
+            return True
+        for i, item in enumerate(self._btn_rects):
+            key, rect = item[0], item[1]
+            if rect.contains(pos):
+                self._zone = "buttons"
+                self._btn_index = i
+                self._activate_button(key)
+                return True
+        prog = getattr(self, "_progress_rect", None)
+        if prog is not None and QRect(prog.left(), prog.top() - T.S(20),
+                                      prog.width(), prog.height() + T.S(40)).contains(pos):
+            dur = float(getattr(self, "_dur", 0) or 0)
+            if dur > 0:
+                ratio = max(0.0, min(1.0, (pos.x() - prog.left()) / float(max(1, prog.width()))))
+                pb.seek_to(dur * ratio)
+                self._show_bar()
+            return True
+        # 中央画面：轻点显示/隐藏控制条或暂停
+        if pos.y() < self.height() * 0.78:
+            pb.toggle_pause()
+            self._show_bar()
+            return True
+        return False
+
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)

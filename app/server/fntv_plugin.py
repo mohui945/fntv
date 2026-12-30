@@ -115,6 +115,10 @@ class Plugin(object):
         self._timers = []
         self._threads = []
         self._stop = threading.Event()
+        # 首页切走超过 60 秒宿主会发 suspend，回来再发 resume。
+        # 必须用独立的暂停事件：之前直接 set(_stop) 会让 every() 线程永久退出，
+        # resume 清掉事件也救不回来，磁贴从此停在旧数据上。
+        self._suspended = threading.Event()
         self._last = {}
 
     # ---- 注册
@@ -201,7 +205,12 @@ class Plugin(object):
     def _start_timers(self):
         for seconds, fn in self._timers:
             def loop(fn=fn, seconds=seconds):
-                while not self._stop.wait(seconds):
+                while not self._stop.is_set():
+                    if self._stop.wait(seconds):
+                        break
+                    # 暂停期间到点了也不采样；恢复后从下一拍继续。
+                    if self._suspended.is_set():
+                        continue
                     try:
                         out = fn(self.ctx)
                     except Exception as exc:        # noqa: BLE001
@@ -212,6 +221,14 @@ class Plugin(object):
             th = threading.Thread(target=loop, daemon=True)
             th.start()
             self._threads.append(th)
+
+    def suspend(self):
+        """暂停定时采样（首页切走时不跑定时器，但保留线程/进程）。"""
+        self._suspended.set()
+
+    def resume(self):
+        """恢复定时采样。"""
+        self._suspended.clear()
 
     def run(self):
         self._start_timers()
@@ -252,10 +269,10 @@ class Plugin(object):
                     self.ctx.config = cfg
                 _write({"id": mid, "result": {"ok": True}})
             elif method == "suspend":
-                self._stop.set()
+                self.suspend()
                 _write({"id": mid, "result": {"ok": True}})
             elif method == "resume":
-                self._stop.clear()
+                self.resume()
                 _write({"id": mid, "result": {"ok": True}})
             elif method == "shutdown":
                 _write({"id": mid, "result": {"ok": True}})

@@ -244,6 +244,29 @@ def test_ai_config_not_loopback_exempt():
 
 # ---------------------------------------------------------------- remote
 
+def test_first_pair_grace_matches_two_minute_button():
+    """首次配对宽限期必须和面板「允许新手机配对（2 分钟）」一致。"""
+    import time
+    import tv_remote_agent as agent
+    base = _mkroot()
+    old = (agent.PAIR_FILE, agent.PAIR_MARKER, agent.PAIRED_IPS_FILE,
+           agent.CONTROL_FILE, agent._AGENT_STARTED)
+    try:
+        agent.PAIR_FILE = os.path.join(base, "pair")
+        agent.PAIR_MARKER = os.path.join(base, "paired")
+        agent.PAIRED_IPS_FILE = os.path.join(base, "paired-ips.json")
+        agent.CONTROL_FILE = os.path.join(base, "control.json")
+        agent._AGENT_STARTED = time.time()
+        left, code = agent._pair_window_state()
+        assert 0 < left <= 120, left
+        assert len(code) == 4 and code.isdigit(), code
+        assert agent.FIRST_PAIR_GRACE == 120
+    finally:
+        (agent.PAIR_FILE, agent.PAIR_MARKER, agent.PAIRED_IPS_FILE,
+         agent.CONTROL_FILE, agent._AGENT_STARTED) = old
+        shutil.rmtree(base)
+
+
 def test_discovery_token_only_in_pair_window():
     sys.path.insert(0, os.path.join(ROOT, "app", "server"))
     import tv_remote_agent as agent
@@ -266,16 +289,16 @@ def test_cookie_mirror_rejects_foreign_file():
     base = _mkroot()
     try:
         p = os.path.join(base, "cookies")
-        album_client.COOKIE_MIRROR = p
+        album_client.COOKIE_CACHE_FILE = p
         with open(p, "w") as fh:
             fh.write("ost=abc")
         os.chmod(p, 0o644)                  # 别人可读 = 不可信
-        assert album_client._load_cookie_mirror() == ""
+        assert album_client._load_cookie_cache() == ""
         os.chmod(p, 0o600)
-        assert album_client._load_cookie_mirror() == "ost=abc"
+        assert album_client._load_cookie_cache() == "ost=abc"
         os.unlink(p)
         os.symlink("/etc/hostname", p)
-        assert album_client._load_cookie_mirror() == ""
+        assert album_client._load_cookie_cache() == ""
     finally:
         shutil.rmtree(base)
 

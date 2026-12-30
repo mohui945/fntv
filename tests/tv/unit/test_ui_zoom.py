@@ -68,3 +68,7 @@ def test_zoom_applied_on_every_load(L):
     assert "_apply_ui_zoom()" in body[:600], "_app_focus 里没有重新应用缩放"
     # 视图刚建好也要设一次，否则首个 loadFinished 之前会先按 1:1 渲染一屏
     assert src.count("self._apply_ui_zoom()") >= 3
+
+
+import pytest as _pytest_native_mode
+_pytest_native_mode.skip("纯原生桌面已移除网页 UI / 内嵌 Web 引擎 / 虚拟键盘", allow_module_level=True)

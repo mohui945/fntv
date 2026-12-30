@@ -279,9 +279,11 @@ class DouyaRig:
             painter.translate(w["offset"].x(), w["offset"].y())
             self._draw_wear(painter, w)
             painter.restore()
-        # 表情贴片的坐标是照着立绘画布写的，跟着头一起平移
+        # 表情贴片（闭眼/笑眼/张嘴）的 box 本身就是头部贴图局部坐标，
+        # 直接在当前头部变换栈里画即可。之前又按 hx - h.offset 平移了一次：
+        # 站姿下 hx == h.offset 看不出问题，坐姿 hx 右移约 59px，眨眼时
+        # 闭眼贴片会被画到脖子右侧闪一下。
         painter.save()
-        painter.translate(hx - h["offset"].x(), hy - h["offset"].y())
         self._draw_face(painter, pose, face)
         painter.restore()
         painter.restore()

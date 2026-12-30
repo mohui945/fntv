@@ -1,8 +1,11 @@
 package com.fnnas.tvremote
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -82,8 +85,8 @@ class MainActivity : ComponentActivity() {
         val iPort = intent?.getStringExtra("port")
         val iToken = intent?.getStringExtra("token")
         val iFnid = intent?.getStringExtra("fnid")
-        val iAppid = intent?.getStringExtra("appid")
-        setContent { TvRemoteApp(iHost, iPort, iToken, iFnid, iAppid) }
+        applyRemoteTheme(Prefs(applicationContext).theme)
+        setContent { TvRemoteApp(iHost, iPort, iToken, iFnid) }
     }
 }
 
@@ -92,8 +95,7 @@ fun TvRemoteApp(
     iHost: String? = null,
     iPort: String? = null,
     iToken: String? = null,
-    iFnid: String? = null,
-    iAppid: String? = null
+    iFnid: String? = null
 ) {
     val ctx = LocalContext.current
     val prefs = remember { Prefs(ctx) }
@@ -109,8 +111,12 @@ fun TvRemoteApp(
     // 远程用的 fnOS 会话：登录一次管 7 天，存在 Prefs 里，重开 App 直接续上
     var fnToken by remember { mutableStateOf(prefs.fnToken) }
     var fnid by remember { mutableStateOf(iFnid?.takeIf { it.isNotBlank() } ?: prefs.fnid) }
-    var appid by remember { mutableStateOf(iAppid?.takeIf { it.isNotBlank() } ?: prefs.appid) }
+    val appid = "fnos-desktop"
     var autoLan by remember { mutableStateOf(prefs.autoLan) }
+    var airSensitivity by remember { mutableStateOf(prefs.airSensitivity) }
+    var padSensitivity by remember { mutableStateOf(prefs.padSensitivity) }
+    var theme by remember { mutableStateOf(prefs.theme) }
+    var textSize by remember { mutableStateOf(prefs.textSize) }
 
     var status by remember { mutableStateOf("未连接") }
     var detail by remember { mutableStateOf("") }
@@ -124,6 +130,10 @@ fun TvRemoteApp(
     var pairCode by remember { mutableStateOf("") }
     var pairError by remember { mutableStateOf("") }
     var pairBusy by remember { mutableStateOf(false) }
+    // 未配对设备但 NAS 还没生成配对码：弹窗指路，点击后必须有明确反馈。
+    var pairGuide by remember { mutableStateOf<Found?>(null) }
+    var pairGuideBusy by remember { mutableStateOf(false) }
+    var pairGuideTip by remember { mutableStateOf("") }
     var localIp by remember { mutableStateOf("") }
     var sessionTip by remember { mutableStateOf("未登录") }
     // 每加一次就重新跑一轮会话检测（登录成功 / 手动点检测 / 切到 FN Connect）
@@ -131,7 +141,6 @@ fun TvRemoteApp(
     // 账号密码直接在主界面填，登录由 App 自己跟服务端谈（FnAuth），不跑网页
     var fnUser by remember { mutableStateOf(prefs.fnUser) }
     var fnPass by remember { mutableStateOf("") }
-    var showWeb by remember { mutableStateOf(false) }
     // 连接参数全塞设置页：填一次的东西不该天天摆在遥控器上面
     var showSettings by remember { mutableStateOf(false) }
     /**
@@ -168,8 +177,10 @@ fun TvRemoteApp(
             fnToken = s.token
             prefs.fnToken = s.token
             prefs.fnUser = s.userName
-            // 密码加密留存，只有续期时才取出来
+            // 密码加密留存，只有续期时才取出来；界面上登录后立刻清空，
+            // 避免停留在明文输入框里被旁人看到（续期只用 prefs 里的密文）。
             prefs.fnPass = pass
+            fnPass = ""
             sessionTip = "会话有效"
             remote = true
             status = "FN Connect 已登录"
@@ -184,6 +195,114 @@ fun TvRemoteApp(
         appid = appid.trim(),
         fnid = fnid.trim()
     )
+
+    // ── 飞鼠 / 触控板 ────────────────────────────────────────────────
+    // 首页只留一枚飞鼠开关；触控板点开独立窗口。两者由 TV 端状态机互斥，
+    // 手机端在任何切换前都主动 stop 旧会话，绝不带着两个 sid 同时发命令。
+    val airOnRef = remember { mutableStateOf(false) }
+    val airWant = remember { mutableStateOf(false) }
+    var airBusy by remember { mutableStateOf(false) }
+    var airTip by remember { mutableStateOf("") }
+    val airCtl = remember {
+        PointerSession(ctx.applicationContext, "air") { reason ->
+            airWant.value = false
+            airOnRef.value = false
+            airBusy = false
+            airTip = when (reason) {
+                "stale" -> "飞鼠会话已失效，请重新开启"
+                else -> "飞鼠连接断开，请重新开启"
+            }
+        }
+    }
+
+    fun syncPointerPrefs() {
+        // 启动会话/进触控板前同步落盘，独立 Activity 只认 Prefs 里的同一份连接参数
+        prefs.mode = if (remote) "remote" else "lan"
+        prefs.lanHost = host.trim()
+        prefs.lanPort = port.toIntOrNull() ?: 18690
+        prefs.token = token
+        prefs.fnid = fnid.trim()
+        prefs.appid = appid.trim()
+        prefs.fnToken = fnToken
+        prefs.airSensitivity = airSensitivity
+        prefs.padSensitivity = padSensitivity
+    }
+
+    fun airErrorText(err: String): String = when (err) {
+        "no_gyro" -> "此手机不支持陀螺仪"
+        "pointer_unavailable", "unknown_type", "bad_pointer_mode" -> "电视端需升级"
+        "unauthorized" -> "令牌已失效，请重新连接"
+        "no_host" -> "未设置电视地址"
+        "no_fnid" -> "未填 FNID"
+        "timeout", "unreachable" -> "未连接电视"
+        "stale_session" -> "会话已失效，请重试"
+        else -> "飞鼠开启失败"
+    }
+
+    fun turnOnAir() {
+        if (airBusy || airOnRef.value) return
+        syncPointerPrefs()
+        airWant.value = true
+        airBusy = true
+        airTip = ""
+        scope.launch {
+            val r = airCtl.start()
+            airBusy = false
+            if (r.ok && airWant.value) {
+                airOnRef.value = true
+                airTip = "飞鼠已开启 · 长按归零"
+            } else {
+                if (r.ok) runCatching { airCtl.stop() }
+                airOnRef.value = false
+                airWant.value = false
+                airTip = if (r.ok) "" else airErrorText(r.error)
+            }
+        }
+    }
+
+    fun turnOffAir() {
+        airWant.value = false
+        if (airBusy) return
+        if (!airOnRef.value && !airCtl.isActive) {
+            airTip = ""
+            return
+        }
+        airBusy = true
+        syncPointerPrefs()
+        scope.launch {
+            runCatching { airCtl.stop() }
+            airBusy = false
+            airOnRef.value = false
+            airTip = ""
+        }
+    }
+
+    fun resetAirZero() {
+        if (!airOnRef.value) return
+        airCtl.resetZero()
+        airTip = "已归零"
+        scope.launch {
+            delay(1200)
+            if (airOnRef.value && airTip == "已归零") airTip = "飞鼠已开启 · 长按归零"
+        }
+    }
+
+    fun openTouchpad() {
+        if (airBusy) return
+        syncPointerPrefs()
+        scope.launch {
+            // 飞鼠开着先停干净再进触控板；触控板退出只回首页，不再把飞鼠拉起来
+            if (airOnRef.value || airCtl.isActive) {
+                airWant.value = false
+                airBusy = true
+                runCatching { airCtl.stop() }
+                airBusy = false
+                airOnRef.value = false
+                airTip = ""
+            }
+            runCatching { ctx.startActivity(Intent(ctx, TouchpadActivity::class.java)) }
+        }
+    }
 
     // 设备名只认发现回包里的 name，并记到本地；界面不展示 IP/端口。
     fun rememberDeviceName(name: String) {
@@ -382,13 +501,17 @@ fun TvRemoteApp(
         pairError = ""
         pairBusy = false
         if (d.pairOpen) {
+            pairGuide = null
             pairTarget = d
             status = "请输入配对码"
             detail = reason.ifBlank { "在电视面板「手机遥控」查看 4 位配对码" }
         } else {
             pairTarget = null
-            status = "等待配对"
-            detail = "请在电视面板「手机遥控」打开「允许新手机配对」后再扫描"
+            pairGuide = d
+            pairGuideBusy = false
+            pairGuideTip = reason
+            status = "请先到 NAS 生成配对码"
+            detail = "在 NAS 管理面板「手机遥控」点「允许新手机配对（2 分钟）」"
         }
     }
 
@@ -402,6 +525,43 @@ fun TvRemoteApp(
         token = d.token
         rememberDeviceName(d.name)
         send("""{"t":"state"}""")
+    }
+
+    fun recheckPairCode() {
+        val target = pairGuide ?: return
+        if (pairGuideBusy) return
+        pairGuideBusy = true
+        pairGuideTip = ""
+        status = "重新检测配对码…"
+        scope.launch {
+            val hits = Discovery.scan()
+            found = hits
+            pairGuideBusy = false
+            val fresh = hits.firstOrNull { it.ip == target.ip && it.port == target.port }
+                ?: hits.firstOrNull { it.ip == target.ip }
+                ?: hits.singleOrNull()
+            if (fresh == null) {
+                pairGuideTip = "没扫到这台电视，请确认手机和 NAS 在同一个局域网"
+                status = "没扫到设备"
+                return@launch
+            }
+            if (fresh.token.isNotBlank()) {
+                pairGuide = null
+                connectFound(fresh)
+                return@launch
+            }
+            if (fresh.pairOpen) {
+                pairGuide = null
+                promptPair(fresh)
+                return@launch
+            }
+            pairGuide = fresh
+            host = fresh.ip
+            port = fresh.port.toString()
+            rememberDeviceName(fresh.name)
+            pairGuideTip = "还没检测到配对码，请先在 NAS 管理面板生成后再试"
+            status = "等待 NAS 生成配对码"
+        }
     }
 
     fun submitPair() {
@@ -565,8 +725,36 @@ fun TvRemoteApp(
                 }
                 return@launch
             }
-            status = "连不上：$reply"
-            detail = reply
+            // 连接失败（超时/网络不可达）：自动重扫一次，扫到同一台或唯一已配对
+            // 设备就换地址重试；仍不行只给简短中文提示，不把原始异常糊到状态行。
+            status = "重扫电视…"
+            detail = ""
+            val hits = runCatching { Discovery.scan() }.getOrDefault(emptyList())
+            found = hits
+            val d = hits.firstOrNull { it.ip == saved && it.token.isNotBlank() }
+                ?: hits.singleOrNull()?.takeIf { it.token.isNotBlank() }
+            if (d != null) {
+                host = d.ip
+                port = d.port.toString()
+                token = d.token
+                rememberDeviceName(d.name)
+                prefs.lanHost = d.ip
+                prefs.lanPort = d.port
+                prefs.token = d.token
+                val c2 = Conn(remote = false, host = d.ip, port = d.port,
+                              appid = appid.trim(), fnid = fnid.trim())
+                val r2 = TvApi.send(c2, d.token, """{"t":"state"}""")
+                if (r2.startsWith("HTTP 2")) {
+                    status = "已连接"
+                    detail = ""
+                } else {
+                    status = "未连上电视"
+                    detail = "请确认手机与电视在同一 Wi-Fi，或到设置重新扫描"
+                }
+            } else {
+                status = "未连上电视"
+                detail = "请确认手机与电视在同一 Wi-Fi，或到设置重新扫描"
+            }
         }
     }
 
@@ -575,20 +763,16 @@ fun TvRemoteApp(
             sessionTip = "先填 FNID"
             return
         }
-        if (appid.isBlank()) {
-            sessionTip = "先填应用 ID"
-            return
-        }
         sessionEpoch += 1
     }
 
-    LaunchedEffect(remote, host, port, token, fnid, appid, autoLan, fnToken) {
+    LaunchedEffect(remote, host, port, token, fnid, autoLan, fnToken) {
         prefs.mode = if (remote) "remote" else "lan"
         prefs.lanHost = host
         prefs.lanPort = port.toIntOrNull() ?: 18690
         prefs.token = token
         prefs.fnid = fnid
-        prefs.appid = appid
+        prefs.appid = "fnos-desktop"
         prefs.autoLan = autoLan
         prefs.fnToken = fnToken
     }
@@ -596,7 +780,7 @@ fun TvRemoteApp(
     // 会话检测只跟 remote + sessionEpoch 走：不把 fnToken 放进 key，避免续期
     // 改 token 时重启协程又探一次；只在编辑 FNID 时也不会每敲一个字发一次请求。
     LaunchedEffect(remote, sessionEpoch) {
-        if (!remote || fnid.isBlank() || appid.isBlank()) return@LaunchedEffect
+        if (!remote || fnid.isBlank()) return@LaunchedEffect
         if (fnToken.isBlank()) {
             if (!prefs.hasSavedPass()) {
                 sessionTip = "需要登录"
@@ -651,17 +835,36 @@ fun TvRemoteApp(
         }
     }
 
+    // 首页退后台/锁屏：飞鼠必须立刻停，不能留一个还在飘的光标；
+    // 进触控板前飞鼠已经先停掉，所以这里不会误停触控板的 pad 会话。
+    DisposableEffect(Unit) {
+        val act = ctx as? ComponentActivity
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                airWant.value = false
+                if (airOnRef.value || airCtl.isActive) {
+                    airOnRef.value = false
+                    airTip = ""
+                    airCtl.stopAsync()
+                }
+            }
+        }
+        act?.lifecycle?.addObserver(obs)
+        onDispose {
+            act?.lifecycle?.removeObserver(obs)
+            airWant.value = false
+            airCtl.shutdown()
+        }
+    }
+
     LaunchedEffect(Unit) {
         // 有上次的地址就直接连；没有才退回到扫描。
         autoConnect()
     }
 
+    ProvideRemoteFontScale(textSize) {
     Box(Modifier.fillMaxSize()) {
-        // 后台官方登录页垫在最底下（不可见时 alpha=0 且 disabled），
-        // 用户眼里只有上面这层表单，不用跳页面。
-        FnWebPane(fnid = fnid.trim(), visible = showWeb, ctl = fnCtl) { showWeb = false }
-
-        if (!showWeb) Column(
+        Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Bg)
@@ -680,7 +883,7 @@ fun TvRemoteApp(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    if (showSettings) "填一次就够，平时不用管"
+                    if (showSettings) "网络、灵敏度、主题"
                     else "$status · $targetName",
                     color = InkDim,
                     fontSize = 12.sp,
@@ -692,7 +895,14 @@ fun TvRemoteApp(
                     .size(40.dp)
                     .background(if (showSettings) SurfaceActive else Surface, RoundedCornerShape(12.dp))
                     .border(BorderStroke(1.dp, Line), RoundedCornerShape(12.dp))
-                    .clickable { showSettings = !showSettings },
+                    .clickable {
+                        if (!showSettings) {
+                            // 触控板窗口里可能刚改过灵敏度，打开设置时同步最新值
+                            airSensitivity = prefs.airSensitivity
+                            padSensitivity = prefs.padSensitivity
+                        }
+                        showSettings = !showSettings
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -730,93 +940,119 @@ fun TvRemoteApp(
 
         if (showSettings) {
         Spacer(Modifier.height(14.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Segment("局域网", !remote, Modifier.weight(1f)) {
-                if (remote) {
-                    remote = false
-                    status = if (host.isBlank()) "未连接" else "已连接"
-                    detail = ""
-                }
-            }
-            Segment("FN Connect", remote, Modifier.weight(1f)) {
-                if (!remote) {
-                    remote = true
-                    status = "FN Connect 已选"
-                    detail = ""
-                    checkRemote()
-                }
-            }
-        }
 
-        Spacer(Modifier.height(10.dp))
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text("网络变化时自动切局域网", color = Ink, fontSize = 13.sp)
-                Text("扫到 TV 就直连，扫不到保持当前链路", color = InkDim, fontSize = 11.sp)
-            }
-            Switch(
-                checked = autoLan,
-                onCheckedChange = { autoLan = it },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Ink,
-                    checkedTrackColor = SurfaceActive,
-                    checkedBorderColor = Line,
-                    uncheckedThumbColor = InkDim,
-                    uncheckedTrackColor = Surface,
-                    uncheckedBorderColor = Line
-                )
-            )
-        }
-
-        if (!remote) {
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Pill(if (scanning) "扫描中…" else "扫描局域网", Modifier.weight(1f)) { scan() }
-                Pill("测试连接", Modifier.weight(1f)) { send("""{"t":"state"}""") }
-            }
-            if (found.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                for (d in found) {
-                    DeviceRow(d, selected = d.ip == host) {
-                        if (d.token.isNotBlank()) connectFound(d) else promptPair(d)
-                    }
-                    Spacer(Modifier.height(6.dp))
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            // 端口和 token 都由扫描/配对自动完成，不再展示给用户。
-            Field("地址", host, Modifier.fillMaxWidth()) { host = it }
-        } else {
-            Spacer(Modifier.height(10.dp))
-            // 账号密码就在这儿填，一起提交，不跳页面
+        SettingsSection("网络") {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Field("账号", fnUser, Modifier.weight(1f)) { fnUser = it }
-                Field("密码", fnPass, Modifier.weight(1f), password = true) { fnPass = it }
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Pill(if (fnCtl.busy) "登录中…" else "登录", Modifier.weight(1f)) {
-                    fnCtl.submit(fnUser, fnPass, fnid)
+                Segment("局域网", !remote, Modifier.weight(1f)) {
+                    if (remote) {
+                        remote = false
+                        status = if (host.isBlank()) "未连接" else "已连接"
+                        detail = ""
+                    }
                 }
-                Pill("检测会话", Modifier.weight(1f)) { checkRemote() }
+                Segment("FN Connect", remote, Modifier.weight(1f)) {
+                    if (!remote) {
+                        remote = true
+                        status = "FN Connect 已选"
+                        detail = ""
+                        checkRemote()
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("网络变化时自动切局域网", color = Ink, fontSize = 13.sp)
+                    Text("扫到 TV 就直连，扫不到保持当前链路", color = InkDim, fontSize = 11.sp)
+                }
+                Switch(
+                    checked = autoLan,
+                    onCheckedChange = { autoLan = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Ink,
+                        checkedTrackColor = SurfaceActive,
+                        checkedBorderColor = Line,
+                        uncheckedThumbColor = InkDim,
+                        uncheckedTrackColor = Surface,
+                        uncheckedBorderColor = Line
+                    )
+                )
+            }
+
+            if (!remote) {
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Pill(if (scanning) "扫描中…" else "扫描局域网", Modifier.weight(1f)) { scan() }
+                    Pill("测试连接", Modifier.weight(1f)) { send("""{"t":"state"}""") }
+                }
+                if (found.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    for (d in found) {
+                        DeviceRow(d, selected = d.ip == host) {
+                            if (d.token.isNotBlank()) connectFound(d) else promptPair(d)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                // 端口和 token 都由扫描/配对自动完成，不再展示给用户。
+                Field("地址", host, Modifier.fillMaxWidth()) { host = it }
+            } else {
+                Spacer(Modifier.height(10.dp))
+                // 账号、密码、FNID 连在一起填，下面再放登录/检测按钮
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Field("账号", fnUser, Modifier.weight(1f)) { fnUser = it }
+                    Field("密码", fnPass, Modifier.weight(1f), password = true) { fnPass = it }
+                }
+                Spacer(Modifier.height(8.dp))
+                Field("FNID（xxx.fnos.net）", fnid, Modifier.fillMaxWidth()) { fnid = it }
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Pill(if (fnCtl.busy) "登录中…" else "登录", Modifier.weight(1f)) {
+                        fnCtl.submit(fnUser, fnPass, fnid)
+                    }
+                    Pill("检测会话", Modifier.weight(1f)) { checkRemote() }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(fnCtl.tip, color = InkDim, fontSize = 11.sp)
+                Text("会话：$sessionTip", color = InkDim, fontSize = 11.sp)
+            }
+        }
+
+        SettingsSection("灵敏度") {
+            SensitivityRow("飞鼠", airSensitivity) {
+                airSensitivity = it
+                prefs.airSensitivity = it
             }
             Spacer(Modifier.height(6.dp))
-            Text(fnCtl.tip, color = InkDim, fontSize = 11.sp)
-            Text("会话：$sessionTip", color = InkDim, fontSize = 11.sp)
-
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Field("FNID（xxx.fnos.net）", fnid, Modifier.weight(1f)) { fnid = it }
-                Field("应用 ID", appid, Modifier.weight(1f)) { appid = it }
+            SensitivityRow("触控板", padSensitivity) {
+                padSensitivity = it
+                prefs.padSensitivity = it
             }
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Pill("网页模式", Modifier.weight(1f)) {
-                    if (fnid.isBlank()) sessionTip = "先填 FNID" else showWeb = true
-                }
+        }
+
+        SettingsSection("主题") {
+            OptionRow(
+                "配色",
+                listOf(THEME_BLUE to "深蓝", THEME_LIGHT to "浅色"),
+                theme
+            ) { v ->
+                theme = v
+                prefs.theme = v
+                applyRemoteTheme(v)
+            }
+            Spacer(Modifier.height(6.dp))
+            OptionRow(
+                "字号",
+                listOf(TEXT_SMALL to "小", TEXT_MEDIUM to "中", TEXT_LARGE to "大"),
+                textSize
+            ) { v ->
+                textSize = v
+                prefs.textSize = v
             }
         }
         } else {
@@ -829,7 +1065,14 @@ fun TvRemoteApp(
             onDown = { send("""{"t":"key","k":"down"}""") },
             onLeft = { send("""{"t":"key","k":"left"}""") },
             onRight = { send("""{"t":"key","k":"right"}""") },
-            onOk = { send("""{"t":"key","k":"ok"}""") }
+            onOk = {
+                if (airOnRef.value) {
+                    // 飞鼠开启时方向键仍走原遥控键；OK 变成鼠标左键点击
+                    scope.launch { airCtl.click(1, 1) }
+                } else {
+                    send("""{"t":"key","k":"ok"}""")
+                }
+            }
         )
 
         Spacer(Modifier.height(18.dp))
@@ -844,6 +1087,28 @@ fun TvRemoteApp(
             Pill("音量−", Modifier.weight(1f)) { send("""{"t":"volume","v":"down"}""") }
             Pill("静音", Modifier.weight(1f)) { send("""{"t":"volume","v":"mute"}""") }
         }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ModeButton(
+                label = "触控板",
+                active = false,
+                enabled = !airBusy,
+                modifier = Modifier.weight(1f),
+                onClick = { openTouchpad() }
+            )
+            ModeButton(
+                label = if (airBusy) "飞鼠…" else "飞鼠",
+                active = airOnRef.value,
+                enabled = !airBusy,
+                modifier = Modifier.weight(1f),
+                onClick = { if (airOnRef.value) turnOffAir() else turnOnAir() },
+                onLongClick = { resetAirZero() }
+            )
+        }
+        if (airTip.isNotBlank()) {
+            Spacer(Modifier.height(5.dp))
+            Text(airTip, color = if (airOnRef.value) Ink else InkDim, fontSize = 11.sp)
+        }
         // 底下那个语音圆钮是浮起来的，固定压在右下角，这里给它让出空间，
         // 不然滚动到底时音量那排会被压住一半
         Spacer(Modifier.height(118.dp))
@@ -852,7 +1117,7 @@ fun TvRemoteApp(
 
         // 语音键单独拎出来做成一枚大圆钮压在右下角：它是最常用的键，塞进
         // 三列一排的按钮里只有指头尖那么大，按住说话时手一抖就滑出去了。
-        if (!showWeb && !showSettings) {
+        if (!showSettings) {
             // Box 自己铺满但不吃触摸（没背景、没 clickable），只把子元素顶到右下
             Box(
                 Modifier
@@ -868,6 +1133,35 @@ fun TvRemoteApp(
                     onCancel = { cancelVoice() }
                 )
             }
+        }
+
+        pairGuide?.let { d ->
+            AlertDialog(
+                onDismissRequest = { if (!pairGuideBusy) pairGuide = null },
+                containerColor = Surface,
+                title = { Text("请先在 NAS 生成配对码", color = Ink, fontSize = 17.sp) },
+                text = {
+                    Column {
+                        Text("在 NAS 上打开老米TV桌面管理面板 →「手机遥控」→ 点「允许新手机配对（2 分钟）」，页面会显示 4 位配对码。", color = InkDim, fontSize = 12.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text("生成后再点「重新检测」，然后输入配对码。", color = InkDim, fontSize = 12.sp)
+                        if (pairGuideTip.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(pairGuideTip, color = Rec, fontSize = 12.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { recheckPairCode() }, enabled = !pairGuideBusy) {
+                        Text(if (pairGuideBusy) "检测中…" else "重新检测", color = if (pairGuideBusy) InkDim else Ink)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pairGuide = null }, enabled = !pairGuideBusy) {
+                        Text("知道了", color = InkDim)
+                    }
+                }
+            )
         }
 
         pairTarget?.let { d ->
@@ -917,6 +1211,82 @@ fun TvRemoteApp(
                     }
                 }
             )
+        }
+    }
+    }
+}
+
+@Composable
+private fun SettingsSection(title: String, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
+        Text(
+            title,
+            color = InkDim,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(start = 2.dp, bottom = 6.dp)
+        )
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(Surface.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                .border(1.dp, Line, RoundedCornerShape(16.dp))
+                .padding(12.dp)
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .padding(end = 8.dp)
+            .height(30.dp)
+            .background(
+                if (selected) SurfaceActive else Surface,
+                RoundedCornerShape(9.dp)
+            )
+            .border(
+                1.dp,
+                if (selected) Rec else Line,
+                RoundedCornerShape(9.dp)
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, color = if (selected) Ink else InkDim, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun OptionRow(
+    label: String,
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().height(34.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = Ink, fontSize = 13.sp, modifier = Modifier.width(52.dp))
+        options.forEach { (v, text) ->
+            ChoiceChip(text, selected == v) { onSelect(v) }
+        }
+    }
+}
+
+@Composable
+private fun SensitivityRow(label: String, value: Float, onChange: (Float) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(34.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = Ink, fontSize = 13.sp, modifier = Modifier.width(52.dp))
+        listOf(0.6f to "慢", 1.0f to "标准", 1.6f to "快").forEach { (v, text) ->
+            ChoiceChip(text, kotlin.math.abs(value - v) < 0.01f) { onChange(v) }
         }
     }
 }
@@ -971,6 +1341,8 @@ private fun Field(
     onChange: (String) -> Unit
 ) {
     var plain by remember { mutableStateOf(false) }
+    // 登录成功会把密码框清空；清空时同时恢复掩码，避免下次输入直接明文。
+    LaunchedEffect(value.isEmpty()) { if (value.isEmpty()) plain = false }
     Column(modifier) {
         Text(label, color = InkDim, fontSize = 11.sp)
         Spacer(Modifier.height(4.dp))
@@ -984,7 +1356,7 @@ private fun Field(
             textStyle = TextStyle(color = Ink, fontSize = 13.sp),
             visualTransformation = if (password && !plain) PasswordVisualTransformation()
             else VisualTransformation.None,
-            trailingIcon = if (password) {
+            trailingIcon = if (password && value.isNotEmpty()) {
                 {
                     Box(
                         Modifier
@@ -1088,6 +1460,51 @@ private fun Pill(label: String, modifier: Modifier = Modifier, onClick: () -> Un
 }
 
 /**
+ * 首页模式键：飞鼠是开关（开启橙色描边+圆点），长按归零；
+ * 触控板只负责跳到独立窗口。两键都只有一个点击目标，不堆说明。
+ */
+@Composable
+private fun ModeButton(
+    label: String,
+    active: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
+) {
+    val interaction = Modifier.pointerInput(label, active, enabled) {
+        if (!enabled) return@pointerInput
+        detectTapGestures(
+            onTap = { onClick() },
+            onLongPress = { onLongClick?.invoke() }
+        )
+    }
+    Box(
+        modifier
+            .height(48.dp)
+            .background(if (active) SurfaceActive else Surface, RoundedCornerShape(12.dp))
+            .border(
+                BorderStroke(if (active) 1.5.dp else 1.dp, if (active) Rec else Line),
+                RoundedCornerShape(12.dp)
+            )
+            .then(interaction),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (active) {
+                Box(
+                    Modifier
+                        .size(7.dp)
+                        .background(Rec, CircleShape)
+                )
+                Spacer(Modifier.width(7.dp))
+            }
+            Text(label, color = if (active) Ink else InkDim, fontSize = 13.sp)
+        }
+    }
+}
+
+/**
  * 语音键：右下角一枚 88dp 的大圆钮，按住说话。
  *
  * 单拎出来是因为它用得最多。原来塞在三列按钮里，只有指头尖那么大，按住
@@ -1181,6 +1598,11 @@ private var lastPanelVer: String = ""
 private fun briefReply(raw: String): String {
     val t = raw.trim()
     if (t.isEmpty()) return ""
+    // 网络异常只显示人话，不把 SocketTimeoutException/HTTP -1 甩给用户
+    if (t.startsWith("HTTP -1") || t.contains("SocketTimeoutException") ||
+        t.contains("ConnectException") || t.contains("UnknownHostException") ||
+        t.contains("failed to connect", ignoreCase = true)
+    ) return "连接超时"
     // version 优先：面板自己回的 body 没有 HTTP 前缀，也要认
     Regex("\"version\"\\s*:\\s*\"([^\"]+)\"").find(t)?.let {
         lastPanelVer = it.groupValues[1]

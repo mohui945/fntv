@@ -98,7 +98,7 @@ def test_deps_lock_matches_repo():
     )
     assert lock["version"] == manifest_version
     assert lock["vendor"]["license_files_count"] > 300
-    assert len(lock["voice_assets"]["components"]) == 8
+    assert len(lock["voice_assets"]["components"]) == 9
     assert len(lock["dev_dependencies"]["packages"]) >= 10
     assert lock["dev_dependencies"]["sha256"] == hashlib.sha256(
         (ROOT / "requirements-dev.lock").read_bytes()).hexdigest()

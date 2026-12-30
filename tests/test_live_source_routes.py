@@ -21,6 +21,22 @@ def _segment_query(proxy_url):
     return urllib.parse.parse_qs(parsed.query)["url"][0]
 
 
+def test_configured_m3u_reuses_panel_result_within_ttl(monkeypatch):
+    """HLS 清单与每个分片都会查源地址；TTL 内复用面板结果，不重复打面板。"""
+    calls = []
+
+    def fake_open(req, timeout=5):
+        calls.append(req.full_url)
+        body = b'{"m3u": "http://192.168.5.17:1905/"}'
+        return io.BytesIO(body)
+
+    monkeypatch.setattr(live_server, "_CONFIG_CACHE", {"at": 0.0, "url": ""})
+    monkeypatch.setattr(live_server.urllib.request, "urlopen", fake_open)
+    assert live_server.configured_m3u() == "http://192.168.5.17:1905/"
+    assert live_server.configured_m3u() == "http://192.168.5.17:1905/"
+    assert len(calls) == 1
+
+
 def test_channels_keep_relay_and_proxy_urls_from_source(monkeypatch):
     """直播源下发的 /relay/ 与 /proxy/ 线路原样保留，只包一层本机清单规范化入口。"""
     m3u = "\n".join([

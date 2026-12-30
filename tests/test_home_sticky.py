@@ -68,57 +68,48 @@ def _read_conf():
 DEAD_PORT_URL = "http://{nashost}:19999/"
 
 
-def test_unavailable_entry_kept_and_stays_in_home(home_env):
-    """暂时用不了的条目保留在清单里，首页选择也保留（第 9 项：记录不丢）。
+def _native(name, cmd):
+    return {"name": name, "type": "native", "cmd": cmd}
 
-    老版本在这里把条目直接从 apps 剔掉，应用升级途中/端口还没监听时，
-    用户在面板里加过的记录就没了，装回来也不会自己回来。现在只记日志，
-    桌面端渲染时自己过滤。
-    """
-    apps = [
-        {"name": "A", "url": "{nas}/a/"},
-        {"name": "X", "url": DEAD_PORT_URL},
-    ]
+
+def test_unavailable_entry_kept_and_stays_in_home(home_env):
+    """原生条目保留在清单里，首页选择也保留（配置层不破坏用户偏好）。"""
+    apps = [_native("A", "/usr/local/bin/a"),
+            _native("X", "/usr/local/bin/x")]
     _write_conf(["A", "X"], apps)
 
     panel.sync_new_apps_into_conf()
 
     final = _read_conf()
-    assert [a["name"] for a in final["apps"]] == ["A", "X"], "扫描不许删用户记录"
+    assert [a["name"] for a in final["apps"]] == ["A", "X"], "同步不许删已有原生条目"
     assert "X" in final["home"], "用户选进首页的 X 被同步踢出去了"
 
 
-def test_discover_never_adds_back(home_env, monkeypatch):
-    """扫描只供面板下拉框用，绝不往清单里加东西（精简版：全部应用手动添加）。
-
-    老行为是「判死剔除 → discover 扫回」，用户装个应用电视上就多一块磁贴、
-    卸载又少一块，名字还会随应用升级变。现在只认手动添加：扫描看到的新应用
-    不进来（要去面板点添加），已有记录的顺序也不许被扫描改动。
-    """
-    apps = [{"name": "X", "url": DEAD_PORT_URL},
-            {"name": "A", "url": "{nas}/a/"}]
+def test_discover_adds_native_only_and_keeps_order(home_env, monkeypatch):
+    """自动发现只把原生应用补进清单，旧网页入口直接丢弃。"""
+    apps = [_native("X", "/usr/local/bin/x"),
+            {"name": "旧网页", "url": "{nas}/old/"},
+            _native("A", "/usr/local/bin/a")]
     _write_conf(["X", "A"], apps)
 
     monkeypatch.setattr(panel, "discover_installed_apps",
-                        lambda: [{"name": "X", "url": "{nas}/app/x/"},
-                                 {"name": "新装的应用", "url": "{nas}/app/new/"}])
+                        lambda: [{"name": "网页候选", "url": "{nas}/new/"},
+                                 {"name": "新装原生", "type": "native",
+                                  "cmd": "/usr/local/bin/new-native"}])
 
     panel.sync_new_apps_into_conf()
 
     final = _read_conf()
     names = [a["name"] for a in final["apps"]]
-    assert names == ["X", "A"], "扫描不能新增，也不能改动现有记录的顺序"
-    assert "新装的应用" not in names, "扫描结果不能自己进清单"
-    assert "新装的应用" not in names
-    assert "X" in final["home"], "首页选择仍保留（展示层过滤可用性）"
+    assert names == ["X", "A", "新装原生"], names
+    assert "网页候选" not in names and "旧网页" not in names
+    assert "X" in final["home"], "首页选择仍保留"
 
 
 def test_home_name_remapped_after_app_rename(home_env):
     """应用改名（豆包 CLI → 逗包 CLI）：首页旧名同步改成新名，不能丢失。"""
-    apps = [
-        {"name": "豆包 CLI", "url": "{nas}/app/doubao/"},
-        {"name": "音乐", "url": "{nas}/music/"},
-    ]
+    apps = [_native("豆包 CLI", "/usr/local/bin/doubao"),
+            _native("音乐", "/usr/local/bin/music")]
     _write_conf(["豆包 CLI", "音乐"], apps)
 
     panel.sync_new_apps_into_conf()
@@ -129,18 +120,11 @@ def test_home_name_remapped_after_app_rename(home_env):
 
 
 def test_empty_slots_are_left_empty(home_env, monkeypatch):
-    """首页没填满时留空，不按 apps 顺序补齐。
-
-    精简版首页固定 5 格：空的那几格由桌面端画「未添加」占位，点它提示去
-    面板添加。以前同步会按清单顺序把空格填满，用户排好的位置天天被改。
-    """
-    # 触发一次落盘（补图标计数 > 0），否则纯补齐不会单独写盘
+    """首页没填满时留空，不按 apps 顺序补齐。"""
     monkeypatch.setattr(panel, "backfill_app_icons", lambda apps: 1)
-    apps = [
-        {"name": "Z", "url": "{nas}/z/"},
-        {"name": "A", "url": "{nas}/a/"},
-        {"name": "B", "url": "{nas}/b/"},
-    ]
+    apps = [_native("Z", "/usr/local/bin/z"),
+            _native("A", "/usr/local/bin/a"),
+            _native("B", "/usr/local/bin/b")]
     _write_conf(["B", "Z"], apps)
 
     panel.sync_new_apps_into_conf()
@@ -152,7 +136,7 @@ def test_empty_slots_are_left_empty(home_env, monkeypatch):
 def test_dangling_home_name_survives_until_app_returns(home_env, monkeypatch):
     """首页名字暂时在 apps 里找不到（应用刚被卸/升级中）也先保留，
     不被同步裁掉；展示层负责过滤，配置层不破坏用户偏好。"""
-    apps = [{"name": "A", "url": "{nas}/a/"}]
+    apps = [_native("A", "/usr/local/bin/a")]
     _write_conf(["A", "已卸载的应用"], apps)
 
     panel.sync_new_apps_into_conf()

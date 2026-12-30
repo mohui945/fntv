@@ -27,6 +27,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -914,6 +915,7 @@ class Listener:
         # 变成立刻复核输入源，不再按时间节流。
         self._dev_dirty = False
         self._dev_event = threading.Event()
+        self._watch = None
 
     # --- 模型
     def load_model(self):
@@ -947,7 +949,7 @@ class Listener:
         return KaldiRecognizer(self.model, SAMPLE_RATE, gram)
 
     # --- 麦克风
-    def open_mic(self):
+    def open_mic(self, device=None):
         if self.wav_path:
             # 自检模式：不从麦克风读，按 30ms 一帧喂一段 WAV，其余流程完全一样
             import wave
@@ -957,13 +959,17 @@ class Listener:
             return
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import tv_audio_sources as tas
-        device = str(self.cfg.get("device") or "").strip()
+        device = str(device if device is not None
+                     else (self.cfg.get("device") or "")).strip()
         if not device:
             device = tas.pick_input_source(aec=bool(self.cfg.get("aec", True)))
         if not device:
             raise RuntimeError("找不到可用的麦克风")
         self.source = device
-        argv = ["parecord", "--device=%s" % device, "--format=s16le",
+        parecord = shutil.which("parecord")
+        if not parecord:
+            raise RuntimeError("系统缺少 parecord（随包音频组件未部署）")
+        argv = [parecord, "--device=%s" % device, "--format=s16le",
                 "--rate=%d" % SAMPLE_RATE, "--channels=1", "--raw",
                 "--latency-msec=80"]
         self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
@@ -997,6 +1003,8 @@ class Listener:
             if len(data) < FRAME_BYTES:
                 return None
             return data
+        if self.proc is None:
+            return None
         buf = b""
         while len(buf) < FRAME_BYTES:
             chunk = self.proc.stdout.read(FRAME_BYTES - len(buf))
@@ -1053,7 +1061,11 @@ class Listener:
             return False
         log("输入源变了（%s -> %s），重开监听" % (self.source, want))
         self.close_mic()
-        self.open_mic()
+        try:
+            self.open_mic(device=want)
+        except Exception as exc:            # noqa: BLE001
+            self.source = ""
+            log("重开麦克风失败：%s（等下一轮重试）" % exc)
         return True
 
     # --- 主循环
@@ -1061,13 +1073,22 @@ class Listener:
         try:
             self._run()
         finally:
+            # 监听退出/重启时先收掉设备订阅和录音进程：原来每次异常重启都会
+            # 泄漏一组 DeviceWatch/pactl subscribe，几十次后把 PulseAudio
+            # 客户端连接打满，反过来触发 30 秒一次的重启循环。
+            if self._watch is not None:
+                try:
+                    self._watch.stop()
+                except Exception:           # noqa: BLE001
+                    pass
+                self._watch = None
+            self.close_mic()
             # 自检模式（--wav）命中后直接结束，也要把静音还回去，
             # 否则整条输出会一直哑着，用户只能以为电视坏了
             restore_after_command(force=bool(self.wav_path) or not speech_hold_active())
             self.close_mic()
 
     def _run(self):
-        self.load_model()
         # 先起事件订阅再等麦克风：开机没插 USB 麦克风时也能在插上那一刻
         # 被事件唤醒，而不是靠 sleep 轮询。回调只置标志，不动状态机。
         if not self.wav_path:
@@ -1079,10 +1100,14 @@ class Listener:
                     self._dev_dirty = True
                     self._dev_event.set()
 
-                tad.DeviceWatch(_mark, log=log).start()
+                self._watch = tad.DeviceWatch(_mark, log=log)
+                self._watch.start()
             except Exception as exc:        # noqa: BLE001
                 log("设备监听没起来（不影响唤醒）：%s" % exc)
         self.open_mic_wait()
+        # 麦克风就绪后才加载 Vosk：没有麦克风（例如家用 NAS 主机没装
+        # parecord）的机器不白占一百多 MB 唤醒模型内存。
+        self.load_model()
         rec = self.new_recognizer()
         floor = -70.0
         tail_until = 0.0

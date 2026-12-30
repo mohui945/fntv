@@ -148,10 +148,6 @@ def test_native_video_policy_in_payload():
         assert by_id[sid]["nativeVideo"] is False, sid
 
 
-def test_shim_reads_policy_from_table():
-    """SHIM_JS 必须查表，而不是自己再写一份站点名单。"""
-    np = open(os.path.join(ROOT, "app", "server", "native_player.py"),
-              encoding="utf-8").read()
-    assert "nativeFirstSite" in np
-    assert "nativeVideo" in np
-    assert "__FNTV_PORTS" in np
+def test_web_shim_player_removed():
+    """纯原生桌面不再注入网页 shim / 内嵌网页播放器。"""
+    assert not os.path.exists(os.path.join(ROOT, "app", "server", "native_player.py"))

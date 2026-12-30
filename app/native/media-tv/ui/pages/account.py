@@ -163,6 +163,18 @@ class LogoutConfirm(QWidget):
         y = (self.height() + T.S(420)) // 2 - h - T.S(56)
         return QRect(int(x), int(y), int(w), int(h))
 
+    def pointer_click(self, pos) -> bool:
+        for i in (0, 1):
+            if self._button_rect(i).contains(pos):
+                self.index = i
+                if i == 1:
+                    self.page._do_logout()
+                else:
+                    self.hide()
+                    self.update()
+                return True
+        return True
+
     def paintEvent(self, ev):
         try:
             p = QPainter(self)
@@ -255,6 +267,14 @@ class ServerSwitch(QWidget):
     def _clear_toast(self):
         self._toast = ""
         self.update()
+
+    def pointer_click(self, pos) -> bool:
+        for i in (0, 1):
+            if self._card_rect(i).contains(pos):
+                self.index = i
+                self.update()
+                return self.handle_key("ok")
+        return True
 
     # ---- 按键 ----
     def handle_key(self, action: str) -> bool:
@@ -529,6 +549,24 @@ class TextEntry(QWidget):
             self._append(self._selected_char())
         self.update()
 
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：点字符键输入，点底部动作键执行。"""
+        for i, r in enumerate(self._action_rects()):
+            if r.contains(pos):
+                self.in_actions = True
+                self.action_index = i
+                self._activate()
+                return True
+        rows = self._rows()
+        for ri in range(len(rows)):
+            for ci in range(len(rows[ri])):
+                if self._key_rect(ri, ci).contains(pos):
+                    self.in_actions = False
+                    self.row, self.col = ri, ci
+                    self._activate()
+                    return True
+        return True
+
     # ---------------- 按键 ----------------
     def handle_key(self, action: str) -> bool:
         try:
@@ -726,6 +764,17 @@ class AccountPage(Page):
         self.add_card.set_focused(self.area == "cards" and self.card_index == 0)
         self.current_card.set_focused(self.area == "cards" and self.card_index == 1)
         self.switch_btn.set_focused(self.area == "switch")
+
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：账号卡片由通用激活处理，这里处理右上「切换服务器」。"""
+        if self.entry.isVisible() or self.server_switch.isVisible() or self.confirm.isVisible():
+            return False
+        if self.switch_btn.geometry().contains(pos):
+            self.area = "switch"
+            self._apply_focus()
+            self._open_server_switch()
+            return True
+        return False
 
     # ---------------- 按键 ----------------
     def handle_key(self, action: str) -> bool:

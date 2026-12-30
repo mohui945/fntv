@@ -246,10 +246,10 @@ def test_pkg_name_regex():
 def test_cdp_is_opt_in_and_traceable():
     with open(os.path.join(SERVER, "fnos-tv-launcher.py"), encoding="utf-8") as fh:
         src = fh.read()
-    assert "FNOS_TV_DEBUG_CDP" in src
-    assert "--remote-debugging-address=127.0.0.1" in src
-    assert "--remote-allow-origins=" in src
-    assert "开了 CDP 调试口" in src          # 开着必须留痕
+    # 纯原生模式不再启动 Chromium/CDP 调试口
+    assert "FNOS_TV_DEBUG_CDP" not in src
+    assert "--remote-debugging-port" not in src
+    assert "--remote-allow-origins=" not in src
 
 
 # ---------------------------------------------------------------- FNTV-09

@@ -80,10 +80,14 @@ class FsApi:
         self.version = version
         self.timeout = timeout
         self._lock = threading.Lock()
+        # 会话失效（401 / auth code）时由上层注入的重新登录回调。
+        self.relogin = None
+        self._relogin_lock = threading.Lock()
 
     # ---------- 基础请求 ----------
     def request(self, path: str, method: str = "GET", data=None, params=None,
-                sign: bool = True, raw: bool = False, timeout: float | None = None):
+                sign: bool = True, raw: bool = False, timeout: float | None = None,
+                _retry: bool = True):
         url = self.base + path
         if params:
             url += "?" + urllib.parse.urlencode(sorted((k, v) for k, v in params.items() if v is not None))
@@ -97,9 +101,10 @@ class FsApi:
         req.add_header("X-Trim-Client-Version", self.version)
         if sign and path not in _NO_SIGN:
             req.add_header("authx", build_sign(path, params, data, method))
-        if self.token:
-            req.add_header("Authorization", self.token)
-            req.add_header("Cookie", "%s=%s" % (TOKEN_COOKIE, self.token))
+        used_token = self.token
+        if used_token:
+            req.add_header("Authorization", used_token)
+            req.add_header("Cookie", "%s=%s" % (TOKEN_COOKIE, used_token))
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 payload = resp.read().decode("utf-8", "replace")
@@ -109,6 +114,9 @@ class FsApi:
             status = e.code
         except Exception as e:  # 网络层错误
             raise FsApiError(-1, str(e), path, status=None)
+        if status == 401 and _retry and self._try_relogin(path, used_token):
+            return self.request(path, method, data, params, sign, raw, timeout,
+                                _retry=False)
         if raw:
             return status, payload
         try:
@@ -118,9 +126,28 @@ class FsApi:
         if isinstance(obj, dict):
             code = obj.get("code")
             if code not in (None, 0):
-                raise FsApiError(code, obj.get("msg"), path, status)
+                err = FsApiError(code, obj.get("msg"), path, status)
+                if _retry and err.auth_failed and self._try_relogin(path, used_token):
+                    return self.request(path, method, data, params, sign, raw,
+                                        timeout, _retry=False)
+                raise err
             return obj.get("data")
         return obj
+
+    def _try_relogin(self, path: str, failed_token: str = "") -> bool:
+        """串行化重新登录；并发 401 只真正登录一次并复用新 token。"""
+        if self.relogin is None or "loginByPassword" in path:
+            return False
+        with self._relogin_lock:
+            if failed_token and self.token and self.token != failed_token:
+                return True
+            old_token = self.token
+            try:
+                self.relogin()
+            except Exception as e:  # noqa: BLE001
+                print("[api] 自动重新登录失败:", e, flush=True)
+                return False
+            return bool(self.token) and self.token != old_token
 
     def get(self, path, params=None, **kw):
         return self.request(path, "GET", None, params, **kw)
@@ -144,17 +171,24 @@ class FsApi:
             url += ("&" if "?" in url else "?") + "w=%d" % width
         return url
 
-    def fetch_binary(self, url: str, timeout: float = 15.0, limit: int = 12 * 1024 * 1024) -> bytes:
+    def fetch_binary(self, url: str, timeout: float = 15.0, limit: int = 12 * 1024 * 1024,
+                     _retry: bool = True) -> bytes:
         if url.startswith("/"):
             url = self.base + url
         req = urllib.request.Request(url)
-        if self.token:
-            req.add_header("Authorization", self.token)
-            req.add_header("Cookie", "%s=%s" % (TOKEN_COOKIE, self.token))
+        used_token = self.token
+        if used_token:
+            req.add_header("Authorization", used_token)
+            req.add_header("Cookie", "%s=%s" % (TOKEN_COOKIE, used_token))
         req.add_header("X-Trim-Client", self.client)
         req.add_header("X-Trim-Client-Version", self.version)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read(limit)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read(limit)
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and _retry and self._try_relogin(url, used_token):
+                return self.fetch_binary(url, timeout=timeout, limit=limit, _retry=False)
+            raise
 
     # ---------- 业务接口 ----------
     def server_info(self):

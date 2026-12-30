@@ -36,7 +36,7 @@ echo "== 2. 四套路由必须只剩一套（1.5.x 的根因）"
 hasnt 'QShortcut\(' "$LAUNCHER" "没有窗口级 QShortcut（会抢在事件过滤器之前吃掉 Esc/F11）"
 hasnt 'self\.sendEvent\(' "$LAUNCHER" "没有 self.sendEvent 自我重入（1.5.40 列表页递归崩溃）"
 hasnt 'KeyboardEvent\(' "$LAUNCHER_INPUT" "按键路由模块不伪造 KeyboardEvent（无默认动作，滚不动页面）"
-has   'def route_key\(page, kbd_visible, key' "$LAUNCHER_INPUT" "存在唯一纯函数路由表 route_key()"
+has   'def route_key\(page, key' "$LAUNCHER_INPUT" "存在唯一纯函数路由表 route_key()"
 has   'installEventFilter\(self\)' "$LAUNCHER" "应用级事件过滤器被安装"
 
 echo "== 3. 应用页必须真的进 stack（1.5.38 按 OK 无反应）"

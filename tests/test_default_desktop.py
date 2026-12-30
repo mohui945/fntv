@@ -71,7 +71,10 @@ def test_wizards_are_package_user_only_without_legacy_fields():
         for legacy in ("wizard_user", "wizard_root_login", "wizard_stop_deps"):
             assert legacy not in fields, rel
     uninstall = json.loads(_read("wizard/uninstall"))
-    fields = {it.get("field") for step in uninstall for it in step["items"]
-              if it.get("field")}
-    assert not fields, "卸载向导无需再让用户选保留/清理，完整卸载应统一清理应用数据"
-    assert "wizard_purge" not in fields
+    items = {it.get("field"): it for step in uninstall for it in step["items"]
+             if it.get("field")}
+    # 卸载向导默认清理；升级不展示向导（wizard_action 为空）时 uninstall_callback 保留数据。
+    assert set(items) == {"wizard_action"}
+    assert items["wizard_action"].get("initValue") == "clean"
+    values = {o.get("value") for o in items["wizard_action"].get("options", [])}
+    assert values == {"clean", "keep"}

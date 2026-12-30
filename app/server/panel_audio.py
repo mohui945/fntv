@@ -21,7 +21,7 @@ def _child_die_with_parent():
     _PRCTL(1, signal.SIGTERM, 0, 0, 0)   # PR_SET_PDEATHSIG
 
 
-__all__ = ['start_audio_watch', '_usb_alsa_cards', '_mic_boost_impl', 'boost_mic_capture_gain', 'read_screen_idle', 'write_screen_idle', 'ensure_audio', 'audio_ready', 'audio_state', 'ensure_audio_group', 'ensure_tv_volume', 'cmd_mic_boost', '_audio_env', 'parse_sinks_text', 'audio_manual_sink', 'set_audio_sink', 'cmd_audio_sink']
+__all__ = ['start_audio_watch', '_usb_alsa_cards', '_mic_boost_impl', 'boost_mic_capture_gain', 'read_screen_idle', 'write_screen_idle', 'ensure_audio', 'audio_ready', 'audio_state', 'ensure_audio_group', 'ensure_tv_volume', 'cmd_mic_boost', '_audio_env', 'parse_sinks_text', 'parse_sources_text', 'audio_manual_sink', 'set_audio_sink', 'cmd_audio_sink']
 
 
 def _audio_uid(user):
@@ -176,6 +176,28 @@ def parse_sinks_text(text):
             or _n == "auto_null" or _n.startswith("auto_null."))
         out.append(row)
     return out
+
+
+def parse_sources_text(text):
+    """把 `pactl list sources` 解析成 Name/Description，供面板麦克风下拉框使用。"""
+    rows = []
+    cur = None
+    for raw in (text or "").splitlines():
+        s = raw.strip()
+        if s.startswith("Source #"):
+            if cur and cur.get("name"):
+                rows.append(cur)
+            cur = {"name": "", "desc": ""}
+            continue
+        if cur is None:
+            continue
+        if s.startswith("Name:") and not cur["name"]:
+            cur["name"] = s.split(":", 1)[1].strip()
+        elif s.startswith("Description:") and not cur["desc"]:
+            cur["desc"] = s.split(":", 1)[1].strip()
+    if cur and cur.get("name"):
+        rows.append(cur)
+    return rows
 
 
 def audio_manual_sink():
@@ -572,6 +594,7 @@ def _audio_state_impl(user):
     设备」——正是最不该出现的那种虚假安全感。必须先看退出码，再校验字段结构。
     """
     out = {"running": False, "sinks": [], "sink_detail": [], "mics": [],
+           "mic_detail": [],
            "in_audio_group": False, "manual_sink": "",
            "cards": 0, "note": "", "default_sink": "", "default_source": ""}
     try:
@@ -614,16 +637,19 @@ def _audio_state_impl(user):
     # 输入侧：面板以前只报输出，于是「唤醒听不见」时用户只能猜。这里把真
     # 麦克风数出来（排除 .monitor 回环和回声消除自己造的 fnos_tv_ec），
     # 0 个就说 0 个，别让界面显得一切正常。
-    rc_mic, mics = _P.run(env + ["pactl", "list", "short", "sources"], timeout=4)
+    rc_mic, mics_raw = _P.run(env + ["pactl", "list", "sources"], timeout=4)
     if rc_mic == 0:
-        for line in mics.splitlines():
-            f = line.split()
-            if len(f) >= 2 and f[0].isdigit():
-                name = f[1]
-                if name.endswith(".monitor") or name == "fnos_tv_ec" \
-                        or "echo-cancel" in name:
-                    continue
-                out["mics"].append(name)
+        for row in parse_sources_text(mics_raw):
+            name = row.get("name") or ""
+            if not name:
+                continue
+            if name.endswith(".monitor") or name == "fnos_tv_ec" \
+                    or "echo-cancel" in name:
+                continue
+            out["mics"].append(name)
+            out["mic_detail"].append({
+                "name": name, "desc": row.get("desc") or name,
+            })
     for key, cmd in (("default_sink", "get-default-sink"),
                      ("default_source", "get-default-source")):
         rc_d, val = _P.run(env + ["pactl", cmd], timeout=4)

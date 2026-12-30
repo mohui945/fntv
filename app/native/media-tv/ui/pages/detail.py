@@ -693,6 +693,13 @@ class DropMenu(QWidget):
             return self.items[self.index][1]
         return None
 
+    def pointer_click(self, pos) -> bool:
+        row = int((pos.y() - T.S(self.PAD)) // max(1, T.S(self.ROW_H)))
+        if 0 <= row < len(self.items):
+            self.index = row
+            self.selected.emit(self.take())
+        return True
+
     def paintEvent(self, ev):
         try:
             p = QPainter(self)

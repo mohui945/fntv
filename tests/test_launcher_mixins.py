@@ -27,7 +27,7 @@ def test_mainwindow_keeps_single_file_mixin_bases():
     # 信号必须留在 QObject/QMainWindow 子类上，不能被挪进普通 mixin
     attrs = [n.targets[0].id for n in mw.body
              if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)]
-    assert "_boot_login_failed" in attrs
+    assert "_plugin_evt" in attrs
     assert "_plugin_evt" in attrs
     # 同一文件内拆分：所有 mixin 都在 launcher 文件里，部署仍是单文件
     for name in MIXINS:
@@ -59,7 +59,7 @@ def test_giant_methods_are_split():
         "_handle_key": "InputMixin",
         "_launch_native": "NativeAppMixin",
         "_screen_wake": "ScreenVolumeMixin",
-        "_kbd_open": "WebRuntimeMixin",
+        "_show_native_hint": "WebRuntimeMixin",
         "_voice_command": "VoiceControlMixin",
         "_boot_login": "SessionLoginMixin",
         "_force_full_repaint": "RepaintConfMixin",

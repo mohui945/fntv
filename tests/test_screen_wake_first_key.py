@@ -113,9 +113,12 @@ def test_state_watch_is_started_fast_enough():
 
 def test_agent_wakes_before_injecting(monkeypatch):
     runs = []
+    ctls = []
     monkeypatch.setattr(A, "_screen_off", lambda: True)
+    monkeypatch.setattr(A, "_ctl", lambda req, timeout=2.0: ctls.append(req) or (True, {}))
     monkeypatch.setattr(A.subprocess, "run", lambda *a, **k: runs.append(a[0]))
     A._wake_before_input()
+    assert ctls == [{"t": "wake"}]
     assert ["xset", "dpms", "force", "on"] in runs
     assert ["xset", "s", "reset"] in runs
 

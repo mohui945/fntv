@@ -140,8 +140,8 @@
   "schema": 1,
   "vendor": {
     "baseline_path": "tools/vendor_baseline.json",
-    "baseline_sha256": "809c74231fc39a1c535370ecfa67cf8d4884191d047ae1bbe8e836fb3da82c57",
-    "components_count": 319,
+    "baseline_sha256": "a514dfdca7a2e7d2abeaec110c9a3c60b84072a6408f5bd00c83e2f386f2deda",
+    "components_count": 300,
     "deb_blobs": {
       "ffmpeg": {
         "arch": "amd64",
@@ -162,8 +162,8 @@
         "version": "2:22.1.9-1"
       }
     },
-    "files_count": 1454,
-    "files_digest": "3ac98855c279ee6e32bbbaa7af9fbeb6a276ee9252da733bd0caafefcef251ef",
+    "files_count": 1359,
+    "files_digest": "70f5e23615340aff06fc7f5b3d285654ee6fc492101825ec3833bab4f9584fc8",
     "host": {
       "arch": "amd64",
       "codename": "bookworm",
@@ -172,15 +172,15 @@
       "python": "3.11",
       "release": "12"
     },
-    "license_files_count": 336,
-    "license_files_digest": "20bbe8b2162547dfcc13af132d58e311b6e9fe457f7e9133537552c8027e5e5d",
-    "lock_version": 5,
+    "license_files_count": 317,
+    "license_files_digest": "2fbead3612149eb1357c9ca4fbf387c670a1c196175164b507336637a62c18de",
+    "lock_version": 9,
     "notices": {
       "path": "THIRD_PARTY_NOTICES.md",
-      "sha256": "cc923ee69e35d4cdd4b8353bae639b07f5ba0bb61fab3bc9835b37d7a92321ca"
+      "sha256": "db85c9ed297584089ca4d523276c1dd7976c2415c295416496e6d8f3e5043c4f"
     }
   },
-  "version": "2.7.270",
+  "version": "2.7.312",
   "voice_assets": {
     "components": [
       {
@@ -193,6 +193,32 @@
         "name": "cffi",
         "source": "https://github.com/python-cffi/cffi",
         "version": "2.1.1"
+      },
+      {
+        "files": "server/voice-assets/edge-tts",
+        "id": "edge-tts",
+        "license": "LGPL-3.0-only AND MIT（内含 aiohttp/aiosignal/frozenlist/multidict/propcache/yarl Apache-2.0；certifi MPL-2.0；aiohappyeyeballs/typing_extensions PSF-2.0；attrs/tabulate MIT；idna BSD-3-Clause）",
+        "license_files": {
+          "server/voice-assets/licenses/edge-tts-aiohappyeyeballs-LICENSE.txt": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf",
+          "server/voice-assets/licenses/edge-tts-aiohttp-LICENSE.txt": "2e4be5fc6c4c72a466fcb665d726e049a6891981fe536c4f04b6366749461d23",
+          "server/voice-assets/licenses/edge-tts-aiosignal-LICENSE.txt": "6fd5243e92dd7f98ec69c7ac377728e74905709ff527a5bf98d6d0263c04f5b6",
+          "server/voice-assets/licenses/edge-tts-attrs-LICENSE.txt": "882115c95dfc2af1eeb6714f8ec6d5cbcabf667caff8729f42420da63f714e9f",
+          "server/voice-assets/licenses/edge-tts-certifi-LICENSE.txt": "e93716da6b9c0d5a4a1df60fe695b370f0695603d21f6f83f053e42cfc10caf7",
+          "server/voice-assets/licenses/edge-tts-edge_tts-LICENSE.txt": "0e2c563de64aaa725601cf0193352e8a14355ac3781fb651abea753740c3ebe5",
+          "server/voice-assets/licenses/edge-tts-edge_tts-gpl-3.0.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+          "server/voice-assets/licenses/edge-tts-frozenlist-LICENSE.txt": "6fd5243e92dd7f98ec69c7ac377728e74905709ff527a5bf98d6d0263c04f5b6",
+          "server/voice-assets/licenses/edge-tts-idna-LICENSE.md": "1a9a4f0e3d479a27240ddd59a9137a66ab4a0f9dfdc8ca6188cc0bfd85187f04",
+          "server/voice-assets/licenses/edge-tts-multidict-LICENSE.txt": "2e4be5fc6c4c72a466fcb665d726e049a6891981fe536c4f04b6366749461d23",
+          "server/voice-assets/licenses/edge-tts-propcache-LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "server/voice-assets/licenses/edge-tts-propcache-NOTICE.txt": "56d6ac6c8105c0a51304c21db060e361af9a8ea0af9a75c239c28b5d13693838",
+          "server/voice-assets/licenses/edge-tts-tabulate-LICENSE.txt": "cdfab50d37d8ead06468fb76a3abafcd05c16749ec8a18eebfa50fd48c7cb2d2",
+          "server/voice-assets/licenses/edge-tts-typing_extensions-LICENSE.txt": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf",
+          "server/voice-assets/licenses/edge-tts-yarl-LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "server/voice-assets/licenses/edge-tts-yarl-NOTICE.txt": "56d6ac6c8105c0a51304c21db060e361af9a8ea0af9a75c239c28b5d13693838"
+        },
+        "name": "edge-tts 播音腔运行时",
+        "source": "https://github.com/rany2/edge-tts",
+        "version": "7.4.2"
       },
       {
         "files": "server/voice-assets/tts",
@@ -275,10 +301,26 @@
     ],
     "deps_module": {
       "path": "app/lib/fntv_contracts/deps.py",
-      "sha256": "f5d6bd94c0ae585cb7e3188b428372c3efc44d017093f1a387b17f0555b3127c"
+      "sha256": "996cd65bdb78ee2c624a601912af404914bd096ae395c22c5dbafeb04d48c654"
     },
     "license_files": {
       "server/voice-assets/licenses/cffi-MIT-0.txt": "5ba24ddc57067f9249add644c3afc41a5d6dc37e23433ef759d95df370b0af63",
+      "server/voice-assets/licenses/edge-tts-aiohappyeyeballs-LICENSE.txt": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf",
+      "server/voice-assets/licenses/edge-tts-aiohttp-LICENSE.txt": "2e4be5fc6c4c72a466fcb665d726e049a6891981fe536c4f04b6366749461d23",
+      "server/voice-assets/licenses/edge-tts-aiosignal-LICENSE.txt": "6fd5243e92dd7f98ec69c7ac377728e74905709ff527a5bf98d6d0263c04f5b6",
+      "server/voice-assets/licenses/edge-tts-attrs-LICENSE.txt": "882115c95dfc2af1eeb6714f8ec6d5cbcabf667caff8729f42420da63f714e9f",
+      "server/voice-assets/licenses/edge-tts-certifi-LICENSE.txt": "e93716da6b9c0d5a4a1df60fe695b370f0695603d21f6f83f053e42cfc10caf7",
+      "server/voice-assets/licenses/edge-tts-edge_tts-LICENSE.txt": "0e2c563de64aaa725601cf0193352e8a14355ac3781fb651abea753740c3ebe5",
+      "server/voice-assets/licenses/edge-tts-edge_tts-gpl-3.0.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "server/voice-assets/licenses/edge-tts-frozenlist-LICENSE.txt": "6fd5243e92dd7f98ec69c7ac377728e74905709ff527a5bf98d6d0263c04f5b6",
+      "server/voice-assets/licenses/edge-tts-idna-LICENSE.md": "1a9a4f0e3d479a27240ddd59a9137a66ab4a0f9dfdc8ca6188cc0bfd85187f04",
+      "server/voice-assets/licenses/edge-tts-multidict-LICENSE.txt": "2e4be5fc6c4c72a466fcb665d726e049a6891981fe536c4f04b6366749461d23",
+      "server/voice-assets/licenses/edge-tts-propcache-LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "server/voice-assets/licenses/edge-tts-propcache-NOTICE.txt": "56d6ac6c8105c0a51304c21db060e361af9a8ea0af9a75c239c28b5d13693838",
+      "server/voice-assets/licenses/edge-tts-tabulate-LICENSE.txt": "cdfab50d37d8ead06468fb76a3abafcd05c16749ec8a18eebfa50fd48c7cb2d2",
+      "server/voice-assets/licenses/edge-tts-typing_extensions-LICENSE.txt": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf",
+      "server/voice-assets/licenses/edge-tts-yarl-LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "server/voice-assets/licenses/edge-tts-yarl-NOTICE.txt": "56d6ac6c8105c0a51304c21db060e361af9a8ea0af9a75c239c28b5d13693838",
       "server/voice-assets/licenses/espeak-ng-GPL-3.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
       "server/voice-assets/licenses/espeak-ng-copyright.txt": "bf721eede49d50f84bd2c50f96888629ced572b66ad4087c7a224c4a5e1193bb",
       "server/voice-assets/licenses/pcaudiolib-GPL-3.txt": "dd55c0891c5d63e2c0b1f417b471071e299153bc1c7cdcfa66edc0a56f548c7d",
@@ -288,10 +330,10 @@
       "server/voice-assets/licenses/srt-MIT.txt": "23fc2fec09b621a22699a1fa8685b5b21c64fde7f9385ca6e5f2f29d0a4bc776",
       "server/voice-assets/licenses/tqdm-MPL-2.0.txt": "fcff87c3a47ce8028a8512aa182d4fcf0ad1c90544ee75cf9b343684cac194de"
     },
-    "license_files_digest": "7a85f8d34c4ac7b0be52938125e0aa82c13bef7df77f67aa5afc0876a1265894",
+    "license_files_digest": "783119b7c650eb5f2c8fb62843450be58090537d8617d11979559727dfaf5463",
     "notices": {
       "path": "app/server/voice-assets/THIRD_PARTY_NOTICES.md",
-      "sha256": "07bc440a047055e210f1d1a1698f1fa8c134166cee02a74b4aba57572e219619"
+      "sha256": "6e1307767ae714610eefbf09e4a6f2e56c16134c229bb8d95a7bd05690b612e4"
     }
   }
 }

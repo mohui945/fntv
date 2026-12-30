@@ -12,31 +12,30 @@ from . import ports
 CMD = {
     "media": "/usr/local/bin/fnos-tv-media-run",
     "live": "/usr/local/bin/fnos-tv-live-native",
+    "album": "/usr/local/bin/fnos-tv-album-native",
+    "music": "/usr/local/bin/fn-music-tv-run",
+    "files": "/usr/local/bin/fnos-tv-files-native",
     "panel": "/usr/local/bin/fnos-tv-panel",   # 面板不走这条，保留名字用
 }
 
 MEDIA_TV_RUN = CMD["media"]
 LIVE_NATIVE_RUN = CMD["live"]
 
-# kind: native 用 cmd 起进程，web 用 url 打开网页。
-# url 里的 {nas} 换成 NAS 地址，{live}/{album}/{guangya}/{files}/{panel} 换成
-# 本地后端端口——端口一律来自 ports，不在这里写字面量。
+# 纯原生模式：所有内置应用都是 kind=native，不再接受 web/url 条目。
+# 纯原生模式：TV 桌面只内置原生应用，不再登记任何 web/url 入口。
+# 网页版影视、相册、音乐、文件管理、光鸭云盘、桌面面板已退役；相册改用
+# 本地相册后端 + Qt 原生前端，音乐改用随包音乐TV。
 BUILTIN_APPS = (
     {"name": "影视TV", "kind": "native", "cmd": "media",
      "icon": "media.png", "pos": [0, 2], "source": "自建"},
+    {"name": "相册", "kind": "native", "cmd": "album",
+     "icon": "photos.png", "pos": [1, 2], "source": "自建"},
     {"name": "直播", "kind": "native", "cmd": "live",
      "icon": "live.png", "pos": [2, 2], "source": "自建"},
-    {"name": "音乐", "kind": "web", "url": "{nas}/music/",
-     "icon": "music.png", "source": "内置"},
-    {"name": "相册", "kind": "web", "url": "http://127.0.0.1:{album}/",
-     "icon": "photos.png", "pos": [1, 2], "source": "自建"},
-    {"name": "光鸭云盘", "kind": "web",
-     "url": "http://127.0.0.1:{guangya}/app/guangyapan-tv/",
-     "icon": "guangya.png", "source": "自建"},
-    {"name": "文件管理", "kind": "web", "url": "http://127.0.0.1:{files}/",
-     "icon": "files.png", "source": "自建"},
-    {"name": "桌面面板", "kind": "web", "url": "http://127.0.0.1:{panel}/",
-     "icon": "panel.png", "source": "自建"},
+    {"name": "音乐TV", "kind": "native", "cmd": "music",
+     "icon": "music.png", "pos": [3, 2], "source": "内置"},
+    {"name": "文件管理器", "kind": "native", "cmd": "files",
+     "icon": "files.png", "pos": [4, 2], "source": "自建"},
 )
 
 # NAS 页面路径 -> fnOS 应用包名：磁贴指向的应用到底装没装
@@ -45,7 +44,7 @@ PATH_PKGS = (("/v/", "trim.media"), ("/music/", "trim.music"),
 # 本机代理端口 -> 上游应用包（相册 8766 自带后端，不登记依赖）
 LOCAL_PORT_PKGS = {ports.GUANGYA: "guangyapan-tv"}
 # 扫描时跳过的包：这些入口已由自建应用接管
-SKIP_PKGS = {"guangyapan-tv", "trim.media"}
+SKIP_PKGS = {"trim.media"}
 
 # 网页版「影视」退役，换成原生「影视TV」
 RETIRED_MEDIA_APP = "影视"

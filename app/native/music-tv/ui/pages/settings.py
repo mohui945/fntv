@@ -221,6 +221,31 @@ class SettingsPage(Page):
             self._msg = "清理失败：%s" % e
         self.update()
 
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：左侧分区与右侧设置条目。"""
+        w = self.width()
+        left_w = int(w * 0.24)
+        y = T.S(140)
+        for i in range(len(SECTIONS)):
+            if QRect(T.S(70), y, left_w, T.S(64)).contains(pos):
+                self.section = i
+                self.row = 0
+                self.update()
+                return True
+            y += T.S(78)
+        rows = self._rows()
+        x = T.S(70) + left_w + T.S(60)
+        cw = w - x - T.S(90)
+        y = T.S(150)
+        for i in range(len(rows)):
+            if QRect(x, y, cw, T.S(84)).contains(pos):
+                self.row = i
+                self._activate_row(rows[i])
+                self.update()
+                return True
+            y += T.S(96)
+        return False
+
     # ---------- 绘制 ----------
     def paintEvent(self, ev):
         p = QPainter(self)

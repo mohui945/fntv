@@ -86,8 +86,8 @@ DEFAULTS = {
     # 常驻识别服务：默认开；关掉就回到每次自行加载模型的老路径
     "asr_daemon": True,
     "asr_socket": "",
-    # 识别模型内存模式：True=常驻内存；False=冷启动（用时加载、用完释放）
-    "asr_keep_warm": True,
+    # 识别模型内存模式：True=常驻内存；False=按需加载（录音前预热、空闲 60s 释放）
+    "asr_keep_warm": False,
     "mock_text": "",
     "device": "",
     "threshold_db": -38,

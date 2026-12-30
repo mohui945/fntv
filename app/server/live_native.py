@@ -324,7 +324,7 @@ def ensure_backend():
     while time.time() < deadline:
         if port_open(C_PORTS.LIVE):
             return True
-        time.sleep(0.15)
+        time.sleep(0.03)
     return False
 
 
@@ -1565,7 +1565,7 @@ class LiveWindow(QWidget):
         if self.settings.get("showClock", True):
             self._update_clock_visible()
         self._load_poll = QTimer(self)
-        self._load_poll.setInterval(250)
+        self._load_poll.setInterval(100)
         self._load_poll.timeout.connect(self._poll_load)
         self._play_watch = QTimer(self)
         self._play_watch.setInterval(900)
@@ -1653,6 +1653,7 @@ class LiveWindow(QWidget):
         self._load_result = None
         self._load_stage = "正在连接本地直播服务…"
         self._load_started = time.monotonic()
+        self._boot_at = self._load_started
         self.show_loading("正在加载直播源…",
                           "正在连接，网络慢时会多等一会儿…")
         threading.Thread(target=self._load_worker, args=(seq,),
@@ -1712,7 +1713,12 @@ class LiveWindow(QWidget):
         if channels:
             self.channels = channels
             self._index_sources()
-            log("频道数：%d（源 %s）" % (len(channels), url))
+            boot_at = self.__dict__.get("_boot_at", 0.0)
+            if boot_at:
+                log("频道数：%d（源 %s，加载 %.2fs）"
+                    % (len(channels), url, time.monotonic() - boot_at))
+            else:
+                log("频道数：%d（源 %s）" % (len(channels), url))
             self._hide_gate()
             self.mpv = None
             saved = load_last_channel()
@@ -1729,7 +1735,9 @@ class LiveWindow(QWidget):
                         "没找到频道：%s" % self._channel_query))
             log("从 #%d 开始播（上次频道 %s）"
                 % (start_idx, (saved or {}).get("name") or "无"))
-            QTimer.singleShot(150, lambda: self.play(start_idx))
+            # 频道表一就绪立刻开播：原先额外等 150ms 只是为了先画一帧加载层，
+            # 但 boot() 早已把加载层显示出来了，这段等待纯属拖慢起播。
+            self.play(start_idx)
             return
         if not configured:
             log("没有配置直播源")
@@ -1862,7 +1870,12 @@ class LiveWindow(QWidget):
                             spinning=False)
             self.mode = "playfail"
             return
-        log("播放 #%d %s" % (self.index, ch["name"]))
+        boot_at = self.__dict__.get("_boot_at", 0.0)
+        if boot_at:
+            log("播放 #%d %s（进入直播后 %.2fs）"
+                % (self.index, ch["name"], time.monotonic() - boot_at))
+        else:
+            log("播放 #%d %s" % (self.index, ch["name"]))
         save_last_channel(ch)          # 换台即记：退出后再进接着这个台
         try:
             self._mpv_log_pos = os.path.getsize(Mpv._logpath())
@@ -1870,6 +1883,11 @@ class LiveWindow(QWidget):
             self._mpv_log_pos = 0
         self._play_seq += 1
         self._play_started = time.monotonic()
+        self._first_frame_logged = False
+        try:
+            self._play_watch.setInterval(150)
+        except Exception:
+            pass
         self._last_poll_ok = self._play_started
         self._last_pos = None
         self._last_pos_at = 0.0
@@ -2049,10 +2067,21 @@ class LiveWindow(QWidget):
             self._show_gate(title, "%s\n%s" % (bits[0], speed))
             self.mode = "buffering"
             return
+        if not self.__dict__.get("_first_frame_logged", False):
+            self._first_frame_logged = True
+            boot_at = self.__dict__.get("_boot_at", 0.0)
+            parts = ["mpv %.2fs" % (now - self._play_started)]
+            if boot_at:
+                parts.insert(0, "进入直播后 %.2fs" % (now - boot_at))
+            log("首帧就绪：%s" % "，".join(parts))
         # 这一次轮询已经恢复正常：清零连续缓冲计时，界面保持播放不做任何切换。
         self._buf_since = 0.0
         if self.mode == "buffering":
             self._hide_gate()
+        try:
+            self._play_watch.setInterval(900)
+        except Exception:
+            pass
 
     def _reset_stall(self, value=0.0):
         """记录/清零「卡住起始时刻」。桩对象上没有这个属性时静默跳过。"""

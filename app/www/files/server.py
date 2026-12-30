@@ -77,6 +77,10 @@ try:
     import fnos_login as _flogin
 except Exception:
     _flogin = None
+try:
+    import fnos_files_api as _files_api
+except Exception:
+    _files_api = None
 
 if _tvuser is not None:
     CRED_FILE = _tvuser.album_cred_file()
@@ -323,7 +327,11 @@ def _group_roots(roots, pr=None, mounts=None):
         if kind == "remote":
             remote.append(r)
         elif kind == "disk":
-            disk.append(r)
+            # 只有挂载点本身才归外接存储。个人 HOME 等普通目录即使落在
+            # 主数据卷（/dev/... -> /vol1）下，也不是外接盘。
+            hit = _mount_of(r, mounts)
+            if hit and hit[1].rstrip("/") == r.rstrip("/"):
+                disk.append(r)
     return remote, disk
 
 
@@ -509,6 +517,81 @@ def _remote_mount_roots(mounts=None, pr=None):
     return [best[k][0] for k in order]
 
 
+def _is_efi_partition(source):
+    """块设备是否为 EFI 系统分区（U 盘 Ventoy 的 32MB VTOYEFI 等不列出）。"""
+    name = os.path.basename(str(source or ""))
+    if not name:
+        return False
+    try:
+        with open("/sys/class/block/%s/dev" % name, encoding="utf-8") as fh:
+            major_minor = fh.read().strip()
+        with open("/run/udev/data/b%s" % major_minor, encoding="utf-8",
+                  errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("E:ID_PART_ENTRY_TYPE="):
+                    ptype = line.split("=", 1)[1].strip().lower()
+                    return ptype in ("0xef",
+                                     "c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+    except OSError:
+        pass
+    return False
+
+
+def _external_mount_roots(mounts=None):
+    """外接存储根：挂载表里的本地块盘挂载点（/vol00/HIKSEMI 这类）。
+
+    包用户无权遍历 /vol00，但挂载表可读；实际列目录/下载在已登录时走
+    fnOS 文件服务的 vol00/... 相对路径。EFI 系统分区不展示。
+    """
+    mounts = mounts if mounts is not None else _mount_entries()
+    out = []
+    for source, target, fstype in mounts:
+        t = target.rstrip("/")
+        if not t.startswith("/vol") or t.count("/") <= 1:
+            continue
+        if str(fstype or "") not in _DISK_FSTYPES:
+            continue
+        if _is_efi_partition(source):
+            continue
+        if t not in out:
+            out.append(t)
+    out.sort(key=lambda p: (0 if p.startswith("/vol00/") else 1, _name_key(os.path.basename(p))))
+    return out
+
+
+def _remote_external_roots(mounts=None):
+    """已登录文件服务时，外接存储的虚拟根列表（fnfile:vol00/HIKSEMI）。"""
+    if _files_api is None:
+        return []
+    return [_files_api.to_virtual_path(t.lstrip("/"))
+            for t in _external_mount_roots(mounts)]
+
+
+def _remote_allowed_roots(rs):
+    """文件服务会话在 TV 端允许浏览的全部相对根：个人目录 + 外接存储。"""
+    root_rel = str((rs or {}).get("root_rel") or "").strip("/")
+    roots = [root_rel] if root_rel else []
+    if _files_api is not None:
+        for vroot in _remote_external_roots():
+            rel = vroot[len(_files_api.PREFIX):]
+            if rel and rel not in roots:
+                roots.append(rel)
+    return roots
+
+
+def _remote_external_entries():
+    """外接存储分区根视图（虚拟路径条目）。"""
+    out = []
+    for vroot in _remote_external_roots():
+        rel = vroot[len(_files_api.PREFIX):]
+        entry = _entry(vroot, os.path.basename(rel), True, size=0, mtime=0)
+        entry["kind"] = "disk"
+        entry["sub"] = EXTERNAL_LABEL
+        out.append(entry)
+    out.sort(key=lambda e: _name_key(e["name"]))
+    return out
+
+
 def _partition_mount_entries(kind, roots=None, pr=None, mounts=None):
     """远程挂载 / 外接存储分区的根视图：列出**挂载点**，不展开其内容。
 
@@ -564,6 +647,16 @@ def _fmt_size(n):
     return ("%d " % v if v >= 100 or i == 0 else "%.1f " % v) + units[i]
 
 
+def _remote_session():
+    """文件服务远程登录态（TV 面板登录后可用），不可用返回 None。"""
+    if _files_api is None:
+        return None
+    try:
+        return _files_api.remote_session()
+    except Exception:
+        return None
+
+
 def partitions():
     """文件管理分区清单（对齐飞牛文件站左侧栏）。
 
@@ -571,15 +664,28 @@ def partitions():
     设备时也保留**（飞牛同样常驻这个入口，点进去是空列表），否则用户会
     以为分类丢了（真机反馈 2026-11-29：「三个分类只有两个」）。
 
+    「我的文件」在包用户模式下不可直接读 /vol1/<用户 uid>，TV 面板登录
+    NAS 文件服务后改走远程协议，分区根使用虚拟路径 fnfile:vol1/<uid>。
+
     返回 [{"key", "label", "root", "kind", "roots"}]。各分区可能聚合多个
     挂载根，``roots`` 给出全部根目录，``root`` 取首个。
     """
     parts = []
-    pr = personal_root()
-    if pr and _isdir_fast(pr):
+    rs = _remote_session()
+    if rs:
+        vroot = _files_api.to_virtual_path(rs.get("root_rel") or "")
         parts.append({"key": "personal", "label": PERSONAL_LABEL,
-                      "root": pr, "kind": "personal", "roots": [pr]})
-    _remote, disk = _group_roots(ROOTS, pr=pr)
+                      "root": vroot, "kind": "personal", "roots": [vroot]})
+        pr = None
+    else:
+        pr = personal_root()
+        if pr and _isdir_fast(pr):
+            parts.append({"key": "personal", "label": PERSONAL_LABEL,
+                          "root": pr, "kind": "personal", "roots": [pr]})
+    if rs:
+        disk = _remote_external_roots()
+    else:
+        _remote, disk = _group_roots(ROOTS, pr=pr)
     parts.append({"key": "external", "label": EXTERNAL_LABEL,
                   "root": disk[0] if disk else "", "kind": "external",
                   "roots": disk})
@@ -1159,6 +1265,15 @@ class Handler(BaseHTTPRequestHandler):
     def _api_list(self, q):
         part = (q.get("part") or [""])[0] or "personal"
         raw_path = (q.get("path") or [""])[0]
+        rs = _remote_session()
+        if rs and part == "external" and not raw_path:
+            return self._json(200, {"ok": True, "path": "", "root": "",
+                                    "parent": "", "label": EXTERNAL_LABEL,
+                                    "part": "external",
+                                    "entries": _remote_external_entries()})
+        if rs and (_files_api.is_remote_path(raw_path)
+                   or (part == "personal" and not raw_path)):
+            return self._api_remote_list(raw_path, rs)
         if not raw_path:
             # 远程挂载 / 外接存储分区根视图：列挂载点，点进去才看文件。
             if part in ("remote", "external"):
@@ -1205,6 +1320,58 @@ class Handler(BaseHTTPRequestHandler):
                          "mountRoot": mount_root, "mountName": mount_name,
                          "entries": entries})
 
+    def _api_remote_list(self, raw_path, rs):
+        """TV 面板登录 NAS 文件服务后的目录列表（个人目录 + 外接存储）。"""
+        root_rel = str(rs.get("root_rel") or "").strip("/")
+        if not root_rel:
+            return self._json(400, {"ok": False, "error": "文件管理器尚未登录"})
+        allowed = _remote_allowed_roots(rs)
+        vroot = _files_api.to_virtual_path(root_rel)
+        matched = root_rel
+        if raw_path:
+            rel = _files_api.virtual_to_rel(raw_path, allowed)
+            if not rel:
+                return self._json(400, {"ok": False, "error": "路径不可访问"})
+            for cand in allowed:
+                if rel == cand or rel.startswith(cand + "/"):
+                    matched = cand
+                    break
+        else:
+            rel = root_rel
+        try:
+            entries = _files_api.list_remote(rel, roots=allowed)
+        except Exception as exc:
+            code = 401 if exc.__class__.__name__ == "AuthExpired" else 502
+            return self._json(code, {"ok": False, "error": str(exc) or "无法读取目录"})
+        if matched == root_rel:
+            if rel == root_rel:
+                path_out = ""
+                parent_out = ""
+            else:
+                path_out = _files_api.to_virtual_path(rel)
+                parent_rel = rel.rsplit("/", 1)[0]
+                parent_out = "" if parent_rel == root_rel else _files_api.to_virtual_path(parent_rel)
+            return self._json(200, {
+                "ok": True, "path": path_out, "root": vroot,
+                "parent": parent_out, "label": PERSONAL_LABEL,
+                "part": "personal", "entries": entries,
+            })
+        mount_vroot = _files_api.to_virtual_path(matched)
+        if rel == matched:
+            path_out = mount_vroot
+            parent_out = ""
+        else:
+            path_out = _files_api.to_virtual_path(rel)
+            parent_rel = rel.rsplit("/", 1)[0]
+            parent_out = (mount_vroot if parent_rel == matched
+                          else _files_api.to_virtual_path(parent_rel))
+        return self._json(200, {
+            "ok": True, "path": path_out, "root": "",
+            "parent": parent_out, "label": EXTERNAL_LABEL,
+            "part": "external", "mountRoot": mount_vroot,
+            "mountName": os.path.basename(matched), "entries": entries,
+        })
+
     def _api_config(self):
         nas_url = ""
         if _ac is not None:
@@ -1216,6 +1383,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_stat(self, q):
         raw_path = (q.get("path") or [""])[0]
+        rs = _remote_session()
+        if rs and _files_api.is_remote_path(raw_path):
+            root_rel = str(rs.get("root_rel") or "").strip("/")
+            rel = _files_api.virtual_to_rel(raw_path, root_rel)
+            if not rel or rel == root_rel:
+                return self._json(400, {"ok": False, "error": "路径不可访问"})
+            parent_rel, name = rel.rsplit("/", 1)
+            try:
+                entries = _files_api.list_remote(parent_rel)
+            except Exception as exc:
+                return self._json(502, {"ok": False, "error": str(exc)})
+            hit = next((e for e in entries if e.get("name") == name), None)
+            if hit is None:
+                return self._json(404, {"ok": False, "error": "文件不存在"})
+            return self._json(200, {"ok": True, "entry": hit})
         abs_path = safe_resolve(raw_path)
         if abs_path is None:
             return self._json(400, {"ok": False, "error": "路径不可访问"})
@@ -1239,6 +1421,8 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- 文件流 ----------
     def _raw(self, q):
         raw_path = (q.get("path") or [""])[0]
+        if _files_api is not None and _files_api.is_remote_path(raw_path):
+            return self._raw_remote(raw_path)
         abs_path = safe_resolve(raw_path)
         if abs_path is None:
             return self._json(400, {"ok": False, "error": "路径不可访问"})
@@ -1293,6 +1477,63 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except OSError:
+            pass
+
+    def _raw_remote(self, raw_path):
+        """远程个人文件的 Range 代理：向 NAS 换签名 URL 后流式转发。"""
+        rs = _remote_session()
+        if not rs:
+            return self._json(401, {"ok": False, "error": "文件管理器尚未登录"})
+        allowed = _remote_allowed_roots(rs)
+        rel = _files_api.virtual_to_rel(raw_path, allowed)
+        if not rel or rel in allowed:
+            return self._json(400, {"ok": False, "error": "路径不可访问"})
+        try:
+            url = _files_api.remote_download_url(rel, roots=allowed)
+        except Exception as exc:
+            return self._json(502, {"ok": False, "error": str(exc) or "获取下载地址失败"})
+        headers = {"User-Agent": "fnos-tv-files"}
+        range_header = self.headers.get("Range")
+        if range_header:
+            headers["Range"] = range_header
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            resp = urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416:
+                cr = exc.headers.get("Content-Range") if exc.headers else None
+                return self._send(416, b"", "text/plain",
+                                  {"Content-Range": cr} if cr else None)
+            code = 404 if exc.code in (404, 410) else 502
+            return self._json(code, {"ok": False, "error": "文件读取失败"})
+        except Exception as exc:
+            return self._json(502, {"ok": False, "error": "文件读取失败：%s" % exc})
+        try:
+            with resp:
+                code = getattr(resp, "status", 200)
+                ctype = resp.headers.get("Content-Type") or mime_for(ext_of(rel))
+                length = resp.headers.get("Content-Length")
+                crange = resp.headers.get("Content-Range")
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                if length:
+                    self.send_header("Content-Length", length)
+                else:
+                    self.close_connection = True
+                self.send_header("Accept-Ranges", "bytes")
+                if crange:
+                    self.send_header("Content-Range", crange)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
             pass
 
     # ---------- 静态 ----------

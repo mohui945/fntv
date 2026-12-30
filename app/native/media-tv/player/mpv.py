@@ -29,10 +29,23 @@ class MpvError(Exception):
 class MpvPlayer:
     def __init__(self, wid: int, url: str, token: str = "", hwdec: str = "vaapi",
                  log_path: str | None = None, extra_args: list | None = None,
-                 start: float | None = None):
+                 start: float | None = None, headers: dict | None = None,
+                 cookie: str = ""):
         self.wid = wid
         self.url = url
         self.token = token
+        if headers is not None:
+            self._headers = dict(headers)
+        else:
+            self._headers = {}
+            if token:
+                self._headers["Authorization"] = token
+            if cookie:
+                self._headers["Cookie"] = cookie
+        if cookie and "Cookie" not in self._headers:
+            self._headers["Cookie"] = cookie
+        self._headers_lock = threading.Lock()
+        self._log_read_pos = 0
         # 不能叫 self.start：会覆盖 MpvPlayer.start() 方法，随后 mpv.start()
         # 变成调用 float → 'float' object is not callable。
         self.start_pos = start
@@ -107,8 +120,10 @@ class MpvPlayer:
         ]
         if self._decoder.get("device"):
             args.append("--vaapi-device=" + self._decoder["device"])
-        if self.token:
-            args.append("--http-header-fields=Authorization: %s" % self.token)
+        headers = self.headers()
+        if headers:
+            fields = ["%s: %s" % (k, v) for k, v in headers.items()]
+            args.append("--http-header-fields=" + ",".join(fields))
         # 起播定位交给 --start：等价于加载文件前就 seek，避免起播后立刻
         # 发 seek 时文件还没加载完而被 mpv 拒绝（续播从头开始）。
         if self.start_pos is not None and self.start_pos > 1.0:
@@ -117,8 +132,66 @@ class MpvPlayer:
         args.append(self.url)
         return args
 
+    def headers(self) -> dict:
+        with self._headers_lock:
+            return dict(self._headers)
+
+    def set_headers(self, headers: dict) -> bool:
+        """更新 mpv 请求头；运行中通过 IPC 热更新 http-header-fields。"""
+        new_headers = dict(headers or {})
+        with self._headers_lock:
+            changed = new_headers != self._headers
+            self._headers = new_headers
+            if "Authorization" in new_headers:
+                self.token = new_headers.get("Authorization", "")
+        if not changed:
+            return True
+        if self._sock is None or self.proc is None or self.proc.poll() is not None:
+            return True
+        fields = ["%s: %s" % (k, v) for k, v in new_headers.items()]
+        try:
+            msg = self.command_raw("set_property", "http-header-fields", fields,
+                                   timeout=2.0)
+        except MpvError:
+            return False
+        return bool(msg) and msg.get("error") == "success"
+
+    def log_tail(self, max_bytes: int = 2048) -> str:
+        try:
+            size = os.path.getsize(self.log_path)
+            with open(self.log_path, "rb") as fh:
+                fh.seek(max(0, size - int(max_bytes)))
+                return fh.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def read_new_log(self, max_bytes: int = 8192) -> str:
+        """返回自上次调用以来新增的 mpv 日志（用于发现流内 401）。"""
+        try:
+            size = os.path.getsize(self.log_path)
+        except OSError:
+            return ""
+        if size < self._log_read_pos:
+            self._log_read_pos = 0
+        start = max(self._log_read_pos, size - int(max_bytes))
+        if size <= start:
+            self._log_read_pos = size
+            return ""
+        try:
+            with open(self.log_path, "rb") as fh:
+                fh.seek(start)
+                data = fh.read(size - start)
+            self._log_read_pos = size
+            return data.decode("utf-8", "replace")
+        except OSError:
+            return ""
+
     def start(self, timeout: float = 12.0):
         self._stopped = False
+        try:
+            self._log_read_pos = os.path.getsize(self.log_path)
+        except OSError:
+            self._log_read_pos = 0
         log = open(self.log_path, "ab", buffering=0)
         log.write(("\n=== %s start wid=%s url=%s\n" % (time.strftime("%F %T"), self.wid, self.url[:160])).encode())
         env = dict(os.environ)
@@ -290,11 +363,19 @@ class MpvPlayer:
         """
         return False
 
-    def time_pos(self) -> float:
+    def time_pos(self):
+        """播放位置（秒）；mpv 尚未就绪或 IPC 超时返回 None，不伪造 0。
+
+        取值失败时若返回 0，影视TV 会把 OSD 进度条/时间从续播位置跳回 00:00，
+        下一拍再跳回来，表现为唤出的进度条不停闪。
+        """
         try:
-            return float(self.get_prop("time-pos", 0) or 0)
+            v = self.get_prop("time-pos", None)
+            if v is None:
+                return None
+            return max(0.0, float(v))
         except (TypeError, ValueError):
-            return 0.0
+            return None
 
     def duration(self) -> float:
         try:

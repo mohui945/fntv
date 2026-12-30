@@ -4,7 +4,20 @@
         "items": [
             {
                 "type": "tips",
-                "helpText": "卸载会停止老米TV桌面，并清理其面板配置、应用配置、日志、缓存与运行目录；不会卸载其他应用，红果短剧 TV 的观看记录/收藏会保留。"
+                "helpText": "卸载会停止老米TV桌面，不会卸载其他应用；红果短剧 TV 的观看记录/收藏始终保留。"
+            },
+            {
+                "type": "radio",
+                "field": "wizard_action",
+                "label": "是否同时清理应用配置与登录数据？",
+                "initValue": "clean",
+                "options": [
+                    { "label": "同时清理（默认）：删除面板配置、影视/相册/音乐TV 账号、缓存与运行目录", "value": "clean" },
+                    { "label": "保留配置：仅卸载程序，保留面板配置与各应用登录数据", "value": "keep" }
+                ],
+                "rules": [
+                    { "required": true, "message": "请选择卸载方式" }
+                ]
             }
         ]
     }

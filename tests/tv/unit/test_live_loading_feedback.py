@@ -80,6 +80,40 @@ def test_normal_playback_hides_gate():
     assert w._hidden == 1
 
 
+def test_first_frame_hides_gate_and_slows_poll():
+    """首帧就绪立即收遮罩并把轮询降回 900ms；起播阶段用 150ms 快轮询。"""
+    w = _win()
+    calls = []
+    w._play_watch = SimpleNamespace(setInterval=lambda ms: calls.append(ms))
+    w._play_started = time.monotonic() - 0.4
+    w._boot_at = time.monotonic() - 1.6
+
+    class M:
+        proc = SimpleNamespace(poll=lambda: None)
+
+        @staticmethod
+        def get_properties(names):
+            return {"idle-active": False, "video-format": "h264",
+                    "vo-configured": True, "pause": False,
+                    "paused-for-cache": False, "core-idle": False,
+                    "cache-buffering-state": 100, "cache-speed": 0,
+                    "demuxer-cache-time": 20.0, "time-pos": 0.1}
+
+    w.mpv = M()
+    w.mode = "buffering"
+    w._tick_play_state()
+    assert w._hidden == 1
+    assert calls and calls[-1] == 900
+
+
+def test_channel_ready_starts_play_immediately():
+    src = L.LiveWindow._poll_load.__code__.co_consts
+    import inspect
+    src = inspect.getsource(L.LiveWindow._poll_load)
+    assert "QTimer.singleShot(150" not in src
+    assert "self.play(start_idx)" in src
+
+
 def test_mpv_exit_shows_error_instead_of_black():
     w = _win()
 

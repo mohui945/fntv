@@ -91,7 +91,8 @@ def test_panel_save_keeps_default_mark(env):
     apps = [dict(a) for a in data["apps"]]
     for a in apps:                       # 模拟前端：只回传名字/url/icon
         a.pop("added_by", None)
-    apps.append({"name": "文件管理", "url": "http://127.0.0.1:8768/"})
+    apps.append({"name": "文件管理", "type": "native",
+                 "cmd": "/usr/local/bin/fnos-tv-file"})
 
     _save(["影视TV", "直播", "相册", "文件管理"], apps)
 
@@ -99,7 +100,7 @@ def test_panel_save_keeps_default_mark(env):
     marks = {a["name"]: a["added_by"] for a in after["apps"]}
     assert marks == {"影视TV": "default", "直播": "default",
                      "相册": "default", "音乐TV": "default",
-                     "文件管理": "user"}
+                     "文件管理器": "default", "文件管理": "user"}
 
 
 # ---------------------------------------------------------------- 保存 / 重启
@@ -108,7 +109,8 @@ def test_save_keeps_schema_and_migration_flag(env):
     """保存不能把 slim_migrated 弄丢，否则下次启动把用户加的项清回三默认。"""
     panel.ensure_tv_apps_conf()
     apps = [dict(a) for a in _read(env)["apps"]]
-    apps.append({"name": "文件管理", "url": "http://127.0.0.1:8768/"})
+    apps.append({"name": "文件管理", "type": "native",
+                 "cmd": "/usr/local/bin/fnos-tv-file"})
 
     _save(["影视TV", "直播", "相册", "文件管理"], apps)
     data = _read(env)
@@ -120,17 +122,17 @@ def test_save_keeps_schema_and_migration_flag(env):
     panel.sync_new_apps_into_conf()
     again = _read(env)
     assert [a["name"] for a in again["apps"]] == [
-        "影视TV", "直播", "相册", "音乐TV", "文件管理"], "重启后记录被改动了"
+        "影视TV", "直播", "相册", "音乐TV", "文件管理器", "文件管理"], "重启后记录被改动了"
 
 
 def test_added_three_survive_restart_with_order_and_icons(env):
     """验收：添加 3 个 → 重启 → 记录还是那 3 个，顺序和图标不变。"""
     panel.ensure_tv_apps_conf()
     apps = [dict(a) for a in _read(env)["apps"]]
-    for name, url, icon in (("文件管理", "http://127.0.0.1:8768/", "file.png"),
-                            ("音乐", "http://127.0.0.1:8769/", "music.png"),
-                            ("桌面面板", "http://127.0.0.1:8770/", "panel.png")):
-        apps.append({"name": name, "url": url, "icon": icon})
+    for name, cmd, icon in (("文件管理", "/usr/local/bin/fnos-tv-file", "file.png"),
+                            ("音乐", "/usr/local/bin/fnos-tv-music", "music.png"),
+                            ("桌面面板", "/usr/local/bin/fnos-tv-panel", "panel.png")):
+        apps.append({"name": name, "type": "native", "cmd": cmd, "icon": icon})
     home = ["影视TV", "文件管理", "音乐", "相册", "桌面面板"]
     _save(home, apps)
 
@@ -148,7 +150,7 @@ def test_added_three_survive_restart_with_order_and_icons(env):
     assert [(a["name"], a.get("icon")) for a in after["apps"]] == snapshot
     assert after["home"] == home, "用户排的首页顺序被改了"
     assert [a["added_by"] for a in after["apps"]] == [
-        "default", "default", "default", "default", "user", "user", "user"]
+        "default", "default", "default", "default", "default", "user", "user", "user"]
 
 
 # ---------------------------------------------------------------- 扫描
@@ -157,15 +159,17 @@ def test_scan_never_adds_and_never_fills_home(env):
     panel.ensure_tv_apps_conf()
     panel.sync_new_apps_into_conf()
     data = _read(env)
-    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
-    assert data["home"] == ["影视TV", "直播", "相册", "音乐TV"], "首页不许自动补齐到 5 格"
+    assert [a["name"] for a in data["apps"]] == [
+        "影视TV", "直播", "相册", "音乐TV", "文件管理器"]
+    assert data["home"] == [
+        "影视TV", "直播", "相册", "音乐TV", "文件管理器"], "首页默认五格由默认清单填满"
 
 
 def test_scan_keeps_unavailable_entry(env, monkeypatch):
     """应用暂时用不了（升级中 / 端口没监听）时，记录保留，装回来就自动恢复。"""
     panel.ensure_tv_apps_conf()
     apps = [dict(a) for a in _read(env)["apps"]]
-    apps.append({"name": "音乐", "url": "http://127.0.0.1:8769/"})
+    apps.append({"name": "音乐", "type": "native", "cmd": "/usr/local/bin/fnos-tv-music"})
     _save(["影视TV", "直播", "相册", "音乐"], apps)
 
     monkeypatch.setattr(panel, "tv_entry_available", lambda e: False)
@@ -181,17 +185,20 @@ def test_scan_updates_icon_in_place(env, monkeypatch):
     """扫描可以刷新已添加项的图标，但不能动顺序、不能新增。"""
     panel.ensure_tv_apps_conf()
     apps = [dict(a) for a in _read(env)["apps"]]
-    apps.append({"name": "音乐", "url": "http://127.0.0.1:8769/"})
+    apps.append({"name": "音乐", "type": "native", "cmd": "/usr/local/bin/fnos-tv-music"})
     _save(["影视TV", "直播", "相册", "音乐"], apps)
 
-    monkeypatch.setattr(panel, "backfill_app_icons",
-                        lambda app_list: sum(1 for a in app_list
-                                             if a.get("name") == "音乐"
-                                             and not a.setdefault("icon", "music.png")))
+    def _fake_backfill(app_list):
+        for a in app_list:
+            if a.get("name") == "音乐":
+                a["icon"] = "music.png"
+                return 1
+        return 0
+    monkeypatch.setattr(panel, "backfill_app_icons", _fake_backfill)
     panel.sync_new_apps_into_conf()
     data = _read(env)
     assert [a["name"] for a in data["apps"]] == [
-        "影视TV", "直播", "相册", "音乐TV", "音乐"]
+        "影视TV", "直播", "相册", "音乐TV", "文件管理器", "音乐"]
     assert data["apps"][-1]["icon"] == "music.png"
 
 
@@ -209,16 +216,16 @@ def test_migration_runs_once_only(env):
 
     panel.ensure_tv_apps_conf()
     assert [a["name"] for a in _read(env)["apps"]] == [
-        "影视TV", "直播", "相册", "音乐TV"]
+        "影视TV", "直播", "相册", "音乐TV", "文件管理器"]
 
     apps = [dict(a) for a in _read(env)["apps"]]
-    apps.append({"name": "音乐", "url": "http://127.0.0.1:8769/"})
+    apps.append({"name": "音乐", "type": "native", "cmd": "/usr/local/bin/fnos-tv-music"})
     _save(["影视TV", "直播", "相册", "音乐"], apps)
 
     panel.ensure_tv_apps_conf()
     panel.sync_new_apps_into_conf()
     assert [a["name"] for a in _read(env)["apps"]] == [
-        "影视TV", "直播", "相册", "音乐TV", "音乐"], "迁移做了第二次，把用户加的项清了"
+        "影视TV", "直播", "相册", "音乐TV", "文件管理器", "音乐"], "迁移做了第二次，把用户加的项清了"
 
 
 # ---------------------------------------------------------------- 接口行为
@@ -245,8 +252,10 @@ def test_old_records_get_origin_backfilled_once(env):
                   "cmd": panel.MEDIA_TV_RUN, "icon": "media.png"},
                  {"name": "直播", "type": "native",
                   "cmd": panel.LIVE_NATIVE_RUN, "icon": "live.png"},
-                 {"name": "相册", "url": "http://127.0.0.1:8766/"},
-                 {"name": "音乐", "url": "http://127.0.0.1:8769/"}],
+                 {"name": "相册", "type": "native",
+                  "cmd": panel.ALBUM_NATIVE_RUN},
+                 {"name": "音乐", "type": "native",
+                  "cmd": "/usr/local/bin/fnos-tv-music"}],
     }
     env.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
 

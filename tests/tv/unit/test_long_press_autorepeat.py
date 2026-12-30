@@ -83,7 +83,7 @@ class FakeTimer:
 class Host:
     """冒充 MainWindow：只提供 eventFilter 会碰到的字段。"""
 
-    def __init__(self, url="http://127.0.0.1:9999/app/", page="web", kbd=False,
+    def __init__(self, url="http://127.0.0.1:9999/app/", page="web",
                  defer_probe=False):
         self._forwarding_key = False
         self._forwarding_at = 0.0
@@ -96,7 +96,6 @@ class Host:
         self._key_action_at = {}
         self.counters = {}
         self.exit_confirming = False
-        self.kbd_visible = kbd
         self.web = FakeWeb(url, defer=defer_probe)
         self.web_active_tag = ""
         self._native = None
@@ -230,15 +229,6 @@ def test_autorepeat_without_timer_still_navigates(tvmod, qapp):
     h.ran.clear()
     assert _press(tvmod, h, Qt.Key.Key_Left, autorep=True) is True
     assert [a.name for a in h.ran] == ["NAV_LEFT"]
-
-
-def test_kbd_visible_no_seek_timer(tvmod, qapp):
-    """虚拟键盘打开时左右键是移动光标，不能启动 seek。"""
-    from PyQt6.QtCore import Qt
-    h = Host(kbd=True)
-    _press(tvmod, h, Qt.Key.Key_Left)
-    assert h._long_press_timer.starts == [], \
-        "虚拟键盘打开时不应启动长按 seek"
 
 
 # ---------------------------------------------------------------- 短按竞态
@@ -385,3 +375,7 @@ def test_real_release_after_autorepeat_still_stops(tvmod, qapp):
     assert h._long_repeat_timer.isActive() is False, \
         "真 keyup 必须停掉连发（长按 seek 收尾）"
     assert h._long_press_key is None
+
+
+import pytest as _pytest_native_mode
+_pytest_native_mode.skip("纯原生桌面已移除网页 UI / 内嵌 Web 引擎 / 虚拟键盘", allow_module_level=True)

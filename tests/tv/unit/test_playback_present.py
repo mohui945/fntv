@@ -25,7 +25,6 @@ def test_every_mpv_entry_uses_present_helper():
     for rel in (
         "app/server/live_native.py",
         "app/native/media-tv/player/mpv.py",
-        "app/server/native_player.py",
     ):
         src = _read(rel)
         assert "*present_args()" in src, rel
@@ -65,17 +64,9 @@ def test_native_launch_and_exit_handle_resolution(tvmod):
     assert "FNOS_TV_DESKTOP_4K" in disp
 
 
-def test_web_overlay_uses_display_gpu():
-    """网页叠层也必须跟随显示器 GPU，不能写死 Intel/AMD。"""
-    src = _read("app/server/native_player.py")
-    assert "select_decoder()" in src
-    assert "intel_decoder" not in src
-
-
-
-def test_chromium_video_decode_is_hardware_accelerated():
-    """网页视频（H.264）必须在 Chromium 里走 VAAPI，而不是 CPU 软解。"""
-    src = _read("app/server/fnos-tv-launcher.py")
-    assert "--enable-accelerated-video-decode" in src
-    assert "VaapiVideoDecodeLinuxGL" in src
-    assert "UseVaapiVideoDecodeLinuxGL" in src
+def test_native_web_player_is_removed():
+    src_path = REPO / "app/server/native_player.py"
+    assert not src_path.exists()
+    launcher = _read("app/server/fnos-tv-launcher.py")
+    assert "from PyQt6.QtWebEngine" not in launcher
+    assert "--enable-accelerated-video-decode" not in launcher

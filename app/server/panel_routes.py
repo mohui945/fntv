@@ -32,9 +32,11 @@ _API_TITLES = {
     "/api/remote/cmd": "处理手机遥控命令",
     "/api/remote/voice": "处理手机语音指令",
     "/api/remote/devices": "保存遥控设备/分组设置",
-    "/api/mediatv/save": "保存影视TV设置",
+    "/api/mediatv/save": "保存影视TV播放设置",
     "/api/mediatv/logout": "退出影视TV登录",
-    "/api/mediatv/login": "登录影视TV",
+    "/api/mediatv/login": "保存并登录影视TV",
+    "/api/files/login": "保存并登录文件管理器",
+    "/api/files/logout": "退出文件管理器登录",
     "/api/music/test": "测试音乐TV连接",
     "/api/music/save": "保存并登录音乐TV",
     "/api/music/settings": "保存音乐TV设置",
@@ -504,6 +506,7 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         "/api/diag-log": "_get_diag_log",
         "/api/hw-drivers": "_get_hw_drivers",
         "/api/mediatv": "_get_mediatv",
+        "/api/files": "_get_files",
         "/api/music/state": "_get_music_state",
         "/api/ai/status": "_get_ai_status",
         "/api/tts/status": "_get_tts_status",
@@ -533,6 +536,8 @@ class Handler(_P.SystemRoutesMixin, _P.MediaRoutesMixin,
         "/api/mediatv/save": "_post_mediatv_save",
         "/api/mediatv/logout": "_post_mediatv_logout",
         "/api/mediatv/login": "_post_mediatv_login",
+        "/api/files/login": "_post_files_login",
+        "/api/files/logout": "_post_files_logout",
         "/api/music/test": "_post_music",
         "/api/music/save": "_post_music",
         "/api/music/settings": "_post_music",
@@ -1483,6 +1488,31 @@ def _sync_new_apps_into_conf_unlocked():
     # 来也不会自己回来。现在条目一律保留，可用性由桌面端渲染时判断
     # （launcher 的 filter_available），不可用的记录只记一条日志。
     apps = [a for a in apps if isinstance(a, dict)]
+    # 纯原生模式：第二页清单由已安装原生应用自动决定（不再靠面板手动增删）。
+    # native_catalog 会丢弃网页/非原生旧条目，并自动追加应用中心里带原生
+    # 启动器的应用；卸载后 added_by=auto 的条目下一次同步自动回收。
+    try:
+        catalog = _P.native_catalog(apps)
+    except Exception as exc:                        # noqa: BLE001
+        _P.log("同步原生应用清单失败：%r" % (exc,))
+        catalog = apps
+    if catalog != apps:
+        old_names = [str(a.get("name") or "") for a in apps]
+        new_names = [str(a.get("name") or "") for a in catalog]
+        added = [n for n in new_names if n not in old_names]
+        removed = [n for n in old_names if n and n not in new_names]
+        log_bits = []
+        if added:
+            log_bits.append("新增 %s" % "、".join(added[:8]))
+        if removed:
+            log_bits.append("移除 %s" % "、".join(removed[:8]))
+        if log_bits:
+            _P.log("电视原生应用清单自动同步：%s" % "；".join(log_bits))
+        apps = catalog
+        data["apps"] = apps
+        catalog_changed = True
+    else:
+        catalog_changed = False
     dead = [str(a.get("name") or "?") for a in apps
             if not _P.tv_entry_available(a)]
     if dead:
@@ -1570,7 +1600,7 @@ def _sync_new_apps_into_conf_unlocked():
         origin_fixed = 0
     # 这里刻意**不补**默认项：补只在安装/升级入口（ensure_tv_apps_conf）做一次。
     # 每分钟的 sync 也补的话，用户在面板里删掉的应用下一分钟就自己回来了。
-    if home_changed or fixed_icons or origin_fixed or webconfig_fixed:
+    if home_changed or fixed_icons or origin_fixed or webconfig_fixed or catalog_changed:
         _P._tv_apps_write(home, apps)
         if fixed_icons:
             _P.log("已为 %d 个应用补上应用中心图标" % fixed_icons)
@@ -1902,6 +1932,7 @@ SECRET_PATHS = frozenset((
     "/api/app-start",          # 以 root 启动任意已装包
     "/api/install",            # 以 root 装 fpk
     "/api/mediatv/login",      # 写 NAS 账号口令
+    "/api/files/login",        # 写文件管理器 NAS 账号口令
     "/api/mediatv/save",       # 写影视服务器地址/凭据
     "/api/music/save",         # 写音乐TV 服务器地址/凭据（原 18631 并入）
     "/api/tv-plugins/upload",  # 审计 FNTV-15：上传即安装插件，等于让桌面

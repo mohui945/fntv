@@ -41,7 +41,8 @@ def test_launcher_imports_apps_instead_of_redefining():
     for name in ("nas_app_installed", "port_installed", "app_available",
                  "filter_available", "_native_path_ok", "_native_argv"):
         assert name not in top_defs, name
-    assert "from fnos_tv_launcher_apps import _native_argv, filter_available" in src
+    assert "from fnos_tv_launcher_apps import (" in src
+    assert "_native_argv, filter_available" in src
 
 
 def test_nas_app_installed_uses_injected_dirs(tmp_path):
@@ -107,9 +108,9 @@ def test_filter_available_filters_and_dedupes_by_type():
     out = apps.filter_available(
         items, available_fn=lambda url: "8767" not in str(url))
     names = [x["name"] for x in out]
-    assert names == ["相册", "直播", "插件A", "插件B"]
-    assert out[0]["icon"] == "album.png"
-    assert out[1]["cmd"] == "/usr/local/bin/a"
+    # 纯原生模式：旧网页条目（相册 URL 等）一律不进桌面清单
+    assert names == ["直播", "插件A", "插件B"]
+    assert out[0]["cmd"] == "/usr/local/bin/a"
 
 
 def test_native_path_rules_are_explicit_and_strict():
@@ -133,6 +134,56 @@ def test_native_argv_rejects_shell_and_traversal():
     assert apps._native_argv("/usr/local/bin/tool " + " ".join(["a"] * 32)) is None
     assert apps._native_argv("/opt/tool -x", path_ok=lambda p: p.startswith("/opt/")) == [
         "/opt/tool", "-x"]
+
+
+def test_tv_status_native_app_is_not_reported_as_home():
+    class P:
+        def page_name(self):
+            return "home"
+        _native_proc = object()
+        _current_app_name = "音乐TV"
+        _native_title = "算你狠 - 陈小春"
+    st = apps.tv_status_snapshot(P())
+    assert st == {"mode": "app", "page": "native", "app": "音乐TV",
+                  "content": "算你狠 - 陈小春", "playing": True}
+
+    class Home:
+        def page_name(self):
+            return "home"
+        _native_proc = None
+    assert apps.tv_status_snapshot(Home()) == {
+        "mode": "home", "page": "home", "app": "", "content": "", "playing": False}
+
+
+def test_tv_status_tick_keeps_voice_track_when_window_title_is_app_name(monkeypatch):
+    class W:
+        _native_proc = object()
+        _current_app_name = "音乐TV"
+        _native_title = "算你狠 - 陈小春"
+    monkeypatch.setattr(apps, "_active_window_title", lambda w: "音乐tv")
+    apps.tv_status_tick(W())
+    assert W._native_title == "算你狠 - 陈小春"
+    st = apps.tv_status_snapshot(W())
+    assert st["app"] == "音乐TV" and st["content"] == "算你狠 - 陈小春"
+    # 普通原生应用的真实窗口标题仍会覆盖
+    class W2(W):
+        _current_app_name = "影视TV"
+        _native_title = ""
+    monkeypatch.setattr(apps, "_active_window_title", lambda w: "流浪地球 - mpv")
+    w2 = W2()
+    apps.tv_status_tick(w2)
+    assert w2._native_title == "流浪地球"
+
+
+def test_native_display_name_and_music_voice_title():
+    assert apps.native_display_name("语音启动",
+                                    "/usr/local/bin/fnos-tv-voice-music.py --query x") == "音乐TV"
+    assert apps.native_display_name("音乐TV", "/usr/local/bin/fn-music-tv") == "音乐TV"
+    assert apps.native_display_name("影视TV", "/usr/local/bin/fnos-tv-media-run") == "影视TV"
+    assert apps.clean_media_title("音乐tv", "音乐TV") == ""
+    assert apps.parse_music_voice_title(
+        "[music-voice] 算你狠 - 陈小春 (scanned 7540)\n") == "算你狠 - 陈小春"
+    assert apps.parse_music_voice_title("other\n") == ""
 
 
 def test_deployment_chain_lists_apps_module():

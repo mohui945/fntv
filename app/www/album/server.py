@@ -2,11 +2,11 @@
 """fnos TV 相册后端：把飞牛相册 API 包成 TV 前端可直接用的 HTTP 服务。
 
 端口 8766。职责：
-  1. 读 Chromium 档案里的会话 cookie + 生成 authx 签名，代理飞牛相册接口
+  1. 纯 Python 登录拿到 ost 会话 + 生成 authx 签名，代理飞牛相册接口
   2. 提供按日期分组的照片列表 / 缩略图 / 原图
   3. 托管 TV 前端静态资源
 
-不依赖第三方库。会话来自 TV 启动器（QtWebEngine）的登录态。
+不依赖第三方库。会话来自纯 Python 登录（album_client / fnos_login）。
 """
 
 import os, sys
@@ -53,6 +53,7 @@ try:
         _save_cookie_cache,
         set_session_cookie,
         read_nas_url_file,
+        prewarm_session,
     )
 except Exception as _imp_err:  # 部署目录里客户端与后端同目录
     print("[album] 依赖导入失败：%r" % (_imp_err,), flush=True)
@@ -65,6 +66,7 @@ except Exception as _imp_err:  # 部署目录里客户端与后端同目录
     refresh_cookies = None
     start_cookie_refresher = None
     read_nas_url_file = None
+    prewarm_session = None
 
 # 记住的账号口令（TV 是家用单机 kiosk：文件 0600、只允许本机页面读取）
 NAS_HOST = ""
@@ -78,11 +80,6 @@ def _nas_host():
     except Exception:
         return ""
 
-
-try:
-    import cdp_cookies
-except ImportError:
-    cdp_cookies = None
 
 try:
     import tvuser
@@ -351,13 +348,10 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _emit_auto_login(self, back="/"):
-        """用已保存的凭据**服务端**登录，然后把会话写回浏览器。
+        """用已保存的凭据服务端登录（纯 Python），然后 302 回站内页面。
 
-        审计 v2 F-09（2026-12-09）：原来这里把 NAS 密码拼进 302 的 Location
-        （`/login#tvu=<user>&tvp=<pass>`），只要有人能触发这个跳转（curl 伪造
-        Referer 即可），密码就落进浏览器历史/地址栏/崩溃快照。现在完全不走
-        登录页：后端自己登录（`ensure_server_session`，0.1 秒级），再把这个
-        ost 注入 Chromium，最后 302 回相册自己的页面。URL 里只有页码。
+        不再写 Chromium cookie：会话只存在于 album_client 的缓存，后续请求
+        直接由后端读取。URL 里不带任何账号密码。
         """
         if not self._referer_is_album():
             return self._json(403, {"ok": False, "error": "forbidden"})
@@ -371,16 +365,6 @@ class Handler(BaseHTTPRequestHandler):
             ok = bool(ensure_server_session(force=True))
         except Exception:
             traceback.print_exc()
-        if ok:
-            # 同步写回浏览器 cookie，避免后续刷新读到旧会话
-            try:
-                if cdp_cookies is not None and read_cookies:
-                    ck = read_cookies()
-                    host = _nas_host()
-                    if ck and host:
-                        cdp_cookies.write_cookies(host, ck)
-            except Exception:
-                traceback.print_exc()
         dest = "http://127.0.0.1:%d%s" % (PORT, back)
         dest += ("&" if "?" in dest else "?") + ("justlogin=1" if ok else "loginfail=1")
         self.send_response(302)
@@ -498,8 +482,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             r = _fetch()
         except AlbumAuthError:
-            # 会话过期：反复重读 cookie 再试几次——刚在浏览器里登录完时，
-            # Chromium 落盘 cookie 有几百毫秒延迟，太早判定会误报「未登录」。
+            # 会话过期：先重读缓存再试，仍 401 就纯 Python 重登一次。
             r = None
             for attempt in range(4):
                 if refresh_cookies is None:
@@ -678,81 +661,42 @@ def _ensure_static_readable():
 def ensure_server_session(force=False):
     """没有会话（或 force=True 时会话已失效）时用相册保存的账号密码服务端直接登录。
 
-    这是「零登录页」的关键：不再依赖浏览器登录页和 Chromium 落盘，
-    后端自己拿到 ost（登录返回的 token 就是 ost cookie）。
+    这是「零登录页」的关键：后端纯 Python 登录拿到 ost（即 ost cookie），
+    不依赖浏览器、Chromium 或 CDP。
     """
     try:
         cur = read_cookies() if read_cookies else ""
         if not force and has_session and has_session(cur):
             return True
         creds = load_creds()
-        if not creds or fnos_login is None:
+        if not creds:
             return False
-        ck = fnos_login(detect_nas_url(), creds.get("username", ""),
-                        creds.get("password", ""))
-        if not ck:
+        ok = False
+        if prewarm_session is not None:
+            ok = prewarm_session(detect_nas_url(), creds.get("username", ""),
+                                 creds.get("password", ""), login_fn=fnos_login)
+        if not ok:
+            if fnos_login is None:
+                return False
+            ck = fnos_login(detect_nas_url(), creds.get("username", ""),
+                            creds.get("password", ""))
+            ok = bool(ck)
+            if ok:
+                try:
+                    if set_session_cookie is not None:
+                        set_session_cookie(ck)
+                    else:
+                        _save_cookie_cache(ck)
+                except Exception:
+                    pass
+        if not ok:
             print("[album] 服务端登录失败（账号密码或网络问题）", flush=True)
             return False
-        try:
-            if set_session_cookie is not None:
-                set_session_cookie(ck)
-            else:
-                _save_cookie_cache(ck)
-        except Exception:
-            pass
         print("[album] 服务端登录成功（纯 Python，无需浏览器）", flush=True)
         return True
     except Exception as exc:
         print("[album] 服务端登录异常：%r" % (exc,), flush=True)
         return False
-
-
-def start_cookie_injector():
-    """开机把相册自己的 NAS 会话 cookie 注入回 Chromium。
-
-    只注入相册自己的 ost/osrt，不代取影视TV、音乐TV 或第三方应用的 token。
-    """
-    def _loop():
-        import time as _t
-        host = _nas_host()
-        for _ in range(45):                      # 最多 90 秒
-            try:
-                if cdp_cookies is None:
-                    return
-                if not cdp_cookies.available():
-                    _t.sleep(2)
-                    continue
-                cur = cdp_cookies.read_cookies(host) if host else ""
-                if cur and ("ost=" in cur or "osrt=" in cur):
-                    return
-                cached = ""
-                try:
-                    with open(COOKIE_CACHE_FILE, encoding="utf-8") as fh:
-                        cached = fh.read().strip()
-                except OSError:
-                    cached = ""
-                if not cached and fnos_login and host:
-                    creds = load_creds()
-                    if creds:
-                        cached = fnos_login(
-                            detect_nas_url(), creds.get("username", ""),
-                            creds.get("password", ""))
-                        if cached:
-                            try:
-                                _save_cookie_cache(cached)
-                            except Exception:
-                                pass
-                if cached:
-                    n = cdp_cookies.write_cookies(host, cached)
-                    if n:
-                        print("[album] 相册会话 cookie 注入完成（%d 个）" % n,
-                              flush=True)
-                        return
-            except Exception:
-                pass
-            _t.sleep(2)
-
-    threading.Thread(target=_loop, name="cookie-inject", daemon=True).start()
 
 
 def _warm_session():
@@ -763,9 +707,7 @@ def _warm_session():
             # osrt 时列表接口会 401。与其等第一个请求去踩 401 再补登（3.7 秒），
             # 不如启动时就换成新的。
             ensure_server_session(force=True)
-            start_cookie_refresher()      # 后台每 30s 刷新一次会话 cookie
-            start_cookie_injector()       # 开机把缓存 cookie 注入 Chromium（免登录）
-            refresh_cookies()             # 启动时先同步读一次，首个请求不用等
+            start_cookie_refresher()      # 后台定期探测缓存（已无浏览器注入）
     except Exception:
         traceback.print_exc()
     finally:
@@ -775,8 +717,7 @@ def _warm_session():
 def main():
     _ensure_static_readable()
     # 先把端口绑上，再做会话预热。
-    # 真机 2026-11-29：相册打不开，电视上是 Chromium 的
-    # 「127.0.0.1 拒绝连接 / ERR_CONNECTION_REFUSED」。原因是预热全都排在
+    # 历史教训：预热全都排在
     # bind 之前同步执行，而 ensure_server_session() 要打 NAS，那一次慢了十几
     # 秒，端口一直没监听；启动器等 6 秒就照旧加载页面，于是只剩错误页
     #（而且那个错误页不会自己重试）。现在 bind 和预热解耦，端口立刻可用，

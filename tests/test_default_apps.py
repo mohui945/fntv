@@ -39,32 +39,38 @@ def conf_env(tmp_path, monkeypatch):
     monkeypatch.setattr(panel, "TV_APPS_CONF", str(etc / "tv_apps.json"))
     monkeypatch.setattr(panel, "sync_tv_conf_mirror", lambda *a, **k: None)
     monkeypatch.setattr(panel, "log", logs.append)
+    # 自动发现单独有测试；这些用例只验证默认清单/迁移，不受宿主 /var/apps 影响
+    monkeypatch.setattr(panel, "discover_installed_apps", lambda: [])
     return etc / "tv_apps.json", logs
 
 
 def test_default_is_three_apps():
     d = panel.default_tv_apps()
-    assert [a["name"] for a in d["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
-    assert d["home"] == ["影视TV", "直播", "相册", "音乐TV"]
+    assert [a["name"] for a in d["apps"]] == ["影视TV", "直播", "相册", "音乐TV", "文件管理器"]
+    assert d["home"] == ["影视TV", "直播", "相册", "音乐TV", "文件管理器"]
     assert d["schema"] == panel.TV_APPS_SCHEMA
     assert d.get("defaults_rev") == panel.TV_DEFAULTS_REV
     # 原生入口必须带 cmd，否则启动器当网页打开是空白页
     by = {a["name"]: a for a in d["apps"]}
     assert by["影视TV"].get("type") == "native" and by["影视TV"].get("cmd")
     assert by["直播"].get("type") == "native" and by["直播"].get("cmd")
-    assert by["相册"].get("url")
+    assert by["相册"].get("type") == "native"
+    assert by["相册"].get("cmd") == panel.ALBUM_NATIVE_RUN
     assert by["音乐TV"].get("type") == "native"
     assert by["音乐TV"]["cmd"] == panel.MUSIC_TV_RUN
     assert by["音乐TV"]["icon"] == "music.png"
     assert by["音乐TV"].get("voice")
+    assert by["文件管理器"]["type"] == "native"
+    assert by["文件管理器"]["cmd"] == panel.FILES_NATIVE_RUN
+    assert by["文件管理器"]["icon"] == "files.png"
 
 
 def test_fresh_install_writes_three(conf_env):
     path, logs = conf_env
     panel.ensure_tv_apps_conf()
     data = json.load(open(path, encoding="utf-8"))
-    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
-    assert any("默认四个应用" in m for m in logs)
+    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐TV", "文件管理器"]
+    assert any("默认五个应用" in m for m in logs)
 
 
 def test_old_catalog_is_collapsed_once_with_backup(conf_env):
@@ -91,8 +97,8 @@ def test_old_catalog_is_collapsed_once_with_backup(conf_env):
     panel.ensure_tv_apps_conf()
 
     data = json.load(open(path, encoding="utf-8"))
-    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
-    assert data["home"] == ["影视TV", "直播", "相册", "音乐TV"]
+    assert [a["name"] for a in data["apps"]] == ["影视TV", "直播", "相册", "音乐TV", "文件管理器"]
+    assert data["home"] == ["影视TV", "直播", "相册", "音乐TV", "文件管理器"]
     assert data["schema"] == panel.TV_APPS_SCHEMA
     bak = json.load(open(str(path) + ".v1.bak", encoding="utf-8"))
     assert len(bak["apps"]) == 9, "备份必须是整份老清单，一条不丢"
@@ -107,17 +113,17 @@ def test_migration_runs_once_and_keeps_user_added(conf_env):
         "schema": panel.TV_APPS_SCHEMA,
         "slim_migrated": True,
         "nas_url": "", "hwaccel": True,
-        "home": ["影视TV", "百度网盘"],
+        "home": ["影视TV", "我的工具"],
         "apps": [{"name": "影视TV", "type": "native", "cmd": panel.MEDIA_TV_RUN},
-                 {"name": "百度网盘", "url": "{nas}/app-baidu-netdisk?ver=0.0.1"}],
+                 {"name": "我的工具", "type": "native", "cmd": "/usr/local/bin/fnos-tv-tool"}],
     }
     path.write_text(json.dumps(mine, ensure_ascii=False), encoding="utf-8")
 
     panel.ensure_tv_apps_conf()
 
     after = json.load(open(path, encoding="utf-8"))
-    assert [a["name"] for a in after["apps"]] == ["影视TV", "百度网盘"]
-    assert after["home"] == ["影视TV", "百度网盘"]
+    assert [a["name"] for a in after["apps"]] == ["影视TV", "我的工具"]
+    assert after["home"] == ["影视TV", "我的工具"]
     assert not os.path.exists(str(path) + ".v1.bak"), "已迁移过的清单不该再备份"
 
 
@@ -138,7 +144,7 @@ def test_schema_written_by_save_does_not_block_migration(conf_env):
     panel.sync_new_apps_into_conf()          # 同步循环里也要能收敛
 
     after = json.load(open(path, encoding="utf-8"))
-    assert [a["name"] for a in after["apps"]] == ["影视TV", "直播", "相册", "音乐TV"]
+    assert [a["name"] for a in after["apps"]] == ["影视TV", "直播", "相册", "音乐TV", "文件管理器"]
     assert after.get("slim_migrated") is True
     assert any("收敛为默认应用" in m for m in logs)
 
@@ -159,13 +165,14 @@ def test_manual_save_keeps_migration_flag(conf_env):
     panel.migrate_tv_apps_schema()            # 已迁移（空操作）
     panel._tv_apps_write(["影视TV"], [{"name": "影视TV", "type": "native",
                                        "cmd": panel.MEDIA_TV_RUN},
-                                      {"name": "百度网盘", "url": "{nas}/app-baidu-netdisk"}])
+                                      {"name": "我的工具", "type": "native",
+                                       "cmd": "/usr/local/bin/fnos-tv-tool"}])
     after = json.load(open(path, encoding="utf-8"))
     assert after.get("slim_migrated") is True, "保存把标记丢了"
     assert len(after["apps"]) == 2
     panel.ensure_tv_apps_conf()               # 再启动一次：不能清掉百度网盘
     again = json.load(open(path, encoding="utf-8"))
-    assert [a["name"] for a in again["apps"]] == ["影视TV", "百度网盘"]
+    assert [a["name"] for a in again["apps"]] == ["影视TV", "我的工具"]
 
 
 def test_default_apps_pinned_to_third_row():
@@ -175,9 +182,10 @@ def test_default_apps_pinned_to_third_row():
     assert by["相册"]["pos"] == [1, 2]
     assert by["直播"]["pos"] == [2, 2]
     assert by["音乐TV"]["pos"] == [3, 2]
-    # 四个都要在第三排在视觉上连成一排，且互不重叠
+    assert by["文件管理器"]["pos"] == [4, 2]
+    # 五个都要在第三排在视觉上连成一排，且互不重叠
     xs = sorted(a["pos"][0] for a in by.values())
-    assert xs == [0, 1, 2, 3]
+    assert xs == [0, 1, 2, 3, 4]
     assert {a["pos"][1] for a in by.values()} == {2}
 
 
@@ -188,7 +196,7 @@ def test_default_apps_plan_lands_on_third_row():
     placed, _holes = tv_home_grid.plan_home_grid(d["home"], d["apps"])
     pos = {p["app"]["name"]: (p["x"], p["y"]) for p in placed}
     assert pos == {"影视TV": (0, 2), "相册": (1, 2), "直播": (2, 2),
-                   "音乐TV": (3, 2)}
+                   "音乐TV": (3, 2), "文件管理器": (4, 2)}
     assert all(p["pinned"] for p in placed), "默认项应该是钉住的"
 
 
@@ -258,10 +266,12 @@ def test_old_three_defaults_get_music_tv_once(conf_env):
     panel.ensure_tv_apps_conf()
 
     after = json.load(open(path, encoding="utf-8"))
-    assert after["home"] == ["影视TV", "直播", "相册", "音乐TV"]
+    assert after["home"] == ["影视TV", "直播", "相册", "音乐TV", "文件管理器"]
     by = {a["name"]: a for a in after["apps"]}
     assert by["音乐TV"]["cmd"] == panel.MUSIC_TV_RUN
     assert by["音乐TV"]["pos"] == [3, 2]
+    assert by["文件管理器"]["cmd"] == panel.FILES_NATIVE_RUN
+    assert by["文件管理器"]["pos"] == [4, 2]
     assert after["defaults_rev"] == panel.TV_DEFAULTS_REV
 
     # 用户之后自己删掉音乐TV，后续启动不能再加回来

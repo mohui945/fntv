@@ -55,17 +55,50 @@ class PlaybackController(QObject):
         self._timer.setInterval(400)
         self._timer.timeout.connect(self._poll)
         self._timer.start()
+        # mpv 进程延迟到第一次真正播放前再启动：启动音乐TV 时不需要先把音频
+        # 后端拉起来等 IPC 就绪，窗口能更快显示；等待播放期间同样能省一个 mpv
+        # 进程的内存。鉴权头先记在 MpvAudio 里，_ensure_mpv() 启动后套用。
+        self._pending_af = None
+        self._mpv_started = False
         try:
             self.mpv.set_headers(ctx.api.stream_headers())
-            self.mpv.start()
-        except Exception as e:  # mpv 缺失时不阻塞 UI
-            print("[playback] mpv 启动失败:", e, flush=True)
+        except Exception as e:
+            print("[playback] 鉴权头初始化失败:", e, flush=True)
         # 音效是 mpv 的全局 af 属性：启动时按上次选择套上，之后换歌也不会丢
         self.eq_preset = audiofx.DEFAULT_KEY
         try:
             self.set_equalizer(ctx.config.get("eq_preset") or audiofx.DEFAULT_KEY, save=False)
         except Exception as e:
             print("[playback] 音效初始化失败:", e, flush=True)
+
+    def _mpv_running(self) -> bool:
+        try:
+            return (self._mpv_started and self.mpv is not None
+                    and self.mpv.proc is not None
+                    and self.mpv.proc.poll() is None
+                    and self.mpv._sock is not None)
+        except Exception:
+            return False
+
+    def _ensure_mpv(self):
+        """首次播放前才启动 mpv，并补套启动时暂存的音效链。"""
+        if self._mpv_running():
+            return
+        self.mpv.start()
+        self._mpv_started = True
+        if self._pending_af is not None:
+            if not self.mpv.set_audio_filter(self._pending_af):
+                raise MpvError("音效初始化失败")
+
+    def _apply_audio_filter(self, value) -> bool:
+        if not self._mpv_running():
+            self._pending_af = value
+            return True
+        try:
+            return bool(self.mpv.set_audio_filter(value))
+        except Exception as e:
+            print("[playback] 设置音效失败:", e, flush=True)
+            return False
 
     # ---------- 音效 ----------
     def custom_gains(self) -> tuple:
@@ -78,11 +111,7 @@ class PlaybackController(QObject):
             return self.set_equalizer_custom(self.custom_gains(), save=save)
         preset = audiofx.preset(key)
         value = audiofx.filter_value(preset["key"])
-        ok = False
-        try:
-            ok = self.mpv.set_audio_filter(value)
-        except Exception as e:
-            print("[playback] 设置音效失败:", e, flush=True)
+        ok = self._apply_audio_filter(value)
         self.eq_preset = preset["key"]
         if save:
             self.ctx.config.set("eq_preset", preset["key"])
@@ -94,11 +123,7 @@ class PlaybackController(QObject):
         """下发自定义曲线并切到「自定义」档（全 0 等价于原声）。"""
         gains = audiofx.clamp_gains(gains)
         value = audiofx.filter_from_gains(gains)
-        ok = False
-        try:
-            ok = self.mpv.set_audio_filter(value)
-        except Exception as e:
-            print("[playback] 设置自定义音效失败:", e, flush=True)
+        ok = self._apply_audio_filter(value)
         self.eq_preset = audiofx.CUSTOM_KEY
         if save:
             self.ctx.config.set("eq_custom", list(gains))
@@ -202,6 +227,8 @@ class PlaybackController(QObject):
                             self.trackChanged.emit(new_t)
                 except Exception:
                     pass
+                if not self._mpv_running():
+                    self._ensure_mpv()
                 if not self.mpv.set_headers(playable.headers):
                     raise MpvError("mpv header update failed")
                 if not self.mpv.loadfile(playable.stream_url, start=start):
@@ -232,7 +259,7 @@ class PlaybackController(QObject):
 
     # ---------- 传输 ----------
     def toggle_pause(self):
-        if self.current() is None:
+        if self.current() is None or not self._mpv_running():
             return
         try:
             self.mpv.toggle_pause()
@@ -250,6 +277,8 @@ class PlaybackController(QObject):
             self.toggle_pause()
 
     def seek_to(self, seconds: float):
+        if not self._mpv_running():
+            return
         dur = self._dur or 0
         seconds = max(0.0, min(float(seconds), dur if dur > 0 else float(seconds)))
         try:
@@ -273,10 +302,11 @@ class PlaybackController(QObject):
         self.set_mode(MODES[(MODES.index(self.mode) + 1) % len(MODES)] if self.mode in MODES else "list_loop")
 
     def stop(self):
-        try:
-            self.mpv.command("stop")
-        except Exception:
-            pass
+        if self._mpv_running():
+            try:
+                self.mpv.command("stop")
+            except Exception:
+                pass
         self.state = "stopped"
         self._pos = 0.0
         self.stateChanged.emit(self.state)
@@ -443,15 +473,16 @@ class PlaybackController(QObject):
         # 注意：不管当前 state 是什么都要把事件抽干，否则 loadfile("replace") 给旧文件
         # 产生的 end-file(reason=stop) 会积压在队列里，等下一首开始后被误判成「播完了」，
         # 于是疯狂自动下一首（一秒切十几首）。
-        try:
-            for ev in self.mpv.drain_events():
-                name = ev.get("event")
-                if name == "end-file":
-                    self._on_end_file(ev)
-                elif name == "file-loaded":
-                    self._on_file_loaded()
-        except Exception:
-            pass
+        if self._mpv_running():
+            try:
+                for ev in self.mpv.drain_events():
+                    name = ev.get("event")
+                    if name == "end-file":
+                        self._on_end_file(ev)
+                    elif name == "file-loaded":
+                        self._on_file_loaded()
+            except Exception:
+                pass
         try:
             if self.state == "loading" and self._loading_since:
                 waited = time.time() - self._loading_since
@@ -468,7 +499,7 @@ class PlaybackController(QObject):
         except Exception:
             pass
         try:
-            if self.state == "playing":
+            if self.state == "playing" and self._mpv_running():
                 pos = self.mpv.time_pos()
                 dur = self.mpv.duration()
                 track = self.current()
@@ -550,7 +581,8 @@ class PlaybackController(QObject):
             self._timer.stop()
         except Exception:
             pass
-        try:
-            self.mpv.stop()
-        except Exception:
-            pass
+        if self._mpv_running():
+            try:
+                self.mpv.stop()
+            except Exception:
+                pass

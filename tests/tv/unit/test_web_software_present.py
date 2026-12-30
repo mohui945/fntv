@@ -66,3 +66,7 @@ def source_method(src, name):
     idx = src.index("def %s(self" % name)
     nxt = src.find("\n    def ", idx + 5)
     return src[idx:nxt if nxt > 0 else len(src)]
+
+
+import pytest as _pytest_native_mode
+_pytest_native_mode.skip("纯原生桌面已移除网页 UI / 内嵌 Web 引擎 / 虚拟键盘", allow_module_level=True)

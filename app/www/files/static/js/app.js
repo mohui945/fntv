@@ -390,13 +390,8 @@
 
   /* ---------- 视频：交给启动器原生 mpv ---------- */
   function handoffVideo(entry) {
-    var url = absRaw(entry.path);
-    var b64 = btoa(unescape(encodeURIComponent(url)));
-    var f = document.createElement("iframe");
-    f.style.cssText = "display:none;width:0;height:0;border:0";
-    f.src = "fnosnative://play?u=" + encodeURIComponent(b64) + "&t=0";
-    document.body.appendChild(f);
-    setTimeout(function () { try { f.remove(); } catch (e) {} }, 2000);
+    // 纯原生模式不再注册 fnosnative:// 协议，文件管理网页已不在 TV 桌面提供
+    return;
   }
 
   /* ---------- fpk 安装 ---------- */

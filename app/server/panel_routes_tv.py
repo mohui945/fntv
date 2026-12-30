@@ -22,24 +22,31 @@ class TVRoutesMixin:
                     data = _P.json.load(fh)
             except (OSError, ValueError):
                 data = {"apps": []}
-            # 缺图标的条目在这里补齐（应用中心里装的第三方应用）
-            fixed_icons = 0
+            existing = [a for a in (data.get("apps") or [])
+                        if isinstance(a, dict)
+                        and str(a.get("type") or "").strip().lower() == "native"]
+            # 面板只展示/返回原生应用（第二页自动清单）；未同步的已安装原生
+            # 应用在内存里补齐给首页下拉框，真正写盘仍交给 sync 循环。
             try:
-                fixed_icons = _P.backfill_app_icons(data.get("apps") or [])
+                catalog = _P.native_catalog(existing)
             except Exception:
-                fixed_icons = 0
+                catalog = existing
+            # 缺图标的条目在这里补齐（应用中心里装的第三方应用）
+            try:
+                _P.backfill_app_icons(catalog)
+            except Exception:
+                pass
         apps = []
-        _seen_url = set()
-        for a in (data.get("apps") or []):
+        _seen = set()
+        for a in catalog:
             if not isinstance(a, dict):
                 continue
-            key = _P.tv_app_key(a)
-            if not key or key in _seen_url:
+            if str(a.get("type") or "").strip().lower() != "native":
                 continue
-            _seen_url.add(key)
-            # 不可用的记录照样返回（打 available=false）：面板要能让用户看见
-            # 并删掉它。以前这里直接过滤，用户卸了应用，记录在面板里消失了
-            # 却还留在文件里，成了既看不见也删不掉的幽灵条目。
+            key = _P.tv_app_key(a)
+            if not key or key in _seen:
+                continue
+            _seen.add(key)
             item = dict(a)
             item["available"] = bool(_P.tv_entry_available(a))
             apps.append(item)
@@ -48,8 +55,8 @@ class TVRoutesMixin:
         # 空着的格子由桌面画占位；面板前端自己补空选项）。
         home = [n for n in (data.get("home") or [])
                 if isinstance(n, str) and n in names]
-        # BUG-3 修复：GET 不再写盘。fixed_icons>0 只说明响应里补了图标，
-        # 落盘由 sync 循环（持同一把锁）完成，最坏延迟 60 秒。
+        # BUG-3 修复：GET 不再写盘。图标/自动发现落盘由 sync 循环（持同一把锁）
+        # 完成，最坏延迟 60 秒。
         # 每个应用各自登录：不再用相册账号预警或代填第三方网关应用
         self._json({"ok": True, "apps": apps, "home": home,
                     "warning": {"needs_nas_login": False, "apps": []},
@@ -163,46 +170,44 @@ class TVRoutesMixin:
         return
 
     def _post_tv_apps(self, path=None, query=None, data=None):
-        apps = data.get("apps")
-        if not isinstance(apps, list):
-            self._json({"ok": False, "error": "apps 必须是数组"}, 400)
-            return
-        prev_apps = []
-        try:
-            with open(_P.TV_APPS_CONF, encoding="utf-8") as fh:
-                prev_apps = _P.json.load(fh).get("apps") or []
-        except (OSError, ValueError, AttributeError):
-            prev_apps = []
-        clean = _P.normalize_tv_app_entries(apps, prev_apps)
-        if not clean:
-            self._json({"ok": False, "error": "至少保留一个应用"}, 400)
-            return
-        # 首页固定 5 格：只认名字，且必须在清单里
-        names = {a["name"] for a in clean}
+        # 纯原生模式：第二页清单由 _P.native_catalog() 按已安装原生应用自动
+        # 生成，面板只负责保存首页 5 格偏好。提交里就算带了 apps 也不采信，
+        # 防止旧页面/脚本把网页条目或任意命令重新塞回清单。
         home = data.get("home")
         if not isinstance(home, list):
             home = []
-        home_clean = []
-        for name in home:
-            if isinstance(name, str) and name in names and name not in home_clean:
-                home_clean.append(name)
-            if len(home_clean) >= _P.MAX_HOME_SLOTS:
-                break
         try:
-            # 必须原子写 + 与 sync 循环互斥（BUG-3）。走 _tv_apps_write 而不是
-            # 这里手搓 payload：它会把 slim_migrated 原样带回去。以前这里单独
-            # 写一份没有该标记的 JSON，于是用户加完应用、下一次启动又被当成
-            # 「老清单没收敛」整份清回三个默认项（第 9 项踩的坑）。
             with _P._TV_APPS_LOCK:
-                ok = _P._tv_apps_write(home_clean, clean)
-            if not ok:
-                raise OSError("写入 %s 失败" % _P.TV_APPS_CONF)
+                try:
+                    with open(_P.TV_APPS_CONF, encoding="utf-8") as fh:
+                        cur = _P.json.load(fh)
+                except (OSError, ValueError):
+                    cur = {}
+                if not isinstance(cur, dict):
+                    cur = {}
+                prev_apps = [a for a in (cur.get("apps") or [])
+                             if isinstance(a, dict)]
+                try:
+                    apps = _P.native_catalog(prev_apps)
+                except Exception:                   # noqa: BLE001
+                    apps = prev_apps
+                # 首页固定 5 格：只认名字，且必须在当前原生清单里
+                names = {a.get("name") for a in apps}
+                home_clean = []
+                for name in home:
+                    if (isinstance(name, str) and name in names
+                            and name not in home_clean):
+                        home_clean.append(name)
+                    if len(home_clean) >= _P.MAX_HOME_SLOTS:
+                        break
+                ok = _P._tv_apps_write(home_clean, apps)
+                if not ok:
+                    raise OSError("写入 %s 失败" % _P.TV_APPS_CONF)
         except OSError as exc:
             self._json({"ok": False, "error": "写入失败：%s" % exc}, 500)
             return
-        # 配置立即生效：TV 会话里的启动器每次打开应用都重新读文件？不——
-        # 启动器只在启动时读一次，改完需重启 TV 会话（面板提示用户）。
-        self._json({"ok": True, "count": len(clean),
+        # 配置立即生效：电视桌面监视 tv_apps.json，约 3 秒内自动刷新。
+        self._json({"ok": True, "count": len(apps), "home": home_clean,
                     "note": "已保存，电视桌面会自动刷新（约 3 秒内）"})
 
     def _post_tv_plugins(self, path=None, query=None, data=None):

@@ -132,7 +132,7 @@ def backend_pids_on(port):
 # 这样既不会误伤系统进程，也不会误伤 mpv（在 /usr/bin/mpv）。
 NATIVE_APP_MARKERS = ("/@appcenter/", "/usr/local/bin/fn-", "/usr/local/bin/fnos-tv-")
 NATIVE_APP_NOT = ("fnos-tv-launcher", "fnos-tv-session",
-                  "qtwebengineprocess", "/usr/bin/mpv", "/vendor/bin/mpv")
+                  "/usr/bin/mpv", "/vendor/bin/mpv")
 
 
 def _tool(name):
@@ -151,7 +151,8 @@ def _tool(name):
 # 不能用 NATIVE_APP_MARKERS 去扫 /proc：`/@appcenter/` 会把 quarkdrive、
 # handnas 这些常驻服务全算进来，一收就是事故。
 NATIVE_APP_CMDS = ("fnos-tv-media-run", "fnos-tv-live-native",
-                   "fn-hongguo-tv-run", "fn-music-tv-run")
+                   "fn-hongguo-tv-run", "fn-music-tv-run",
+                   "fnos-tv-files-native")
 
 
 def native_app_cmds(apps=()):
@@ -181,7 +182,7 @@ def _proc_cmdline(pid):
 def is_native_app_pid(pid, own_pid=None):
     """这个 pid 是不是「本桌面里的一个原生应用」。
 
-    启动器自己、QtWebEngine 的渲染/GPU 进程、mpv 都排除掉：前两个是自家的，
+    启动器自己、mpv 都排除掉：前者是自家的，
     mpv 属于应用（应用退出时自己收，收不掉时由 reap 按 --wid 补刀）。
     """
     try:
@@ -607,26 +608,98 @@ def tree_pids(pid, kids=None):
 _UNCLUTTER = {"proc": None}
 
 
-def set_unclutter(enabled):
-    """开/关「2 秒不动就藏光标」。
+def _unclutter_pids_same_uid():
+    """当前用户会话里所有 unclutter 的 pid。
 
-    触控板模式必须关：手机那头每划一下鼠标就动一下、然后停在那儿看屏幕，
-    unclutter 两秒就把箭头收了，用户看到的是「划了没反应」。退出触控板再
-    拉起来（手机端发 pointer_mode=off）。
+    真机上系统与随包曾同时拉起多个 unclutter（不同父进程、不同路径），
+    只记住自己 Popen 的那一个根本停不干净；按当前 uid 扫 /proc 才能把
+    残留的一并收掉，又不碰 root 或其他显示会话里的实例。
+    """
+    out = []
+    uid = os.getuid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for ent in entries:
+        if not ent.isdigit():
+            continue
+        pid = int(ent)
+        if pid == os.getpid():
+            continue
+        try:
+            if os.stat("/proc/%d" % pid).st_uid != uid:
+                continue
+            with open("/proc/%d/comm" % pid, encoding="utf-8", errors="replace") as fh:
+                comm = fh.read().strip()
+            if comm == "unclutter":
+                out.append(pid)
+                continue
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                first = fh.read().split(b"\0", 1)[0].decode("utf-8", "replace")
+            if os.path.basename(first) == "unclutter":
+                out.append(pid)
+        except OSError:
+            continue
+    return out
+
+
+def _stop_unclutter_pids(pids, keep_pid=None):
+    """SIGTERM 指定 unclutter；关不掉的再补 SIGKILL。keep_pid 保留。"""
+    targets = [int(p) for p in pids if int(p) != keep_pid]
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if not targets:
+        return
+    deadline = time.monotonic() + 0.6
+    while time.monotonic() < deadline:
+        alive = []
+        for pid in targets:
+            try:
+                os.kill(pid, 0)
+                alive.append(pid)
+            except OSError:
+                pass
+        if not alive:
+            return
+        time.sleep(0.03)
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def set_unclutter(enabled):
+    """开/关「2 秒不动就藏光标」，并保证当前会话只有一个实例。
+
+    触控板/飞鼠模式必须关：手停下来看屏幕时 unclutter 两秒就收走系统光标；
+    本项目自绘箭头虽不受它影响，但系统光标必须先收干净，避免出现双箭头。
+    退出指针会话时重新拉起且只保留一个实例。
     """
     proc = _UNCLUTTER.get("proc")
+    pids = _unclutter_pids_same_uid()
     if not enabled:
         if proc is not None:
             try:
                 proc.terminate()
-                # 收一下尸：不 wait 会留一个 <defunct>，`pgrep unclutter` 照样
-                # 数得到它，下次排查「到底停没停」又会被这个假信号带偏。
-                proc.wait(1.0)
             except Exception:
                 pass
-            _UNCLUTTER["proc"] = None
+        _stop_unclutter_pids(pids)
+        if proc is not None:
+            try:
+                proc.wait(0.6)
+            except Exception:
+                pass
+        _UNCLUTTER["proc"] = None
         return False
-    if proc is not None and proc.poll() is None:
+    # 已经有一个活着的（优先自己管的）就只留它，收掉其余残留。
+    keep = proc.pid if (proc is not None and proc.poll() is None) else (pids[0] if pids else None)
+    if keep is not None:
+        _stop_unclutter_pids(pids, keep_pid=keep)
         return True
     unclutter_bin = _tool("unclutter")
     if not os.path.exists(unclutter_bin):

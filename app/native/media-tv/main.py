@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -24,6 +25,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 from core import config as config_mod
 from core.api import FsApi, FsApiError
 from core.provider import MediaProvider
+from core.session import OstSession, login_gateway_url
 from ui import theme as T
 from ui.images import ImageStore
 from ui.pages.detail import DetailPage
@@ -44,6 +46,16 @@ except ImportError:
         if os.path.isfile(os.path.join(_cand, "tv_volume_osd.py")) and _cand not in sys.path:
             sys.path.insert(0, _cand)
     from tv_volume_osd import VolumeCard
+
+# 2.7.310：飞鼠/触控板统一鼠标点击分发（/usr/local/bin/tv_pointer_click.py）
+try:
+    from tv_pointer_click import install_pointer_clicks
+except ImportError:
+    for _cand in (os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + "/server",
+                  "/usr/local/bin"):
+        if os.path.isfile(os.path.join(_cand, "tv_pointer_click.py")) and _cand not in sys.path:
+            sys.path.insert(0, _cand)
+    from tv_pointer_click import install_pointer_clicks
 
 # 已经在跑的这个窗口，用这条 socket 接「再搜一个」。
 # 为什么需要它：语音说「播放某某」以前走的是启动器的「替换正在跑的应用」——
@@ -286,6 +298,11 @@ class AppContext:
     def __init__(self, config: config_mod.Config):
         self.config = config
         self.api = FsApi(config.server, config.token)
+        self.ost = OstSession(login_gateway_url(config.server),
+                              config.get("username") or "",
+                              config.get("password") or "")
+        self.api.relogin = self.relogin
+        self._start_ost_warm()
         self.provider = MediaProvider(self.api)
         self.images = ImageStore(self.api)
         self.window = None
@@ -298,6 +315,41 @@ class AppContext:
         # 本次启动是否真的现场登录过（token 为空/失效）——登录成功后要重拉首页，
         # 否则首页那次早于登录的请求会把页面永久停在 Auth Failed 的空态。
         self.did_login = False
+
+    def _start_ost_warm(self):
+        """启动后在后台用纯 Python 登录 NAS 暖一份 ost cookie。"""
+        if not (self.ost.server and self.ost.username and self.ost.password):
+            return
+        threading.Thread(target=self.ost.refresh, kwargs={"force": False},
+                         daemon=True).start()
+
+    def stream_headers(self) -> dict:
+        """给 mpv 的 HTTP 请求头：Authorization + NAS ost cookie。"""
+        ck = self.ost.refresh(force=False)
+        headers = {}
+        if self.api.token:
+            headers["Authorization"] = self.api.token
+        if ck:
+            headers["Cookie"] = ck
+        return headers
+
+    def relogin(self) -> str:
+        """401 自愈：重新登录影视并刷新 NAS ost，返回新的影视 token。"""
+        user = self.config.get("username") or ""
+        pwd = self.config.get("password") or ""
+        if not user or not pwd:
+            raise FsApiError(-1, "缺少影视账号密码")
+        token = self.api.login(user, pwd)
+        self.config.set("token", token)
+        self.did_login = True
+        self.ost.set_credentials(login_gateway_url(self.config.server), user, pwd)
+        self.ost.refresh(force=True)
+        return token
+
+    def refresh_stream_auth(self) -> dict:
+        """mpv 流 401 时调用：重登并返回热更新用的新请求头。"""
+        self.relogin()
+        return self.stream_headers()
 
     def login_if_needed(self):
         """token 为空或失效时尝试用配置里的账号登录。"""
@@ -315,6 +367,9 @@ class AppContext:
                 token = self.api.login(user, pwd)
                 self.config.set("token", token)
                 self.did_login = True
+                self.ost.set_credentials(login_gateway_url(self.config.server), user, pwd)
+                threading.Thread(target=self.ost.refresh,
+                                 kwargs={"force": True}, daemon=True).start()
                 return True
             except FsApiError as e:
                 print("[auth] 登录失败:", e)
@@ -651,6 +706,7 @@ def make_app(argv):
 
     app = SafeApp(qt_args or [sys.argv[0]])
     app.setApplicationName("fn-media-tv")
+    install_pointer_clicks(app)
 
     size = args.size
     if size:

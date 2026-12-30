@@ -50,7 +50,7 @@ def test_native_entry_without_cmd_dropped(tvmod, tmp_path):
             assert a.get("cmd"), a
 
 
-def test_web_entry_still_rejects_file_url(tvmod, tmp_path):
+def test_web_entries_are_rejected_in_native_mode(tvmod, tmp_path):
     p = _write(tmp_path, {
         "apps": [
             {"name": "ok", "url": "http://127.0.0.1:9000/"},
@@ -58,7 +58,7 @@ def test_web_entry_still_rejects_file_url(tvmod, tmp_path):
         ],
     })
     names = [a["name"] for a in tvmod.load_conf(str(p))["apps"]]
-    assert "ok" in names
+    assert "ok" not in names
     assert "bad" not in names
 
 

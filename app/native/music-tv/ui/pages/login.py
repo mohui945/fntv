@@ -180,6 +180,50 @@ class LoginPage(Page):
 
         run_bg(work, ok, err)
 
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：字段、登录按钮与自绘键盘。"""
+        w, h = self.width(), self.height()
+        card_w = min(int(w * 0.62), T.S(1100))
+        x = (w - card_w) // 2
+        y = T.S(90) + T.S(140)
+        for i in range(len(FIELDS)):
+            if QRect(x, y, card_w, T.S(86)).contains(pos):
+                self.row = i
+                self.editing = i
+                self.key_row, self.key_col = 0, 0
+                self.update()
+                return True
+            y += T.S(104)
+        btn = QRect(x, y + T.S(8), card_w, T.S(84))
+        if btn.contains(pos):
+            self.row = 3
+            if not self.busy:
+                self._login()
+            self.update()
+            return True
+        if self.editing is not None:
+            kb_h = int(h * 0.42)
+            top = h - kb_h
+            if pos.y() < top:
+                return False
+            rows = list(KEY_ROWS) + [SPECIAL]
+            key_h = int(kb_h * 0.13)
+            gap = int(kb_h * 0.02)
+            ky = top + T.S(44)
+            for ri, keys in enumerate(rows):
+                widths = [T.S(96) if len(k) == 1 else T.S(150) for k in keys]
+                total = sum(widths) + gap * (len(keys) - 1)
+                kx = (w - total) // 2
+                for ci, key in enumerate(keys):
+                    rect = QRect(kx, ky, widths[ci], key_h)
+                    if rect.contains(pos):
+                        self.key_row, self.key_col = ri, ci
+                        self._press(key)
+                        return True
+                    kx += widths[ci] + gap
+                ky += key_h + gap
+        return False
+
     # ---------- 绘制 ----------
     def paintEvent(self, ev):
         p = QPainter(self)

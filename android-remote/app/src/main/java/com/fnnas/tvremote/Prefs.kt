@@ -37,7 +37,7 @@ class Prefs(ctx: Context) {
 
     /** FN Connect 上的应用前缀（飞牛 TV 桌面的应用 id 是 fnos-desktop）。 */
     var appid: String
-        get() = sp.getString("appid", "fnos-desktop") ?: "fnos-desktop"
+        get() = sp.getString("appid", "fnos-desktop")?.ifBlank { "fnos-desktop" } ?: "fnos-desktop"
         set(v) = sp.edit().putString("appid", v).apply()
 
     /**
@@ -76,4 +76,27 @@ class Prefs(ctx: Context) {
     var autoLan: Boolean
         get() = sp.getBoolean("auto_lan", true)
         set(v) = sp.edit().putBoolean("auto_lan", v).apply()
+
+    /** 界面主题：blue（默认深蓝）/ light（浅色）。 */
+    var theme: String
+        get() = sp.getString("theme", THEME_BLUE) ?: THEME_BLUE
+        set(v) = sp.edit().putString("theme", v).apply()
+
+    /** 应用内文字大小档位：small / standard / large。 */
+    var textSize: String
+        get() = when (val v = sp.getString("text_size", TEXT_SMALL)) {
+            TEXT_MEDIUM, TEXT_LARGE -> v
+            else -> TEXT_SMALL // 旧版「标准」/「小」统一落到现在的最小号
+        }
+        set(v) = sp.edit().putString("text_size", v).apply()
+
+    /** 飞鼠灵敏度倍率（0.6 / 1.0 / 1.6）。 */
+    var airSensitivity: Float
+        get() = sp.getFloat("air_sensitivity", 1.0f)
+        set(v) = sp.edit().putFloat("air_sensitivity", v).apply()
+
+    /** 触控板灵敏度倍率（0.6 / 1.0 / 1.6）。 */
+    var padSensitivity: Float
+        get() = sp.getFloat("pad_sensitivity", 1.0f)
+        set(v) = sp.edit().putFloat("pad_sensitivity", v).apply()
 }

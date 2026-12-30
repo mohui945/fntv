@@ -30,9 +30,11 @@ voice / open 牵涉到"当前页面、焦点、音量 OSD、应用目录"，只�
 from __future__ import annotations
 
 import argparse
+import ctypes
 import glob
 import json
 import os
+import queue
 import secrets
 import socket
 import subprocess
@@ -58,9 +60,15 @@ KEY_MAP = {
     "left": "Left",
     "right": "Right",
     "ok": "Return",
+    "enter": "Return",
+    "backspace": "BackSpace",
     "back": "Escape",
     "menu": "Menu",
 }
+
+POINTER_LEASE_SEC = 8.5
+_POINTER = {"mode": "off", "sid": "", "at": 0.0}
+_POINTER_LOCK = threading.Lock()
 
 MAX_HOLD_MS = 3000
 DISCOVER_PORT = C_PORTS.REMOTE_DISCOVERY
@@ -109,6 +117,13 @@ def _wake_before_input():
     """
     if not _screen_off():
         return
+    # 新版 cage/Xwayland 会话没有 DPMS 扩展，xset 是空操作；必须让启动器
+    # 通过 cage 控制 socket 重新 enable 输出，否则黑屏时在原生应用/直播里
+    # 按遥控键，事件送到了应用却永远看不到画面。
+    try:
+        _ctl({"t": "wake"}, timeout=2.0)
+    except Exception:  # noqa: BLE001
+        pass
     for cmd in (["xset", "dpms", "force", "on"], ["xset", "s", "reset"]):
         try:
             subprocess.run(cmd, stdout=subprocess.DEVNULL,
@@ -131,6 +146,251 @@ def _xdo(args, timeout=3):
         msg = (r.stderr or r.stdout or "").strip() or "rc=%d" % r.returncode
         return False, msg
     return True, ""
+
+
+class _InputWorker:
+    """单线程串行输入注入：持久 X 连接 + libXtst/libxdo。
+
+    高频指针移动如果每次 fork 一个 xdotool，进程启动和 X 连接开销会让
+    移动发飘、点击和移动乱序。这里固定一个工作线程，按队列顺序执行所有
+    指针/文本/按键注入；原生库不可用时自动退回同线程里的 xdotool，避免
+    出现假成功（老路径拿不到 X 也回 ok）。
+    """
+
+    def __init__(self):
+        self._q = queue.Queue()
+        self._thread = None
+        self._lock = threading.Lock()
+        self._x11 = None
+        self._xtst = None
+        self._dpy = None
+        self._xdo = None
+        self._init_err = ""
+
+    def _ensure_thread(self):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._run, name="tv-input-worker",
+                                            daemon=True)
+            self._thread.start()
+
+    def _init_native(self):
+        if self._dpy is not None or self._init_err:
+            return
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+            xtst = ctypes.CDLL("libXtst.so.6")
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+            x11.XStringToKeysym.restype = ctypes.c_ulong
+            x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            x11.XKeysymToKeycode.restype = ctypes.c_uint
+            xtst.XTestFakeRelativeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                                           ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeRelativeMotionEvent.restype = ctypes.c_int
+            xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                                  ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeButtonEvent.restype = ctypes.c_int
+            xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                               ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                raise RuntimeError("XOpenDisplay failed")
+            self._x11, self._xtst, self._dpy = x11, xtst, dpy
+        except Exception as exc:  # noqa: BLE001
+            self._init_err = "xtst_unavailable: %r" % (exc,)
+            self._x11 = None
+        # libxdo 只负责中文/Unicode 文本，不影响指针路径
+        try:
+            xdo = ctypes.CDLL("libxdo.so.3")
+            xdo.xdo_new.argtypes = [ctypes.c_char_p]
+            xdo.xdo_new.restype = ctypes.c_void_p
+            xdo.xdo_enter_text_window.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                                   ctypes.c_char_p, ctypes.c_uint]
+            xdo.xdo_enter_text_window.restype = ctypes.c_int
+            xdo.xdo_free.argtypes = [ctypes.c_void_p]
+            h = xdo.xdo_new(None)
+            if h:
+                self._xdo = (xdo, h)
+        except Exception:
+            self._xdo = None
+
+    def _run(self):
+        self._init_native()
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            kind, args, box, ev = item
+            try:
+                box["result"] = self._exec(kind, args)
+            except Exception as exc:  # noqa: BLE001
+                box["error"] = str(exc) or repr(exc)
+            finally:
+                ev.set()
+
+    def submit(self, kind, args=(), timeout=2.0):
+        self._ensure_thread()
+        box, ev = {}, threading.Event()
+        self._q.put((kind, args, box, ev))
+        if not ev.wait(timeout):
+            return False, "input_timeout"
+        if "error" in box:
+            return False, box["error"]
+        return box.get("result", (True, {}))
+
+    def _flush(self):
+        try:
+            self._x11.XFlush(self._dpy)
+        except Exception:
+            pass
+
+    def _xdo_fallback(self, args, timeout=3):
+        ok, err = _xdo(args, timeout=timeout)
+        if not ok:
+            return False, "xdotool_failed: %s" % err
+        return True, {}
+
+    def _exec(self, kind, args):
+        if kind == "move":
+            dx, dy = int(args[0]), int(args[1])
+            if self._dpy is not None:
+                self._xtst.XTestFakeRelativeMotionEvent(self._dpy, dx, dy, 0)
+                self._flush()
+                return True, {"dx": dx, "dy": dy}
+            return self._xdo_fallback(["mousemove_relative", "--", str(dx), str(dy)])
+        if kind == "batch":
+            pts = args[0]
+            if self._dpy is not None:
+                for dx, dy in pts:
+                    self._xtst.XTestFakeRelativeMotionEvent(self._dpy, int(dx), int(dy), 0)
+                self._flush()
+                return True, {}
+            # 回退：合并成一条相对移动
+            sx = sum(int(a) for a, _ in pts)
+            sy = sum(int(b) for _, b in pts)
+            if sx or sy:
+                return self._xdo_fallback(["mousemove_relative", "--", str(sx), str(sy)])
+            return True, {}
+        if kind == "click":
+            b, n = int(args[0]), int(args[1])
+            if self._dpy is not None:
+                for i in range(n):
+                    self._xtst.XTestFakeButtonEvent(self._dpy, b, 1, 0)
+                    self._xtst.XTestFakeButtonEvent(self._dpy, b, 0, 0)
+                    self._flush()
+                    if i + 1 < n:
+                        time.sleep(0.08)
+                return True, {}
+            for i in range(n):
+                ok, err = _xdo(["click", str(b)])
+                if not ok:
+                    return False, "xdotool_failed: %s" % err
+                if i + 1 < n:
+                    time.sleep(0.08)
+            return True, {}
+        if kind == "button":
+            b, down = int(args[0]), bool(args[1])
+            if self._dpy is not None:
+                self._xtst.XTestFakeButtonEvent(self._dpy, b, 1 if down else 0, 0)
+                self._flush()
+                return True, {}
+            ok, err = _xdo(["mousedown" if down else "mouseup", str(b)])
+            return (True, {}) if ok else (False, "xdotool_failed: %s" % err)
+        if kind == "scroll":
+            dy = int(args[0])
+            if not dy:
+                return True, {}
+            b = 4 if dy < 0 else 5
+            n = min(5, abs(dy))
+            if self._dpy is not None:
+                for _ in range(n):
+                    self._xtst.XTestFakeButtonEvent(self._dpy, b, 1, 0)
+                    self._xtst.XTestFakeButtonEvent(self._dpy, b, 0, 0)
+                self._flush()
+                return True, {}
+            for _ in range(n):
+                ok, err = _xdo(["click", str(b)])
+                if not ok:
+                    return False, "xdotool_failed: %s" % err
+            return True, {}
+        if kind == "key":
+            sym, hold_ms = str(args[0]), int(args[1] or 0)
+            if self._dpy is not None:
+                keysym = self._x11.XStringToKeysym(sym.encode())
+                code = self._x11.XKeysymToKeycode(self._dpy, keysym) if keysym else 0
+                if code:
+                    self._xtst.XTestFakeKeyEvent(self._dpy, code, 1, 0)
+                    self._flush()
+                    if hold_ms:
+                        time.sleep(hold_ms / 1000.0)
+                    self._xtst.XTestFakeKeyEvent(self._dpy, code, 0, 0)
+                    self._flush()
+                    return True, {}
+            if hold_ms:
+                ok, err = _xdo(["keydown", "--clearmodifiers", sym])
+                if not ok:
+                    return False, "xdotool_failed: %s" % err
+                time.sleep(hold_ms / 1000.0)
+                ok, err = _xdo(["keyup", "--clearmodifiers", sym])
+                return (True, {}) if ok else (False, "xdotool_failed: %s" % err)
+            return self._xdo_fallback(["key", "--clearmodifiers", sym])
+        if kind == "text":
+            text = str(args[0])
+            if not text:
+                return True, {}
+            if self._xdo is not None:
+                xdo, h = self._xdo
+                # CURRENTWINDOW = 0：交给 X 当前焦点窗口；中文由 libxdo 走
+                # keysym 临时映射，不受手机输入法组合态影响。
+                # 延迟 90ms：中文/Unicode 需要临时改 keymap，客户端处理
+                # MappingNotify 后再收下一字。真机（4K cage/XWayland + Qt xcb）
+                # 实测 30ms 会吞字/错字（“你好世界”变成“你界界界”/丢字），
+                # 60ms 起稳定，留余量用 90ms（实测整句约 50ms/字，超时仍按
+                # 90ms/字预留，避免大段文本被误判 input_timeout）。
+                rc = xdo.xdo_enter_text_window(h, 0, text.encode("utf-8"), 90000)
+                if rc == 0:
+                    return True, {}
+            ok, err = _xdo(["type", "--clearmodifiers", "--delay", "90", "--", text],
+                           timeout=max(8, len(text) * 0.12 + 3))
+            return (True, {}) if ok else (False, "xdotool_failed: %s" % err)
+        return False, "unknown_input_op"
+
+
+_INPUT = _InputWorker()
+
+
+def _pointer_sid_ok(sid):
+    sid = str(sid or "")
+    with _POINTER_LOCK:
+        mode = _POINTER["mode"]
+        cur = _POINTER["sid"]
+        at = _POINTER["at"]
+    if mode not in ("air", "pad") or not cur or sid != cur:
+        return False
+    return time.monotonic() - at <= POINTER_LEASE_SEC
+
+
+def _pointer_mark(mode, sid, active=True):
+    with _POINTER_LOCK:
+        if active and mode in ("air", "pad"):
+            _POINTER["mode"] = mode
+            if sid:
+                _POINTER["sid"] = str(sid)
+            _POINTER["at"] = time.monotonic()
+        else:
+            _POINTER["mode"] = "off"
+            _POINTER["sid"] = ""
+            _POINTER["at"] = 0.0
+
+
+def _pointer_touch():
+    with _POINTER_LOCK:
+        _POINTER["at"] = time.monotonic()
 
 
 def _ctl(req, timeout=6.0):
@@ -191,18 +451,14 @@ def _apply(req, device=None):
         except (TypeError, ValueError):
             return False, {"error": "bad_hold"}
         hold = max(0, min(hold, MAX_HOLD_MS))
-        if hold:
-            ok, err = _xdo(["keydown", "--clearmodifiers", sym])
-            if not ok:
-                return False, {"error": "xdotool_failed", "detail": err}
-            threading.Event().wait(hold / 1000.0)
-            ok2, err2 = _xdo(["keyup", "--clearmodifiers", sym])
-            if not ok2:
-                return False, {"error": "xdotool_failed", "detail": err2}
-        else:
-            ok, err = _xdo(["key", "--clearmodifiers", sym])
-            if not ok:
-                return False, {"error": "xdotool_failed", "detail": err}
+        sid = str(req.get("sid") or "")
+        if sid and not _pointer_sid_ok(sid):
+            return False, {"error": "stale_session"}
+        if k in ("backspace", "enter") and _POINTER["mode"] != "off" and not sid:
+            return False, {"error": "stale_session"}
+        ok, err = _INPUT.submit("key", (sym, hold), timeout=hold / 1000.0 + 2.5)
+        if not ok:
+            return False, {"error": "xdotool_failed", "detail": err}
         return True, {"k": k, "sym": sym, "hold": hold}
 
     if t == "pointer":
@@ -213,11 +469,11 @@ def _apply(req, device=None):
         except (TypeError, ValueError):
             return False, {"error": "bad_delta"}
         # 上限 1200：手机端攒批后一次可能带几百像素（增益 3 倍），卡 400 会
-        # 静默截断，表现为「划得快反而走得少」。xdotool 单次移 1200 没问题。
+        # 静默截断，表现为「划得快反而走得少」。XTest 单次移 1200 没问题。
         dx, dy = max(-1200, min(1200, dx)), max(-1200, min(1200, dy))
         if not dx and not dy:
             return True, {"dx": 0, "dy": 0}
-        ok, err = _xdo(["mousemove_relative", "--", str(dx), str(dy)])
+        ok, err = _INPUT.submit("move", (dx, dy))
         if not ok:
             return False, {"error": "xdotool_failed", "detail": err}
         return True, {"dx": dx, "dy": dy}
@@ -226,18 +482,18 @@ def _apply(req, device=None):
         _wake_before_input()
         try:
             n = int(req.get("n") or 1)
+            b = int(req.get("b") or 1)
         except (TypeError, ValueError):
             return False, {"error": "bad_n"}
         n = 2 if n >= 2 else 1
-        ok, err = _xdo(["click", "1"])
+        b = b if b in (1, 2, 3) else 1
+        sid = str(req.get("sid") or "")
+        if sid and not _pointer_sid_ok(sid):
+            return False, {"error": "stale_session"}
+        ok, err = _INPUT.submit("click", (b, n), timeout=1.5)
         if not ok:
             return False, {"error": "xdotool_failed", "detail": err}
-        if n == 2:
-            threading.Event().wait(0.08)
-            ok2, err2 = _xdo(["click", "1"])
-            if not ok2:
-                return False, {"error": "xdotool_failed", "detail": err2}
-        return True, {"n": n}
+        return True, {"n": n, "b": b}
 
     if t == "scroll":
         _wake_before_input()
@@ -247,12 +503,85 @@ def _apply(req, device=None):
             return False, {"error": "bad_delta"}
         if not dy:
             return True, {"dy": 0}
-        button = "4" if dy < 0 else "5"
-        for _ in range(min(5, abs(dy))):
-            ok, err = _xdo(["click", button])
-            if not ok:
-                return False, {"error": "xdotool_failed", "detail": err}
+        sid = str(req.get("sid") or "")
+        if sid and not _pointer_sid_ok(sid):
+            return False, {"error": "stale_session"}
+        dy = max(-10, min(10, dy))
+        ok, err = _INPUT.submit("scroll", (dy,), timeout=1.5)
+        if not ok:
+            return False, {"error": "xdotool_failed", "detail": err}
         return True, {"dy": dy}
+
+    if t == "pointer_batch":
+        _wake_before_input()
+        sid = str(req.get("sid") or "")
+        if not _pointer_sid_ok(sid):
+            return False, {"error": "stale_session"}
+        raw = req.get("pts")
+        if not isinstance(raw, list):
+            return False, {"error": "bad_pts"}
+        pts, sx, sy = [], 0, 0
+        for item in raw[:64]:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            try:
+                px = max(-1200, min(1200, int(item[0])))
+                py = max(-1200, min(1200, int(item[1])))
+            except (TypeError, ValueError):
+                continue
+            # 整批累计限幅，防止异常客户端一次把光标甩出屏幕
+            px = max(-1200 - sx, min(1200 - sx, px))
+            py = max(-1200 - sy, min(1200 - sy, py))
+            if not px and not py:
+                continue
+            pts.append((px, py))
+            sx += px
+            sy += py
+            if abs(sx) >= 1200 and abs(sy) >= 1200:
+                break
+        if not pts:
+            return True, {"dx": 0, "dy": 0, "n": 0}
+        ok, err = _INPUT.submit("batch", (pts,), timeout=1.5)
+        if not ok:
+            return False, {"error": "xdotool_failed", "detail": err}
+        return True, {"dx": sx, "dy": sy, "n": len(pts)}
+
+    if t == "button":
+        _wake_before_input()
+        sid = str(req.get("sid") or "")
+        if not _pointer_sid_ok(sid):
+            return False, {"error": "stale_session"}
+        try:
+            b = int(req.get("b") or 1)
+        except (TypeError, ValueError):
+            return False, {"error": "bad_button"}
+        b = b if b in (1, 2, 3) else 1
+        action = str(req.get("action") or "").lower()
+        if action not in ("down", "up"):
+            return False, {"error": "bad_action"}
+        ok, err = _INPUT.submit("button", (b, action == "down"))
+        if not ok:
+            return False, {"error": "xdotool_failed", "detail": err}
+        return True, {"b": b, "action": action}
+
+    if t == "text":
+        _wake_before_input()
+        sid = str(req.get("sid") or "")
+        if not _pointer_sid_ok(sid):
+            return False, {"error": "stale_session"}
+        text = str(req.get("s") or "")
+        if len(text) > 512:
+            return False, {"error": "text_too_long", "max": 512}
+        if not text:
+            return True, {"len": 0}
+        ok, err = _INPUT.submit("text", (text,), timeout=max(7.5, len(text) * 0.10 + 2.5))
+        if not ok:
+            return False, {"error": "text_failed", "detail": err}
+        return True, {"len": len(text)}
+
+    if t == "pointer_feedback":
+        b = req.get("b") or 1
+        return _ctl({"t": "pointer_feedback", "b": b}, timeout=1.5)
 
     if t in ("home", "volume", "voice", "open", "voice_begin", "voice_end",
              "voice_text", "voice_cancel", "voice_error"):
@@ -280,15 +609,42 @@ def _apply(req, device=None):
         return True, _attach_device_state(out, device)
 
     if t == "pointer_mode":
-        # 以前只回一句确认、什么都不做。但 TV 侧有个 unclutter 在跑（2 秒不动
-        # 就藏光标），触控板模式下用户停一下看屏幕，箭头就没了，看起来像
-        # 「划了没反应」。现在转给启动器，进触控板就停 unclutter，退出再开。
-        v = str(req.get("v") or "on").strip().lower()
-        okc, payload = _ctl({"t": "pointer_mode", "v": v})
-        if okc:
-            return True, dict(payload, mode=payload.get("mode") or v)
-        # 老启动器没有这个分支：至少保持原来的确认语义，别把触控板弄坏
-        return True, {"mode": "pad" if v in ("on", "1", "true", "pad") else "key"}
+        # 指针会话唯一权威在启动器。代理只负责：转发 op/sid、维护本进程的
+        # sid/租约缓存给 pointer_batch/text 做门控、如实上抛失败（不再假成功）。
+        raw_v = str(req.get("v") or "on").strip().lower()
+        if raw_v in ("off", "0", "false", "key", "none", "关闭"):
+            v = "off"
+        elif raw_v in ("air", "airmouse", "mouse", "飞鼠"):
+            v = "air"
+        elif raw_v in ("pad", "touchpad", "on", "1", "true", "触控板"):
+            v = "pad"
+        else:
+            return False, {"error": "bad_pointer_mode", "v": raw_v}
+        body = {"t": "pointer_mode", "v": v}
+        for key in ("op", "sid"):
+            if req.get(key) is not None:
+                body[key] = req.get(key)
+        okc, payload = _ctl(body)
+        if not okc:
+            if isinstance(payload, dict):
+                return False, payload
+            return False, {"error": "launcher_unreachable"}
+        if not isinstance(payload, dict):
+            payload = {"ok": True, "mode": v}
+        if payload.get("ok") is False:
+            return False, payload
+        op = str(req.get("op") or "").strip().lower()
+        if op == "heartbeat":
+            _pointer_touch()
+            return True, payload
+        mode = str(payload.get("mode") or "").strip().lower()
+        visible = payload.get("cursor_visible", mode in ("air", "pad"))
+        sid = str(payload.get("sid") or req.get("sid") or "")
+        if v == "off" or mode not in ("air", "pad") or visible is False:
+            _pointer_mark("off", "", active=False)
+        else:
+            _pointer_mark(mode, sid, active=True)
+        return True, payload
 
     return False, {"error": "unknown_type", "t": t}
 
@@ -382,15 +738,16 @@ def voice_execute(text):
 #   * 窗口文件由 root 面板写（/usr/local/share/fnos-tv/remote-pair，JSON：
 #     {"until": 到期时间戳, "code": "4位配对码"}），面板里点「允许新手机配对」
 #     就写一次并显示配对码；
-#   * 电视装好后还没成功配过任何手机时，代理启动后自动开 10 分钟，
-#     配对码由代理临时生成，面板通过 state 查询展示，保证第一次装机不用先点按钮；
+#   * 电视装好后还没成功配过任何手机时，代理启动后自动开 2 分钟（与面板
+#     「允许新手机配对（2 分钟）」按钮保持一致），配对码由代理临时生成，
+#     面板通过 state 查询展示，保证第一次装机不用先点按钮；
 #   * 手机发现设备后必须 POST /pair 带配对码换 token，发现回包不再下发 token；
 #     已配对的来源 IP 仍按白名单直接拿 token，老手机不用重复配对。
 PAIR_FILE = os.environ.get(
     "FNOS_TV_REMOTE_PAIR_FILE", "/usr/local/share/fnos-tv/remote-pair")
 PAIR_MARKER = os.path.join(
     os.path.expanduser("~"), ".local", "state", "fnos-tv", "remote-paired")
-FIRST_PAIR_GRACE = 600
+FIRST_PAIR_GRACE = 120
 _PAIR_FALLBACK = {"until": 0.0, "code": ""}
 _PAIR_FAILS = {}
 _PAIR_MAX_FAILS = 8
@@ -905,7 +1262,8 @@ def serve_discovery(port, cmd_port, token):
             "token": tok if paired else "",
             "features": ["key", "pointer", "click", "scroll",
                          "home", "volume", "voice", "open",
-                         "voice_begin", "voice_end", "voice_text", "pointer_mode"],
+                         "voice_begin", "voice_end", "voice_text", "pointer_mode",
+                         "pointer_air", "pointer_batch", "text_input", "pointer_lease"],
         }
         sock.sendto(json.dumps(reply, ensure_ascii=False).encode(), addr)
 

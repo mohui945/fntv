@@ -162,12 +162,22 @@ def test_vosk_download_items_are_pinned():
 
 
 def test_voice_assets_are_lean():
-    total = 0
+    # 2.7.307 起随包提供纯 Python edge-tts 播音腔运行时，单独限定其体积；
+    # 其余语音资源（不含模型）仍沿用不超过 12MB 的目标。
+    edge_tts = os.path.join(ASSETS, "edge-tts")
+    other = 0
+    edge = 0
     for root, _dirs, files in os.walk(ASSETS):
         for name in files:
-            total += os.path.getsize(os.path.join(root, name))
-    mb = total / 1024.0 / 1024.0
-    assert mb < 12, "语音资源还剩 %.0fMB，随包目标是不超过 12MB" % mb
+            size = os.path.getsize(os.path.join(root, name))
+            if os.path.commonpath([root, edge_tts]) == edge_tts:
+                edge += size
+            else:
+                other += size
+    other_mb = other / 1024.0 / 1024.0
+    edge_mb = edge / 1024.0 / 1024.0
+    assert other_mb < 12, "语音资源（不含 edge-tts 运行时）还剩 %.1fMB，随包目标是不超过 12MB" % other_mb
+    assert edge_mb < 16, "随包 edge-tts 运行时 %.1fMB，超过 16MB 预算" % edge_mb
 
 
 def test_auto_without_sensevoice_never_falls_back_to_vosk(tmp_path):

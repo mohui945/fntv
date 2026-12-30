@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 
+_MAIN_T0 = time.monotonic()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # 电视全屏应用：禁用 Qt 高 DPI 逻辑缩放，按物理像素 1:1 渲染
@@ -36,14 +37,7 @@ from ui import theme as T
 from ui.async_bg import run_bg
 from ui.images import ImageStore
 from ui.pages.home import HomePage
-from ui.pages.me import MePage
-from ui.pages.list import ListPage
-from ui.pages.artist import ArtistPage
-from ui.pages.album import AlbumPage
-from ui.pages.player import PlayerPage
-from ui.pages.settings import SettingsPage
-from ui.pages.eq import EqPage
-from ui.pages.login import LoginPage
+from ui.widgets_music import ensure_auth
 
 # 2.7.202：音量 OSD 统一实现（/usr/local/bin/tv_volume_osd.py，随包部署；本地源码回退到 app/server）
 try:
@@ -55,6 +49,15 @@ except ImportError:
             sys.path.insert(0, _cand)
     from tv_volume_osd import paint_volume_card
 
+# 2.7.310：飞鼠/触控板统一鼠标点击分发（/usr/local/bin/tv_pointer_click.py）
+try:
+    from tv_pointer_click import install_pointer_clicks
+except ImportError:
+    for _cand in (os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + "/server",
+                  "/usr/local/bin"):
+        if os.path.isfile(os.path.join(_cand, "tv_pointer_click.py")) and _cand not in sys.path:
+            sys.path.insert(0, _cand)
+    from tv_pointer_click import install_pointer_clicks
 
 class SafeApp(QApplication):
     """PyQt6 槽函数异常会直接 abort 进程（电视上表现为闪退回桌面），统一兜住。"""
@@ -168,9 +171,9 @@ class VolumeOsd(QWidget):
 
 
 # 启动纯黑遮罩保留时长：只覆盖窗口刚映射、首帧还没完整呈现的极短空档。
-# 以前设成 4.2 秒是早期没有同步整页重绘时的保守等待，用户能明显看到黑屏；
-# 现在 finish() 会同步重绘所有可见子控件再撤幕，600ms 足够完成首次完整绘制。
-SPLASH_MS = 600
+# finish() 会同步重绘所有可见子控件再撤幕，200ms 足够挡住映射黑帧，
+# 同时不让用户对着黑幕干等。
+SPLASH_MS = 200
 
 
 class BlackSplash(QWidget):
@@ -252,8 +255,8 @@ class BlackSplash(QWidget):
                               % (type(w).__name__, exc), flush=True)
                 parent.repaint()
                 QCoreApplication.processEvents()
-                print("[splash] 收起遮罩，同步重绘 %d 个子控件（失败 %d）"
-                      % (painted, failed), flush=True)
+                print("[splash] 收起遮罩，同步重绘 %d 个子控件（失败 %d，进程启动 %.2fs）"
+                      % (painted, failed, time.monotonic() - _MAIN_T0), flush=True)
             except Exception as exc:  # noqa: BLE001
                 print("[splash] 同步收幕失败: %r" % (exc,), flush=True)
 
@@ -377,27 +380,52 @@ class MainWindow(QWidget):
             home.reload()
 
     def _build_pages(self):
-        self.home = HomePage(self.ctx, self)
-        self.me = MePage(self.ctx, self)
-        self.list = ListPage(self.ctx, self)
-        self.artist = ArtistPage(self.ctx, self)
-        self.album = AlbumPage(self.ctx, self)
-        self.player = PlayerPage(self.ctx, self)
-        self.settings = SettingsPage(self.ctx, self)
-        self.eq = EqPage(self.ctx, self)
-        self.login = LoginPage(self.ctx, self)
-        self.pages = {
-            "home": self.home, "me": self.me, "list": self.list,
-            "artist": self.artist, "album": self.album, "player": self.player,
-            "settings": self.settings, "eq": self.eq, "login": self.login,
-        }
-        for page in self.pages.values():
-            page.hide()
-            page.navigate.connect(self._on_navigate)
-            page.request_exit.connect(self._on_exit_request)
+        # 启动时只构建首页，其它页面首次导航到再创建（连同页面模块延迟导入），
+        # 避免启动阶段在主线程里把 9 个页面的控件树全部建一遍。
+        self.pages = {}
+        self.home = self._ensure_page("home")
+
+    def _make_page(self, name):
+        if name == "home":
+            from ui.pages.home import HomePage as cls
+        elif name == "me":
+            from ui.pages.me import MePage as cls
+        elif name == "list":
+            from ui.pages.list import ListPage as cls
+        elif name == "artist":
+            from ui.pages.artist import ArtistPage as cls
+        elif name == "album":
+            from ui.pages.album import AlbumPage as cls
+        elif name == "player":
+            from ui.pages.player import PlayerPage as cls
+        elif name == "settings":
+            from ui.pages.settings import SettingsPage as cls
+        elif name == "eq":
+            from ui.pages.eq import EqPage as cls
+        elif name == "login":
+            from ui.pages.login import LoginPage as cls
+        else:
+            return None
+        page = cls(self.ctx, self)
+        page.hide()
+        page.navigate.connect(self._on_navigate)
+        page.request_exit.connect(self._on_exit_request)
+        return page
+
+    def _ensure_page(self, name):
+        page = self.pages.get(name)
+        if page is not None:
+            return page
+        page = self._make_page(name)
+        if page is None:
+            return None
+        self.pages[name] = page
+        if name == "home":
+            self.home = page
+        return page
 
     def show_page(self, name: str, payload=None, push=True):
-        page = self.pages.get(name)
+        page = self._ensure_page(name)
         if page is None:
             return
         if self.current is page:
@@ -436,11 +464,8 @@ class MainWindow(QWidget):
         if action == "back":
             self.go_back()
             return
-        if action in self.pages:
+        if action and self._ensure_page(action) is not None:
             self.show_page(action, payload, push=True)
-            return
-        if action == "player":
-            self.show_page("player", payload, push=True)
             return
 
     def _on_exit_request(self):
@@ -700,6 +725,7 @@ def make_app(argv):
 
     app = SafeApp(qt_args or [sys.argv[0]])
     app.setApplicationName("fn-music-tv")
+    install_pointer_clicks(app)
 
     size = args.size
     if size:
@@ -795,7 +821,8 @@ def make_app(argv):
         splash.start()
         QTimer.singleShot(SPLASH_MS, splash.finish)
     win.setFocus()
-    print("[start] window shown %dx%d scale=%.2f" % (w, h, T.scale()), flush=True)
+    print("[start] window shown %dx%d scale=%.2f (进程启动 %.2fs)"
+          % (w, h, T.scale(), time.monotonic() - _MAIN_T0), flush=True)
 
     def _on_auth(result):
         ok = bool(result)
@@ -808,9 +835,20 @@ def make_app(argv):
         print("[start] auth check error:", err, flush=True)
         win.show_page("login", None, push=False)
 
-    run_bg(ctx.login_if_needed, _on_auth, _on_auth_err)
-    ctl = start_voice_ctl(app, win, ctx)
+    # 首页后台线程已经在做 ensure_auth；这里也走同一个锁，避免启动时并发发两次 me()。
+    run_bg(lambda: ensure_auth(ctx), _on_auth, _on_auth_err)
+
+    def _start_ctl_later():
+        try:
+            start_voice_ctl(app, win, ctx)
+        except Exception:
+            traceback.print_exc()
+
+    # 语音控制口（含曲库索引加载）等首帧事件循环起来后再启动，不挡窗口首绘；
+    # 80ms 后仍在遮罩期内完成，不影响语音点歌接管。
+    QTimer.singleShot(80, _start_ctl_later)
     rc = app.exec()
+    ctl = getattr(app, "_fn_music_ctl", None)
     if ctl is not None:
         voicepush.close(ctl[1])
     return rc, win, ctx

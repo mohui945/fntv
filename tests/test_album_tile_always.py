@@ -64,7 +64,8 @@ def test_album_entry_always_available():
         if e.get("name") == "相册":
             ent = e
     assert ent, "默认入口里必须有相册"
-    assert ent.get("url", "").endswith(":8766/")
+    assert ent.get("type") == "native"
+    assert ent.get("cmd")
     assert panel.tv_entry_available(ent) is True
 
 

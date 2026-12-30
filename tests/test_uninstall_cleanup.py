@@ -64,6 +64,7 @@ def test_uninstall_callback_cleans_app_data_and_preserves_hongguo(tmp_path):
     env["FNTV_UNINSTALL_HOME"] = str(home)
     env["FNTV_UNINSTALL_VAR"] = str(var)
     env["FNTV_UNINSTALL_CONF"] = str(conf_link)
+    env["wizard_action"] = "clean"
     r = subprocess.run(["bash", os.path.join(ROOT, "cmd", "uninstall_callback")],
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
@@ -77,3 +78,33 @@ def test_uninstall_callback_cleans_app_data_and_preserves_hongguo(tmp_path):
     assert not (home / ".local" / "state").exists()
     assert not (home / ".cache").exists()
     assert not (home / "tv-v257.png").exists()
+
+def test_uninstall_callback_preserves_data_without_explicit_clean(tmp_path):
+    """升级/覆盖安装不会展示卸载向导，wizard_action 为空时必须保留配置。"""
+    home = tmp_path / "home" / "fnos-desktop"
+    var = tmp_path / "appdata" / "fnos-desktop"
+    conf = tmp_path / "appconf" / "fnos-desktop"
+    files = {
+        home / ".config" / "fn-media-tv" / "config.json": '{"server":"x"}',
+        home / ".config" / "fn-music-tv" / "config.json": '{"token":"x"}',
+        home / ".cache" / "fnos-tv-album" / "credentials.json": '{"password":"x"}',
+        home / ".local" / "state" / "fnos-tv" / "remote-token": "x",
+        var / "runtime" / "logs" / "desktop.log": "x",
+        conf / "desktop.conf": "autostart=1\n",
+    }
+    for p, body in files.items():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    for mode in (None, "keep"):
+        env = dict(os.environ)
+        env["FNTV_UNINSTALL_HOME"] = str(home)
+        env["FNTV_UNINSTALL_VAR"] = str(var)
+        env["FNTV_UNINSTALL_CONF"] = str(conf)
+        env.pop("wizard_action", None)
+        if mode is not None:
+            env["wizard_action"] = mode
+        r = subprocess.run(["bash", os.path.join(ROOT, "cmd", "uninstall_callback")],
+                           env=env, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        for p, body in files.items():
+            assert p.read_text(encoding="utf-8") == body, p

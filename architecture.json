@@ -103,6 +103,32 @@
       "tests": [
         "tests/test_diagnostic_log.py"
       ]
+    },
+    "app/server/fnos_tv_native_apps.py": {
+      "layer": "domain",
+      "summary": "纯原生应用目录合并：保留已有原生条目顺序/元数据，自动追加已安装原生应用并按 name/cmd 去重，回收已卸载 auto 条目；不负责扫描安装目录、图标落盘与界面展示。",
+      "tests": [
+        "tests/test_native_apps_catalog.py"
+      ],
+      "depends_on": []
+    },
+    "app/server/fnos_files_api.py": {
+      "layer": "adapter",
+      "summary": "fnOS 文件服务 WebSocket 登录与文件读写客户端：加密登录换 ticket/secret、签名请求列目录与获取签名下载地址，虚拟路径 fnfile:vol1/<uid> 映射与登录态自愈；不负责面板界面与 HTTP Range 代理。",
+      "tests": [
+        "tests/test_fnos_files_api.py"
+      ],
+      "depends_on": [
+        "app/server/tls_pin.py"
+      ]
+    },
+    "app/server/tv_pointer_click.py": {
+      "layer": "adapter",
+      "summary": "原生 TV 应用统一鼠标点击分发：QApplication 级过滤器把飞鼠/触控板左键按下映射到 pointer_click 或通用 activate；不负责指针定位与鼠标移动。",
+      "tests": [
+        "tests/test_pointer_click.py"
+      ],
+      "depends_on": []
     }
   },
   "legacy_dependencies": {
@@ -225,6 +251,7 @@
       "app/server/ai_bridge.py",
       "app/server/fnos_tv_bundle.py",
       "app/server/fnos_tv_diag.py",
+      "app/server/fnos_tv_native_apps.py",
       "app/server/fnos_tv_plugin.py",
       "app/server/fnos_tv_voice_registry.py",
       "app/server/hw_driver.py",
@@ -246,6 +273,9 @@
     ],
     "app/server/panel_routes.py": [
       "app/server/fnos_tv_bundle.py"
+    ],
+    "app/server/panel_routes_media.py": [
+      "app/server/fnos_files_api.py"
     ],
     "app/server/tv_display.py": [
       "app/lib/fntv_contracts/state.py"
@@ -472,11 +502,6 @@
     },
     {
       "file": "app/server/fnos-tv-launcher.py",
-      "target": "app/server/fnos_tv_launcher_input.py",
-      "name": "_field_nav_js"
-    },
-    {
-      "file": "app/server/fnos-tv-launcher.py",
       "target": "app/server/fnos_tv_launcher_processes.py",
       "name": "_pids_with_arg"
     },
@@ -529,7 +554,7 @@
     }
   ],
   "max_lines": {
-    "app/server/panel.py": 5486,
+    "app/server/panel.py": 5567,
     "app/server/fnos-tv-launcher.py": 11194
   },
   "legacy_cycles": [

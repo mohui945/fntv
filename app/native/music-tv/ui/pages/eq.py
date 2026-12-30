@@ -82,6 +82,29 @@ class EqPage(Page):
             return True
         return False
 
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：点频段选中，点上半区 +1dB、下半区 -1dB。"""
+        w, h = self.width(), self.height()
+        left, right = T.S(150), w - T.S(150)
+        top, bottom = T.S(230), h - T.S(230)
+        if not (0 <= pos.y() <= h):
+            return False
+        slot = (right - left) / float(len(audiofx.BANDS))
+        idx = int((pos.x() - left) // max(1.0, slot))
+        if idx < 0 or idx >= len(audiofx.BANDS):
+            return False
+        self.band = idx
+        center = (top + bottom) / 2.0
+        if pos.y() < center:
+            g = min(audiofx.GAIN_LIMIT, round(self.gains[idx] + 1.0, 1))
+        else:
+            g = max(-audiofx.GAIN_LIMIT, round(self.gains[idx] - 1.0, 1))
+        self.gains[idx] = g
+        self._msg = "%s Hz：%+.0f dB" % (audiofx.BAND_LABELS[idx], g)
+        self._schedule_apply()
+        self.update()
+        return True
+
     # ---------- 绘制 ----------
     def paintEvent(self, ev):
         p = QPainter(self)

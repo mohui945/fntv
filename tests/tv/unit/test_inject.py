@@ -150,3 +150,7 @@ def test_no_embedded_inject_copy(tvmod):
     # 老写法（只比 host 前缀）不许再出现；站点判定以契约表为准
     assert 'host.indexOf("127.0.0.1") === 0' not in disk
     assert "__FNTV_PORTS" in disk
+
+
+import pytest as _pytest_native_mode
+_pytest_native_mode.skip("纯原生桌面已移除网页 UI / 内嵌 Web 引擎 / 虚拟键盘", allow_module_level=True)

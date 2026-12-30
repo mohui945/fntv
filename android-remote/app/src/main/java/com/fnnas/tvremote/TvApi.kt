@@ -82,6 +82,32 @@ object TvApi {
         Reply(code, text.take(600))
     }.getOrElse { Reply(-1, it.javaClass.simpleName + ": " + (it.message ?: "")) }
 
+    /**
+     * 低频/高頻指针命令共用的原始请求入口：保留 HTTP 状态码与原文，
+     * 让 PointerTransport 能区分超时、令牌过期、stale_session 并自行续期重试。
+     */
+    suspend fun postCmd(
+        conn: Conn,
+        token: String,
+        json: String,
+        deviceToken: String = "",
+        timeoutMs: Int = 1800
+    ): Reply = withContext(Dispatchers.IO) {
+        if (!conn.remote && conn.host.isBlank()) return@withContext Reply(-1, "no_host")
+        if (conn.remote && conn.fnid.isBlank()) return@withContext Reply(-1, "no_fnid")
+        val url = if (conn.remote) conn.base + "/api/remote/cmd" else conn.base + "/cmd"
+        val headers = mutableMapOf<String, String>()
+        if (conn.remote) {
+            if (token.isBlank()) return@withContext Reply(401, "FN_NO_COOKIE")
+            headers["Cookie"] = "fnos-token=" + token.trim()
+            val dt = deviceToken.trim().ifBlank { token.trim() }
+            if (dt.isNotBlank()) headers["X-Tv-Token"] = dt
+        } else if (token.isNotBlank()) {
+            headers["X-Tv-Token"] = token.trim()
+        }
+        request(url, "POST", json, headers, timeoutMs, timeoutMs)
+    }
+
     /** 发一条遥控命令，返回可直接显示给用户的结果串。 */
     suspend fun send(conn: Conn, token: String, json: String, deviceToken: String = ""): String = withContext(Dispatchers.IO) {
         if (!conn.remote && conn.host.isBlank()) return@withContext "先扫描或填地址"

@@ -193,7 +193,15 @@ view_position(struct cg_view *view)
 	struct wlr_box *layout_box = wlr_output_layout_get_box(view->server->output_layout, NULL);
 
 	if (xdg_shell_view_is_overlay(view)) {
-		/* FPK 语音提示浮层：按自身缓冲区大小贴底居中，不最大化也不抢焦点 */
+		/* FPK 浮层：不最大化也不抢焦点。
+		 * 鼠标箭头按标题里的绝对坐标定位；语音提示按自身大小贴底居中。 */
+		if (xdg_shell_view_is_pointer_overlay(view)) {
+			int x = 0, y = 0;
+			xdg_shell_view_get_pointer_pos(view, &x, &y);
+			view->lx = x;
+			view->ly = y;
+			return;
+		}
 		int width, height;
 		view->impl->get_geometry(view, &width, &height);
 		view->lx = (layout_box->width - width) / 2;
@@ -241,12 +249,18 @@ view_unmap(struct cg_view *view)
 void
 view_ensure_overlay_on_top(struct cg_server *server)
 {
-	struct cg_view *ov;
-	wl_list_for_each (ov, &server->views, link) {
-		if (xdg_shell_view_is_overlay(ov)) {
+	struct cg_view *ov, *tmp;
+	/* 先保住语音浮层，再把鼠标箭头移到最顶（列表头最后渲染） */
+	wl_list_for_each_safe (ov, tmp, &server->views, link) {
+		if (xdg_shell_view_is_overlay(ov) && !xdg_shell_view_is_pointer_overlay(ov)) {
 			wl_list_remove(&ov->link);
 			wl_list_insert(&server->views, &ov->link);
-			return;
+		}
+	}
+	wl_list_for_each_safe (ov, tmp, &server->views, link) {
+		if (xdg_shell_view_is_pointer_overlay(ov)) {
+			wl_list_remove(&ov->link);
+			wl_list_insert(&server->views, &ov->link);
 		}
 	}
 }

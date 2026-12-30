@@ -64,7 +64,7 @@
     box.innerHTML = "";
 
     box.appendChild(el("div", "lg-title", "登录飞牛账号"));
-    box.appendChild(el("div", "lg-sub", "登录一次，桌面上的应用共用这个登录态"));
+    box.appendChild(el("div", "lg-sub", "登录后仅用于浏览本机相册"));
 
     ROWS.forEach(function (row, ri) {
       var rEl = el("div", "lg-row" + (ri < 2 ? " lg-row-field" : ""));

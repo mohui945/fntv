@@ -1,0 +1,4 @@
+#!/bin/sh
+# fnOS 系统的 Python 3.11 解释器 + 随包 site-packages（不依赖宿主机 pip/venv）
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PYTHONPATH="$here/../lib/python3.11/site-packages${PYTHONPATH:+:$PYTHONPATH}" exec /usr/bin/python3.11 "$@"

@@ -10,6 +10,9 @@
 """
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 from PyQt6.QtCore import QRect, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter
 
@@ -79,6 +82,7 @@ class HomePage(Page):
         if self.loading:
             return
         self._attempts = 0
+        self._load_started = time.monotonic()
         self.loading = True
         self.hint.setText("正在加载歌单…")
         if not self.playlists:
@@ -88,18 +92,24 @@ class HomePage(Page):
         async_bg.run_bg(self._load_work, self._on_data, self._on_error)
 
     def _load_work(self):
-        """后台线程：登录兜底 + 拉歌单/收藏封面。"""
+        """后台线程：登录兜底 + 并发射出歌单/收藏封面。"""
         ensure_auth(self.ctx)
         provider = self.ctx.provider
-        playlists = provider.playlists()
-        fav_cover = None
-        try:
-            for track in provider.favorites(1, 3).items:
-                if track.cover_id:
-                    fav_cover = track.cover_id
-                    break
-        except Exception:
-            fav_cover = None
+
+        def _fav_cover():
+            try:
+                for track in provider.favorites(1, 3).items:
+                    if track.cover_id:
+                        return track.cover_id
+            except Exception:
+                pass
+            return None
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="home-load") as pool:
+            f_playlists = pool.submit(provider.playlists)
+            f_fav = pool.submit(_fav_cover)
+            playlists = f_playlists.result()
+            fav_cover = f_fav.result()
         return playlists, fav_cover
 
     def _on_data(self, result):
@@ -119,6 +129,12 @@ class HomePage(Page):
         self.hero_cards[0].set_cover_ids(roam_covers)
         fav_ids = [fav_cover] if fav_cover else roam_covers[:1]
         self.hero_cards[1].set_cover_ids(fav_ids)
+        if not getattr(self, "_first_data_logged", False):
+            self._first_data_logged = True
+            started = getattr(self, "_load_started", 0.0)
+            if started:
+                print("[home] 首次数据就绪：%d 个歌单，%.2fs"
+                      % (len(self.playlists), time.monotonic() - started), flush=True)
 
         if not self.playlists:
             self.hint.setText("暂无歌单，按返回键退出")

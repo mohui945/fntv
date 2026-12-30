@@ -14,6 +14,16 @@ import threading
 import time
 
 
+def _mpv_child_setup():
+    """父进程（音乐TV UI）被 SIGTERM/SIGKILL 时让内核收掉 mpv，避免后台继续放声音。"""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, 15, 0, 0, 0)      # PR_SET_PDEATHSIG, SIGTERM
+    except Exception:
+        pass
+
+
 class MpvError(Exception):
     pass
 
@@ -95,7 +105,8 @@ class MpvAudio:
             return True
         log = open(self.log_path, "ab", buffering=0)
         log.write(("\n=== %s start pid\n" % time.strftime("%F %T")).encode())
-        self.proc = subprocess.Popen(self.build_args(), stdout=log, stderr=log, close_fds=True)
+        self.proc = subprocess.Popen(self.build_args(), stdout=log, stderr=log,
+                                     close_fds=True, preexec_fn=_mpv_child_setup)
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:

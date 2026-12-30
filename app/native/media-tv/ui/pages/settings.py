@@ -205,6 +205,36 @@ class SettingsPage(Page):
         return QRect(T.S(SWITCH_X), T.S(SWITCH_Y0 + idx * SWITCH_STEP),
                      T.S(SWITCH_W), T.S(SWITCH_H))
 
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：左侧导航切换页签，右侧选项/开关直接生效。"""
+        try:
+            for i in range(len(NAV_LABELS)):
+                if self._nav_rect(i).contains(pos):
+                    self.nav_index = i
+                    self.area = "nav"
+                    self.content_index = self.content_memory.get(i, 0)
+                    self.update()
+                    return True
+            if self.nav_index == 0:
+                for idx in range(6):
+                    group, opt = divmod(idx, 3)
+                    if self._play_opt_rect(group, opt).contains(pos):
+                        self.area = "content"
+                        self.content_index = idx
+                        self._activate_content()
+                        return True
+            else:
+                for idx in range(len(SWITCH_SPECS)):
+                    if self._switch_rect(idx).contains(pos):
+                        self.area = "content"
+                        self.content_index = idx
+                        self._activate_content()
+                        return True
+            return True
+        except Exception:
+            traceback.print_exc()
+            return True
+
     # ---------------- 按键 ----------------
     def handle_key(self, action: str) -> bool:
         try:

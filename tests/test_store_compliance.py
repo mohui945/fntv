@@ -21,6 +21,10 @@ def test_no_internal_database_sql_or_psql_in_package_code():
                 if not name.endswith((".py", ".sh", ".js")):
                     continue
                 p = Path(dirpath) / name
+                # 随包携带的 edge-tts 第三方虚拟环境不属于项目自有代码；
+                # 其依赖 tabulate 内置 PostgreSQL 表格格式名 psql，不涉及平台数据库读写。
+                if p.is_relative_to(ROOT / "app" / "server" / "voice-assets" / "edge-tts"):
+                    continue
                 # 文档/历史说明不算；只检查可执行代码（去除整行注释）
                 for i, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                     if line.lstrip().startswith(("#", "//")):

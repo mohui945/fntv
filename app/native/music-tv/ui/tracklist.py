@@ -246,6 +246,21 @@ class TrackHeader(QWidget):
             self.play_all_clicked.emit()
         return True
 
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：返回、标签页、播放全部按钮。"""
+        m = self._metrics()
+        if m["back"].contains(pos):
+            self._focus_index = 0
+            return self._activate()
+        for i, rect in enumerate(m["tabs"]):
+            if rect.contains(pos):
+                self._focus_index = 1 + i
+                return self._activate()
+        if m["play"] is not None and m["play"].contains(pos):
+            self._focus_index = len(self._items) - 1
+            return self._activate()
+        return False
+
     # ---------- 绘制 ----------
     def _metrics(self):
         w = self.width()
@@ -510,6 +525,44 @@ class TrackListView(QWidget):
                 "title_x": title_x, "title_w": title_w, "artist_x": artist_x,
                 "artist_w": artist_w, "dur_x": dur_x, "dur_w": dur_w,
                 "heart_cx": heart_cx}
+
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：左/右两列歌曲行与行尾心形收藏。"""
+        if not self.tracks or self.width() <= 0:
+            return False
+        head_h = T.S(TABLE_HEAD_H)
+        if pos.y() < head_h:
+            return False
+        rows = self._rows_per_col()
+        row_h = self._row_h()
+        row = int((pos.y() - head_h) // max(1, row_h))
+        if row < 0 or row >= rows:
+            return False
+        col = 0
+        for c in (0, 1):
+            cols = self._columns(c)
+            if cols["x0"] <= pos.x() <= cols["right"]:
+                col = c
+                break
+        else:
+            return False
+        idx = self.top + col * rows + row
+        if idx >= len(self.tracks) or (idx - self.top) < 0:
+            return False
+        if col == 1 and (idx - self.top) < rows:
+            return False
+        cols = self._columns(col)
+        if abs(pos.x() - cols["heart_cx"]) <= T.S(30):
+            track = self.tracks[idx]
+            self.index = idx
+            self.update()
+            self.favorite_requested.emit(track)
+            return True
+        self.index = idx
+        self._ensure_visible()
+        self.update()
+        self.play_requested.emit(idx)
+        return True
 
     # ---------- 绘制 ----------
     def paintEvent(self, ev):

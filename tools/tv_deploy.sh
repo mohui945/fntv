@@ -143,8 +143,7 @@ ssh -o BatchMode=yes "$USER_@$HOST" "
         b=\$(md5sum < \$dst | cut -d' ' -f1)
         [ \"\$a\" = \"\$b\" ] && echo \"  OK  \$dst\" || echo \"  差异 \$dst\" ;
     done
-    grep -c '__FNTV_PORTS' /usr/local/bin/tv_inject.js | sed 's/^/  端口名单：/'
-    grep -c '_field_nav_js' /usr/local/bin/fnos-tv-launcher | sed 's/^/  字段导航：/'"
+    grep -c '__FNTV_PORTS' /usr/local/bin/tv_inject.js | sed 's/^/  端口名单：/' "
 
 # 相册/云盘是「两份副本」结构：运行位（LOCAL_BACKENDS 按需拉起）和包目录各一份。
 # 部署方式是 rmtree + 整树 copytree，一旦某次只成功了一半，两份就会静默分叉——

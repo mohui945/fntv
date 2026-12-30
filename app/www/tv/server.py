@@ -26,6 +26,7 @@ import re
 import json
 import os
 import sys
+import time
 # 端口/接口来自公共契约包（仓库 app/lib，装机 /usr/local/bin）
 _REPO_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib")
 for _cand in ("/usr/local/bin", "/usr/lib/fntv/python", _REPO_LIB,
@@ -174,20 +175,35 @@ def rewrite_hls_playlist(text, base_url):
     return "\n".join(out)
 
 
+_CONFIG_CACHE = {"at": 0.0, "url": ""}
+
+
 def configured_m3u():
-    """当前配置的直播源地址（面板接口优先，文件兜底）。"""
+    """当前配置的直播源地址（面板接口优先，文件兜底，5 秒内复用结果）。
+
+    /api/hls 和每个分片代理都要调用 allowed_hls_origins()；原来每片都同步
+    请求一次面板（超时 5s），面板偶发慢时会把启动和后续分片一起拖住。
+    配置变更最多延迟 5 秒生效，对播放没影响。
+    """
+    now = time.monotonic()
+    if _CONFIG_CACHE["url"] and now - _CONFIG_CACHE["at"] < 5.0:
+        return _CONFIG_CACHE["url"]
     try:
         req = urllib.request.Request(PANEL_LIVE_API)
         with urllib.request.urlopen(req, timeout=5) as resp:
             got = json.loads(resp.read().decode("utf-8", "replace"))
         val = str((got or {}).get("m3u") or "").strip()
         if val:
+            _CONFIG_CACHE.update(at=time.monotonic(), url=val)
             return val
     except Exception:
         pass
     try:
         with open(LIVE_SOURCE_FILE, encoding="utf-8") as fh:
-            return str((json.load(fh) or {}).get("m3u", "")).strip()
+            val = str((json.load(fh) or {}).get("m3u", "")).strip()
+            if val:
+                _CONFIG_CACHE.update(at=time.monotonic(), url=val)
+            return val
     except (OSError, ValueError, AttributeError):
         return ""
 

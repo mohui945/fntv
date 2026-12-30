@@ -109,17 +109,11 @@ def test_tv_cross_host_redirect_rejected():
         raise AssertionError("跨主机跳转没有被拒绝")
 
 
-def test_native_scheme_origin_allowlist():
-    """F-19C：fnosnative:// 只接受本地页和 NAS 域发起的请求。"""
-    np = load(os.path.join(SERVER, "native_player.py"), "native_audit_v2")
-    h = np.SchemeHandler.__new__(np.SchemeHandler)
-    h._player = types.SimpleNamespace(
-        win=types.SimpleNamespace(nas_host="192.168.1.10"))
-    assert h._origin_allowed("127.0.0.1") is True
-    assert h._origin_allowed("localhost") is True
-    assert h._origin_allowed("192.168.1.10") is True
-    assert h._origin_allowed("evil.example") is False
-    assert h._origin_allowed("") is False
+def test_native_scheme_player_removed():
+    """纯原生模式已移除内嵌网页播放器与 fnosnative:// 协议。"""
+    assert not os.path.exists(os.path.join(SERVER, "native_player.py"))
+    launcher = open(os.path.join(SERVER, "fnos-tv-launcher.py"), encoding="utf-8").read()
+    assert "fnosnative://" not in launcher
 
 
 def test_peer_local_only_trusts_root_gateway():

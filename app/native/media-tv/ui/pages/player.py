@@ -28,7 +28,7 @@ import re
 import subprocess
 import time
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import (QColor, QFontMetrics, QLinearGradient, QPainter, QPainterPath,
                          QPen, QPixmap, QRegion)
 from PyQt6.QtWidgets import QWidget
@@ -380,17 +380,38 @@ class VideoWidget(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
 
-class ToastBox(QWidget):
-    """屏幕中部的提示条（独立原生窗口，OSD 隐藏时提示也能看见）。
+def _init_player_overlay_window(widget):
+    """把播放器浮层设为独立顶层 override-redirect 窗口。
 
-    原生子窗口必须声明为整窗不透明，并用圆角 mask 裁边：cage/Xwayland 没有
-    合成器，半透明/未初始化的圆角像素会透出下层视频，播放中看起来像提示在闪。
+    不能作为 PlayerPage 的 X 原生子窗口：mpv 以 --wid 嵌入后会在 VideoWidget
+    里创建 GL 子窗口，cage/Xwayland 下 mpv 提交视频帧会覆盖同一顶层窗口缓冲里
+    的兄弟子窗口（真机实测 2.7.299：播放中 OSD 约 1/3 采样画面里整条消失，暂停
+    则稳定；--vo=x11 不建 GL 子窗口时也稳定）。独立顶层窗口是单独的 Wayland
+    surface，压在播放器窗口上方，视频帧更新不会再擦掉浮层。
+
+    X11BypassWindowManagerHint（override-redirect）绕开 cage 的 WM 分层，
+    WindowDoesNotAcceptFocus + WA_ShowWithoutActivating 保证弹出时不抢走
+    播放器主窗口的键盘焦点（遥控器按键仍由主窗口接收）。
+    """
+    widget.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                          | Qt.WindowType.WindowStaysOnTopHint
+                          | Qt.WindowType.X11BypassWindowManagerHint
+                          | Qt.WindowType.WindowDoesNotAcceptFocus)
+    widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+
+
+class ToastBox(QWidget):
+    """屏幕中部的提示条（独立顶层浮窗，OSD 隐藏时提示也能看见）。
+
+    整窗不透明并用圆角 mask 裁边：cage/Xwayland 没有合成器，半透明/未初始化
+    的圆角像素会透出下层视频，播放中看起来像提示在闪。
     """
 
-    def __init__(self, page, parent=None):
-        super().__init__(parent)
+    def __init__(self, page):
+        super().__init__(None)
         self.page = page
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        _init_player_overlay_window(self)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setAutoFillBackground(False)
@@ -421,10 +442,10 @@ class ToastBox(QWidget):
 class PauseOverlay(QWidget):
     """暂停态：画面中央圆形深色底 + 白色播放三角（圆形用窗口 mask 裁出，盒子无合成器也能显示）。"""
 
-    def __init__(self, page, parent=None):
-        super().__init__(parent)
+    def __init__(self, page):
+        super().__init__(None)
         self.page = page
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        _init_player_overlay_window(self)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAutoFillBackground(False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -437,6 +458,11 @@ class PauseOverlay(QWidget):
                                  QRegion.RegionType.Ellipse))
         except Exception:
             pass
+
+    def pointer_click(self, pos) -> bool:
+        self.page._toggle_pause()
+        self.page.show_osd(True)
+        return True
 
     def paintEvent(self, ev):
         try:
@@ -458,10 +484,10 @@ class PauseOverlay(QWidget):
 class InfoOverlay(QWidget):
     """「播放信息」浮层（设置 → 播放信息 → 开启时显示在右上角）。"""
 
-    def __init__(self, page, parent=None):
-        super().__init__(parent)
+    def __init__(self, page):
+        super().__init__(None)
         self.page = page
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        _init_player_overlay_window(self)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.hide()
@@ -487,22 +513,35 @@ class InfoOverlay(QWidget):
 
 
 class OSDStrip(QWidget):
-    """底部不透明 OSD 浮条（普通态：片名/进度/时间/按钮；面板态：按钮行 + 面板）。"""
+    """底部不透明 OSD 浮条（普通态：片名/进度/时间/按钮；面板态：按钮行 + 面板）。
 
-    def __init__(self, page, parent=None):
-        super().__init__(parent)
+    独立顶层浮窗（见 _init_player_overlay_window）并声明 WA_OpaquePaintEvent：
+    cage/Xwayland 没有合成器，浮窗必须整窗不透明、用 mask/自绘裁边；
+    _page_top 是浮条顶边在播放器页面坐标系里的 y（面板态比普通态更高），
+    绘制时把页面坐标平移到浮窗本地坐标，不能依赖顶层窗口的 self.y()。
+    """
+
+    def __init__(self, page):
+        super().__init__(None)
         self.page = page
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self._page_top = 0
+        _init_player_overlay_window(self)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setAutoFillBackground(False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def pointer_click(self, pos) -> bool:
+        from PyQt6.QtCore import QPoint
+        return self.page.pointer_click(QPoint(pos.x(), pos.y() + int(self._page_top)))
 
     def paintEvent(self, ev):
         try:
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            p.translate(0, -self.y())      # 统一用页面绝对坐标绘制
-            self.page.paint_osd(p, self.width(), self.page.height(), self.y())
+            top = int(self._page_top)
+            p.translate(0, -top)      # 统一用页面绝对坐标绘制
+            self.page.paint_osd(p, self.width(), self.page.height(), top)
             p.end()
         except Exception:
             pass
@@ -576,6 +615,8 @@ class PlayerPage(Page):
         self._recover_denied = False
         self._prep_retries = 0
         self._exit_armed = False
+        self._auth_refreshing = False
+        self._auth_retry_count = 0
         # 定时器
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
@@ -595,10 +636,10 @@ class PlayerPage(Page):
         self._report_timer.timeout.connect(self._report_progress)
         # 子窗口
         self.video = VideoWidget(self)
-        self.toast_box = ToastBox(self, self)
-        self.pause_box = PauseOverlay(self, self)
-        self.info_box = InfoOverlay(self, self)
-        self.osd = OSDStrip(self, self)
+        self.toast_box = ToastBox(self)
+        self.pause_box = PauseOverlay(self)
+        self.info_box = InfoOverlay(self)
+        self.osd = OSDStrip(self)
         self.osd.hide()
         self._refresh_buttons()
 
@@ -652,6 +693,8 @@ class PlayerPage(Page):
         self._recover_denied = False
         self._recoveries = 0
         self._prep_retries = 0
+        self._auth_refreshing = False
+        self._auth_retry_count = 0
         self._idle_since = 0.0
         self._retried = False
         self._switching = False
@@ -738,6 +781,8 @@ class PlayerPage(Page):
             self.loading = False
             self._retried = False
             self._recoveries = 0
+            self._auth_retry_count = 0
+            self._auth_refreshing = False
             if not session or not session.url:
                 self._on_play_err("播放地址为空")
                 return
@@ -847,9 +892,16 @@ class PlayerPage(Page):
             # 反复重排兄弟叠层导致闪烁（与直播的 video_host 分层保持一致）。
             self.video.show()
             self.video.lower()
+            headers = None
+            try:
+                if hasattr(self.ctx, "stream_headers"):
+                    headers = self.ctx.stream_headers()
+            except Exception:
+                headers = None
             self.mpv = MpvPlayer(int(self.video.winId()), self.play_url,
                                  self.ctx.api.token, hwdec="vaapi" if hw else "no",
-                                 extra_args=extra or None, start=start)
+                                 extra_args=extra or None, start=start,
+                                 headers=headers)
             self.mpv.start()
             try:
                 self.mpv.set_speed(self.speed)
@@ -1070,10 +1122,105 @@ class PlayerPage(Page):
         return None
 
     # ---------------- 定时 ----------------
+    @staticmethod
+    def _is_auth_error_text(text) -> bool:
+        t = str(text or "").lower()
+        return "401" in t or "unauthorized" in t
+
+    def _check_mpv_auth_error(self) -> bool:
+        """MPV 起播/播放途中遇到 401：触发重登并热更新请求头。"""
+        if self.mpv is None or self._auth_refreshing:
+            return False
+        events = []
+        try:
+            events = self.mpv.drain_events() or []
+        except Exception:
+            events = []
+        auth = False
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("event") != "end-file" or ev.get("reason") != "error":
+                continue
+            err = str(ev.get("error") or ev.get("file_error") or "")
+            if self._is_auth_error_text(err):
+                auth = True
+                break
+            if not err:
+                try:
+                    if self._is_auth_error_text(self.mpv.log_tail()):
+                        auth = True
+                        break
+                except Exception:
+                    pass
+        if not auth:
+            try:
+                if self._is_auth_error_text(self.mpv.read_new_log()):
+                    auth = True
+            except Exception:
+                pass
+        if auth:
+            self._trigger_stream_auth_refresh()
+            return True
+        return False
+
+    def _trigger_stream_auth_refresh(self):
+        if self._auth_refreshing:
+            return
+        if self._auth_retry_count >= 2:
+            self._fail("播放授权已过期，自动重新登录失败，请按重试")
+            return
+        if not hasattr(self.ctx, "refresh_stream_auth"):
+            return
+        self._auth_refreshing = True
+        self._idle_since = 0.0
+        resume = max(0.0, self.position)
+        self.toast("播放授权已过期，正在重新登录…", 2400)
+        async_bg.run_bg(self.ctx.refresh_stream_auth,
+                        lambda h: self._on_stream_auth_ok(h, resume),
+                        self._on_stream_auth_err)
+
+    def _on_stream_auth_ok(self, headers, resume=0.0):
+        try:
+            self._auth_refreshing = False
+            self._auth_retry_count += 1
+            mpv = self.mpv
+            if mpv is None:
+                return
+            ok = False
+            try:
+                ok = bool(mpv.set_headers(headers))
+            except Exception:
+                ok = False
+            if ok:
+                try:
+                    ok = bool(mpv.loadfile(
+                        self.play_url,
+                        start=resume if float(resume or 0) > 1.0 else None))
+                except Exception:
+                    ok = False
+            self._idle_since = 0.0
+            if ok:
+                self.toast("播放授权已刷新，继续播放", 1800)
+            else:
+                # IPC 热更新或换源失败：退回重启 mpv（新进程用新 headers）
+                self.start_mpv()
+        except Exception as e:  # noqa: BLE001
+            self._auth_refreshing = False
+            self._fail("播放授权刷新失败：%s" % e)
+
+    def _on_stream_auth_err(self, err):
+        self._auth_refreshing = False
+        self._fail("播放授权已过期，重新登录失败：%s" % err)
+
     def _tick(self):
         if self.mpv is None or self._switching:
             return
+        if self._check_mpv_auth_error():
+            return
         now = time.time()
+        prev_pos = self.position
+        prev_dur = self.duration
         try:
             idle = self.mpv.idle_active()
             if idle and not self.loading and not self._started_playing and not self._switching:
@@ -1111,7 +1258,9 @@ class PlayerPage(Page):
                 return
             if not idle:
                 self._idle_since = 0.0
-            self.position = self.mpv.time_pos()
+            pos = self.mpv.time_pos()
+            if pos is not None:
+                self.position = pos
             if self.position > 1.0:
                 self._started_playing = True
                 self._prep_retries = 0
@@ -1125,7 +1274,8 @@ class PlayerPage(Page):
             paused = self.mpv.is_paused()
         except Exception:
             return
-        if paused != self.paused:
+        paused_changed = paused != self.paused
+        if paused_changed:
             self.paused = paused
             self._refresh_buttons()
             self._sync_pause_overlay()
@@ -1133,7 +1283,10 @@ class PlayerPage(Page):
         elif self.osd_visible and not self._hide_timer.isActive():
             self._reset_hide_timer()
         if self.osd_visible:
-            self._update_osd_views()
+            if paused_changed:
+                self.osd.update()
+            else:
+                self._update_osd_views(prev_pos, prev_dur)
         if self.duration and self.position >= self.duration - 1.0 and not self._switching:
             self._on_finished()
 
@@ -1321,20 +1474,28 @@ class PlayerPage(Page):
     def _btn_cy(self):
         return self.height() - T.S(PANEL_BTN_CY_OFF if self.panel else BTN_CY_OFF)
 
+    def _place_player_overlay(self, box, x, y, w, h):
+        """把顶层浮窗摆到播放器页面坐标 (x, y, w, h) 对应的屏幕位置。"""
+        pt = self.mapToGlobal(QPoint(int(x), int(y)))
+        box.setGeometry(pt.x(), pt.y(), max(1, int(w)), max(1, int(h)))
+
     def _layout_osd(self):
         w, h = self.width(), self.height()
-        self.osd.setGeometry(0, h - self._strip_h(), w, self._strip_h())
+        strip_top = h - self._strip_h()
+        self.osd._page_top = strip_top
+        self._place_player_overlay(self.osd, 0, strip_top, w, self._strip_h())
         d = T.S(PAUSE_D)
-        self.pause_box.setGeometry(int((w - d) / 2), int((h - d) / 2), d, d)
+        self._place_player_overlay(self.pause_box, int((w - d) / 2), int((h - d) / 2), d, d)
         lines = max(1, len(self.info_lines()))
         iw = T.S(560)
         ih = T.S(36) + T.S(40) * lines
-        self.info_box.setGeometry(w - iw - T.S(60), T.S(140), iw, ih)
+        self._place_player_overlay(self.info_box, w - iw - T.S(60), T.S(140), iw, ih)
         try:
             fm = QFontMetrics(T.F_medium(26))
             tw = min(w - T.S(120), fm.horizontalAdvance(self.toast_text or "") + T.S(110))
             th = T.S(68)
-            self.toast_box.setGeometry(int((w - tw) / 2), int(h / 2 - T.S(38)), int(tw), int(th))
+            self._place_player_overlay(self.toast_box, int((w - tw) / 2), int(h / 2 - T.S(38)),
+                                       int(tw), int(th))
         except Exception:
             pass
 
@@ -1392,8 +1553,45 @@ class PlayerPage(Page):
         except Exception:
             pass
 
-    def _update_osd_views(self):
-        self.osd.update()
+    def _progress_dirty_rects(self, old_pos, new_pos, dur):
+        """500ms 进度刷新只重绘进度条变化段 + 时间文字。
+
+        cage/Xwayland 没有合成器，OSD 是原生 X 子窗口；每次整条重绘会在
+        XPutImage/合成时短暂露出旧画面，表现为进度条闪烁。这里只提交变化区域。
+        """
+        rects = []
+        try:
+            w, h = self.width(), self.height()
+            top = int(getattr(self.osd, "_page_top", 0))
+            bx = T.S(MARGIN)
+            bw = max(1, w - 2 * bx)
+            dur = max(1.0, float(dur or 0))
+            old_r = max(0.0, min(1.0, float(old_pos or 0) / dur))
+            new_r = max(0.0, min(1.0, float(new_pos or 0) / dur))
+            by = h - T.S(BAR_CY_OFF) - top
+            d = T.S(THUMB_D) + (T.S(15) if self.zone == "seek" else 0)
+            pad = T.S(4)
+            x1 = bx + bw * min(old_r, new_r) - d / 2 - pad
+            x2 = bx + bw * max(old_r, new_r) + d / 2 + pad
+            bounds = QRect(0, 0, w, self.osd.height())
+            rects.append(QRect(int(x1), int(by - d / 2 - pad),
+                               max(1, int(x2 - x1)), int(d + 2 * pad)).intersected(bounds))
+            ty = h - T.S(TIME_CY_OFF) - top
+            rects.append(QRect(T.S(MARGIN) - T.S(4), int(ty - T.S(26)),
+                               T.S(360), T.S(52)).intersected(bounds))
+        except Exception:
+            return [self.osd.rect()]
+        return [r for r in rects if not r.isEmpty()]
+
+    def _update_osd_views(self, prev_pos=None, prev_dur=None):
+        if self.osd_visible and not self.panel:
+            if prev_pos is None or prev_dur is None or prev_dur != self.duration:
+                self.osd.update()
+            else:
+                for rect in self._progress_dirty_rects(prev_pos, self.position, self.duration):
+                    self.osd.update(rect)
+        elif not self.panel:
+            self.osd.update()
         if self.show_info:
             self.info_box.update()
 
@@ -1741,7 +1939,9 @@ class PlayerPage(Page):
             return
         try:
             self.mpv.seek(delta)
-            self.position = self.mpv.time_pos()
+            pos = self.mpv.time_pos()
+            if pos is not None:
+                self.position = pos
             if not self.osd_visible:
                 self.show_osd(True)
                 self.toast("%s %ds" % ("快进" if delta > 0 else "快退", abs(delta)), 800)
@@ -2628,6 +2828,32 @@ class PlayerPage(Page):
                 self.osd.update()
         except Exception:
             pass
+
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：OSD 按钮、进度条与视频中央暂停。"""
+        if self.panel:
+            return True
+        if self.osd_visible:
+            labels = self._button_list()
+            for i, (key, _label) in enumerate(labels):
+                if self._cap_rect(i).contains(pos):
+                    self.zone = "buttons"
+                    self.osd_index = i
+                    self._activate_button(key)
+                    self.osd.update()
+                    return True
+            by = self.height() - T.S(BAR_CY_OFF)
+            if abs(pos.y() - by) <= T.S(42) and self.duration > 0:
+                bx = T.S(MARGIN)
+                bw = max(1, self.width() - 2 * T.S(MARGIN))
+                ratio = max(0.0, min(1.0, (pos.x() - bx) / float(bw)))
+                delta = ratio * float(self.duration) - float(self.position or 0.0)
+                if abs(delta) > 0.5:
+                    self._seek(delta)
+                return True
+        self._toggle_pause()
+        self.show_osd(True)
+        return True
 
     # ---------------- 页面绘制 ----------------
     def resizeEvent(self, ev):

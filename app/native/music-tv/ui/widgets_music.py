@@ -265,6 +265,21 @@ class MusicTabs(QWidget):
     def activate(self):
         if 0 <= self._index < len(self.ITEMS):
             self.activated.emit(self.ITEMS[self._index][0])
+    def pointer_click(self, pos) -> bool:
+        """统一鼠标点击：按点击落在左/右半区选中对应标签并激活。"""
+        if self.width() <= 0 or self.height() <= 0:
+            return False
+        pad = max(T.raw(3.0), T.S(4))
+        cell_w = (self.width() - pad * 2) / 2.0
+        idx = int((pos.x() - pad) // max(1.0, cell_w))
+        if idx < 0 or idx >= len(self.ITEMS):
+            return False
+        if not (0 <= pos.y() <= self.height()):
+            return False
+        self._index = idx
+        self.set_focused(True)
+        self.activate()
+        return True
 
     # ---- 绘制 ----
     def paintEvent(self, ev):

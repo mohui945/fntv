@@ -44,7 +44,6 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
 | `bwrap` | bubblewrap 插件沙箱 | 随包 `vendor/bin/bwrap`（0.8.0） | 插件隔离与包用户私有 runtime 命名空间 | 插件拒跑；私有运行时无法挂载，桌面/面板无法启动 |
 | `mpv` | mpv 播放器 | 随包 `vendor/bin/mpv`（0.35.1） | 影视TV/直播/音乐TV/文件管理视频播放（`--wid` 内嵌，VA-API 硬解） | 视频、直播、音乐放不了 |
 | `pyqt6` | PyQt6 | 随包 `vendor/python/PyQt6`（6.4.2） | 启动器与原生应用界面 | 启动器和原生应用起不来（面板 HTTP 不依赖 Qt） |
-| `qtwebengine` | QtWebEngine | 随包 `vendor/python/PyQt6/QtWebEngine*.so` + `vendor/lib/libQt6WebEngineCore.so.6` + `vendor/qt6/libexec/QtWebEngineProcess` | 内嵌网页应用（相册/光鸭/登录页/扫码助手） | 网页应用不可用；Chromium 随包版本走，升级需回归 |
 | `display-session` | cage + Xwayland | 随包 `vendor/bin/cage`、`vendor/bin/Xwayland` | 包用户直接接管 DRM/KMS，提供 Wayland 合成与 X11 兼容层 | 桌面无法启动，显示器停在控制台/黑屏 |
 | `x11-tools` | X11 工具 | 随包 `vendor/bin/{xdotool,xrandr,xset,unclutter,xprop,xwininfo,xdpyinfo}` | 遥控按键注入、窗口焦点与叠放、分辨率切换、DPMS 息屏、隐藏指针 | 遥控、焦点、分辨率或息屏控制失效 |
 | `pulseaudio` | PulseAudio | 随包 `vendor/bin/pulseaudio`、`vendor/bin/pactl` + `vendor/pulse` 模块/配置 | 输出切换、音量、静音、录音 | 没声音、音量键与录音失效 |
@@ -57,6 +56,7 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
 | `pypinyin` | pypinyin | 随包 `server/voice-assets/pinyin`（0.55.0） | 汉字转带声调拼音喂 espeak-ng | 回应语退回 espeak 直读汉字（按字母拼读） |
 | `espeak-ng` | espeak-ng | 随包 `server/voice-assets/tts/espeak-ng`（1.51） | 唤醒回应语、机械音朗读 | 机械音朗读跳过，不影响识别与指令 |
 | `voice-py` | voice-py | 随包 `server/voice-assets/voice-py`（cffi/srt/tqdm 等） | 面板下载的 vosk 运行时依赖 | 本地语音识别/唤醒不可用（可改 HTTP 识别） |
+| `edge-tts` | edge-tts 播音腔运行时 | 随包 `server/voice-assets/edge-tts`（edge-tts 7.4.2 + aiohttp 等，约 13MB） | 播音腔回答语音/唤醒回应语（使用系统 Python 3.11） | 退回 espeak-ng 机械音 |
 | `websockets` | websockets | 随包 `vendor/python/websockets`（10.4，纯 Python） | fnOS 登录与 CDP 取 cookie 的 WSS 客户端 | 面板/相册/launcher 登录 NAS 静默失败 |
 | `ffmpeg` | ffmpeg / ffprobe | 随包 `vendor/bin/{ffmpeg,ffprobe}`（Debian 12 官方 `7:5.1.9-0+deb12u1`，从锁定 sha256 的 .deb 提取） | TTS 转码、WebP 封面兜底（视频解码由 mpv 负责） | TTS/封面兜底失效，视频播放不受影响 |
 | `python3-xlib` | python3-xlib | 宿主可选模块（momo 未装） | 查找 mpv/原生窗口位置、设置 EWMH 窗口标志 | 退化为 xdotool/ctypes 路径，个别窗口状态可能不准 |
@@ -90,7 +90,7 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
 
 ## 四、随包第三方语音资源（`app/server/voice-assets/`）
 
-装机时由 `panel_display.py` 拷到运行时 `/usr/local/share/fnos-tv/{pinyin,tts,voice-py}`；
+装机时由 `panel_display.py` 拷到运行时 `/usr/local/share/fnos-tv/{pinyin,tts,voice-py}` 与 `/usr/local/share/fnos-tv-voice/edge-tts`；
 第三方声明 `THIRD_PARTY_NOTICES.md` 与许可证全文 `licenses/` 同时部署。
 机器可读清单在 `deps.py` 的 `THIRD_PARTY`。
 
@@ -104,6 +104,7 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
 | `voice-py/` pycparser | 3.12 | BSD-3-Clause | https://github.com/eliben/pycparser | `pycparser-BSD-3-Clause.txt` |
 | `voice-py/` srt | 3.5.3 | MIT | https://github.com/cdown/srt | `srt-MIT.txt` |
 | `voice-py/` tqdm | 4.70.1 | **MPL-2.0 AND MIT** | https://github.com/tqdm/tqdm | `tqdm-MPL-2.0.txt` |
+| `edge-tts/` | edge-tts 7.4.2 + aiohttp/certifi 等（约 13MB，CPython 3.11/amd64） | LGPL-3.0-only AND MIT（依赖许可见 `edge-tts-*.txt`） | https://github.com/rany2/edge-tts | `edge-tts-edge_tts-LICENSE.txt` 等 16 个 |
 
 - `voice-py/` 里带有 `vosk-0.3.45.dist-info` 元数据，但 **vosk 包代码与模型不随包**，
   由面板下载（带 sha256 校验）；其源码/许可见 https://github.com/alphacep/vosk-api 。
@@ -173,8 +174,8 @@ curl -s http://127.0.0.1:<面板端口>/api/status | python3 -c 'import json,sys
    `vendor_lock.py verify` 都会强校验宿主指纹、组件版本、逐文件哈希、许可证文本哈希与
    SBOM；最终还会把 `app.tgz` 解流后逐项核对包内清单/SBOM/基线/许可证全文与文件哈希。
 
-许可证范围：根 `LICENSE` 的 MIT 仅覆盖本项目原创源码与资源，不覆盖 Qt6 / QtWebEngine /
-PyQt6 / Chromium、mpv、FFmpeg、PulseAudio、cage、Xwayland、bubblewrap、ALSA、X11 工具、
+许可证范围：根 `LICENSE` 的 MIT 仅覆盖本项目原创源码与资源，不覆盖 Qt6 /
+PyQt6、mpv、FFmpeg、PulseAudio、cage、Xwayland、bubblewrap、ALSA、X11 工具、
 espeak-ng 等第三方组件（受 LGPL-3.0、GPL-2.0/3.0、BSD、MIT、Apache-2.0 等各自约束）。
 
 完整供应链流程（`SOURCE_DATE_EPOCH` 可复现构建、两次构建对比脚本、发布 SBOM 字段、
@@ -191,7 +192,7 @@ Ed25519 密钥管理/轮换、离线验签与 CI 覆盖）见 `docs/supply-chain
 | pytest | `tests/`（`PATH=/usr/bin:$PATH /usr/bin/python3 -m pytest -q tests`） |
 | Pillow（PIL） | `tools/make_pet_*.py` 生成桌宠素材 |
 | numpy | `tools/` 下的素材/分析脚本（运行时为宿主可选） |
-| PyQt6 + QtWebEngine | 技能脚本 `skills/飞牛tv桌面插件/scripts/preview_tile.py` 磁贴预览、本地 GUI 工具 |
+| PyQt6 | 技能脚本 `skills/飞牛tv桌面插件/scripts/preview_tile.py` 磁贴预览、本地 GUI 工具 |
 
 ## 维护约定
 

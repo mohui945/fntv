@@ -34,9 +34,10 @@ def test_broken_json_falls_back(tvmod, tmp_path):
 
 
 def test_valid_entries_kept(tvmod, tmp_path):
-    # 别用「影视」当样例：1.11.31 起网页版影视退役，会被 load_conf 摘掉
     p = _write(tmp_path, {"nas_url": "https://10.0.0.2:5667",
-                          "apps": [{"name": "音乐", "url": "{nas}/music/", "icon": "music.png"}]})
+                          "apps": [{"name": "音乐", "type": "native",
+                                    "cmd": "/usr/local/bin/fn-music-tv-run",
+                                    "icon": "music.png"}]})
     conf = tvmod.load_conf(str(p))
     assert conf["nas_url"] == "https://10.0.0.2:5667"
     assert conf["apps"][0]["name"] == "音乐"
@@ -56,12 +57,12 @@ def test_dangerous_scheme_rejected(tvmod, tmp_path, bad_url):
     assert "坏条目" not in names, "%s 不该被接受" % bad_url
 
 
-def test_mixed_entries_only_safe_kept(tvmod, tmp_path):
+def test_mixed_entries_only_native_kept(tvmod, tmp_path):
     p = _write(tmp_path, {"apps": [
-        {"name": "ok", "url": "https://10.0.0.2:5667/v/"},
+        {"name": "ok", "type": "native", "cmd": "/usr/local/bin/fn-music-tv-run"},
         {"name": "bad", "url": "file:///root/.ssh/id_rsa"},
+        {"name": "web", "url": "https://10.0.0.2:5667/v/"},
         {"name": "", "url": "https://x/"},
-        {"url": "https://no-name/"},
         "不是字典",
     ]})
     conf = tvmod.load_conf(str(p))
@@ -77,8 +78,10 @@ def test_explicit_empty_apps_respected(tvmod, tmp_path):
 
 def test_long_and_unicode_names(tvmod, tmp_path):
     name = "超长名称" * 20
-    p = _write(tmp_path, {"apps": [{"name": name, "url": "https://x/"},
-                                   {"name": "媒体 🎬", "url": "{nas}/v/"}]})
+    p = _write(tmp_path, {"apps": [
+        {"name": name, "type": "native", "cmd": "/usr/local/bin/a"},
+        {"name": "媒体 🎬", "type": "native", "cmd": "/usr/local/bin/b"},
+    ]})
     conf = tvmod.load_conf(str(p))
     assert conf["apps"][0]["name"] == name
     assert conf["apps"][1]["name"] == "媒体 🎬"

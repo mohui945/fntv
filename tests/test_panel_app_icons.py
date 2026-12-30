@@ -114,18 +114,15 @@ def test_backfill_fixes_home_tiles():
         _entry(name="直播", cmd="/usr/local/bin/fnos-tv-live-native"),
         _entry(name="影视TV", cmd="/usr/local/bin/fnos-tv-media-run"),
         _entry(name="音乐tv", cmd="/usr/local/bin/fn-music-tv-run"),
-        {"name": "文件管理", "url": "{nas}/"},          # 内置条目也要补
-        {"name": "桌面面板", "url": "http://127.0.0.1:18620/"},
-        {"name": "认不出的", "url": "http://127.0.0.1:9999/"},
+        _entry(name="相册", cmd="/usr/local/bin/fnos-tv-album-native"),
+        {"name": "认不出的", "type": "native", "cmd": "/usr/local/bin/unknown"},
     ]
     fixed = panel.backfill_app_icons(apps)
     icons = {a["name"]: a.get("icon") for a in apps}
-    # 有应用包时优先用包里那张真图（app_*.png），没包时退回随包 assets，
-    # 两种都算修好——判据是「图标文件真的落在 assets 里」。
-    for name in ("直播", "影视TV", "音乐tv", "文件管理", "桌面面板"):
+    for name in ("直播", "影视TV", "音乐tv", "相册"):
         assert _icon_file_ok(icons[name]), name
     assert "icon" not in apps[-1]
-    assert fixed >= 5
+    assert fixed >= 4
 
 
 def test_rename_and_merge_duplicate():

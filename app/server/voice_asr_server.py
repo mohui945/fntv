@@ -23,7 +23,7 @@ sensevoice_missing，让启动器提示去面板下载；显式 engine=vosk 仍�
     {"t":"ping"}                                -> {"ok":true,"version":6,"models":[...]}
     {"wav":"/tmp/x.wav","engine":"sensevoice","model":"..."} -> {"text":"..."}
     {"t":"unload"}                              -> {"ok":true} 释放内存中的识别模型
-    {"t":"warm"}                                -> {"ok":true} 后台按当前配置预热
+    {"t":"warm"}                                -> {"ok":true} 显式预热（录音开始/面板切常驻）
     {"t":"quit"}                                -> {"ok":true} 然后退出
 失败一律回 {"ok":false,"code":"...","error":"..."}；code 让调用方能区分
 「模型没下载」（不要再回退 Vosk）和普通识别失败。
@@ -68,6 +68,7 @@ MIRROR = Path("/usr/local/share/fnos-tv/voice.json")
 SAMPLE_RATE = 16000
 CHUNK = 1600                      # 100ms 一帧，和识别器的内部帧长对齐
 PROTOCOL = 6                      # 和启动器的 ping/pong 握手版本，改协议就 +1
+COLD_IDLE_SECONDS = 60            # 冷启动默认：开机不加载，用后空闲 60 秒释放
 LOG_PATH = "/tmp/fnos-tv-asr-%d.log" % os.getuid()
 for _p in VOICE_PY_DIRS:
     if _p.is_dir() and str(_p) not in sys.path:
@@ -219,10 +220,10 @@ class AsrServer:
     def _cold_start(self):
         if self.model_dir:
             return False
-        return not bool(read_voice_conf().get("asr_keep_warm", True))
+        return not bool(read_voice_conf().get("asr_keep_warm", False))
 
-    def warm_up(self):
-        """启动即加载显式选中的模型，这样第一句也不用等加载。
+    def warm_up(self, force=False):
+        """预热本地识别模型；冷启动默认下开机不加载，录音前由启动器显式 force 预热。
 
         规则：
           - `--model` 显式给了目录 = 排障用的 Vosk，照旧加载；
@@ -232,7 +233,7 @@ class AsrServer:
             模型。尤其不再偷偷加载 Vosk：J3455 上它单句 7 秒，既不能兜底，
             又白白占 150MB 内存。
         """
-        if self._cold_start():
+        if not force and self._cold_start():
             log("冷启动模式：不预热识别模型")
             return
         if self.model_dir:
@@ -361,7 +362,6 @@ class AsrServer:
             req = json.loads(line.decode("utf-8", "ignore"))
             if not isinstance(req, dict):
                 raise ValueError("请求必须是 JSON 对象")
-            self.last_active = time.monotonic()
             kind = str(req.get("t") or "").strip()
             if kind == "ping":
                 self._reply(conn, {"ok": True, "version": PROTOCOL,
@@ -373,7 +373,10 @@ class AsrServer:
                                    "models": [list(k) for k in sorted(self.models)]})
                 return
             if kind == "warm":
-                self.warm_up()
+                # 显式预热用于：录音开始时与收音并行加载、面板切常驻内存。
+                # 它不受冷启动拦截，否则冷启动默认下录音前预热永远不生效。
+                self.last_active = time.monotonic()
+                self.warm_up(force=True)
                 self._reply(conn, {"ok": True,
                                    "models": [list(k) for k in sorted(self.models)]})
                 return
@@ -387,12 +390,9 @@ class AsrServer:
             engine = str(req.get("engine") or "").strip().lower()
             model_dir = str(req.get("model") or "").strip() or self.model_dir
             engine, model_dir = self.resolve_request(engine, model_dir)
+            self.last_active = time.monotonic()
             t0 = time.monotonic()
-            try:
-                text = self.transcribe(wav, engine, model_dir)
-            finally:
-                if self._cold_start():
-                    self._release_models("冷启动用后释放")
+            text = self.transcribe(wav, engine, model_dir)
             log("转写完成 %s %.2fs：%s" % (engine, time.monotonic() - t0,
                                        text[:40] or "(空)"))
             self.last_active = time.monotonic()
@@ -458,6 +458,10 @@ class AsrServer:
             try:
                 conn, _ = sock.accept()
             except socket.timeout:
+                if (self.models and self._cold_start()
+                        and time.monotonic() - self.last_active
+                        > COLD_IDLE_SECONDS):
+                    self._release_models("空闲 %ds 自动释放" % COLD_IDLE_SECONDS)
                 if self.idle_seconds and (time.monotonic() - self.last_active
                                           > self.idle_seconds):
                     log("空闲 %ds，退出" % self.idle_seconds)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+import shutil
 
 EC_SOURCE = "fnos_tv_ec"
 EC_SINK = "fnos_tv_ec_out"
@@ -49,20 +50,68 @@ def real_mics():
             and not n.startswith(EC_SINK)]
 
 
+def _probe_peak(name, seconds=0.15):
+    """短录一小段，返回 16-bit 采样峰值；打不开或没有 parecord 返回 None。
+
+    需要这个是因为 USB 复合设备里可能混着「假麦克风」：例如 2.4G 遥控器
+    接收器也暴露一路 USB Audio capture，平时恒定输出全 0，但它常排在
+    真正的 USB 麦克风前面。只按名字挑会选中它，唤醒永远听不到声音。
+    """
+    exe = shutil.which("parecord")
+    if not exe:
+        return None
+    argv = [exe, "--device=%s" % name, "--format=s16le", "--rate=16000",
+            "--channels=1", "--raw", "--latency-msec=40"]
+    try:
+        cp = subprocess.run(argv, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=seconds)
+        data = cp.stdout or b""
+    except subprocess.TimeoutExpired as exc:
+        data = exc.stdout or b""
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if len(data) < 2:
+        return None
+    peak = 0
+    for i in range(0, len(data) - 1, 2):
+        v = data[i] | (data[i + 1] << 8)
+        if v & 0x8000:
+            v -= 0x10000
+        if v < 0:
+            v = -v
+        if v > peak:
+            peak = v
+    return peak
+
+
 def pick_mic():
-    """挑一个真实麦克风：usb 优先，其次 mic / input，最后随便一个真人能说话的。
+    """挑一个真正在出信号的麦克风：usb 优先，其次 mic / input。
 
     不能直接信 PulseAudio 默认源——它可能是 alsa_output.*.monitor，录音录的是
-    电脑自己放的声音，安静屋里永远 -90dB，VAD 一句也切不出来。
+    电脑自己放的声音，安静屋里永远 -90dB，VAD 一句也切不出来；也不能只按
+    名字取第一个 usb-，因为遥控器/复合设备的静音 capture 往往排在前面。
     """
     names = real_mics()
     if not names:
         return ""
+    order = []
     for kw in ("usb-", "mic", "input"):
         for n in names:
-            if kw in n.lower():
-                return n
-    return names[0]
+            if kw in n.lower() and n not in order:
+                order.append(n)
+    for n in names:
+        if n not in order:
+            order.append(n)
+    if len(order) == 1:
+        return order[0]
+    best, best_peak = "", -1
+    for n in order:
+        peak = _probe_peak(n)
+        if peak is not None and peak > best_peak:
+            best, best_peak = n, peak
+    if best and best_peak > 0:
+        return best
+    return order[0]
 
 
 def _ec_masters():

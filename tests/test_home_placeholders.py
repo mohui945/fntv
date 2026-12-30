@@ -163,10 +163,10 @@ def test_empty_slots_draw_no_ghost_grid():
 
 
 def test_plugins_stay_off_the_all_apps_page():
-    """用户规格：全部应用页只有应用入口，插件磁贴/宠物都不许进去。"""
+    """用户规格：全部应用页只放原生应用入口，插件磁贴/旧网页入口都不许进去。"""
     src = open(SRC, encoding="utf-8").read()
     build = src.split("def _build_listpage", 1)[1].split("    def ", 1)[0]
-    assert '!= "plugin"' in build
+    assert '== "native"' in build
     render = src.split("def _render_list_page", 1)[1].split("    def ", 1)[0]
     assert "PluginTile" not in render, "列表页不许再创建插件磁贴"
     assert "_catalog_index" in render, "列表要按全局下标打开应用"

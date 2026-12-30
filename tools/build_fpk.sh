@@ -76,16 +76,18 @@ python3 -m py_compile "$ROOT/app/server/panel.py" \
     "$ROOT/app/server/tv_plugin_register.py" \
     "$ROOT/app/server/guangya_proxy.py" \
     "$ROOT/app/server/album_client.py" \
+    "$ROOT/app/server/fnos_files_api.py" \
     "$ROOT/app/www/files/server.py" \
     "$ROOT/app/server/live_native.py" \
     "$ROOT/app/server/vaapi_gpu.py" \
-    "$ROOT/app/server/native_player.py" \
     "$ROOT/app/server/tv_volume.py" \
     "$ROOT/app/server/tv_volume_osd.py" \
+    "$ROOT/app/server/tv_pointer_click.py" \
     "$ROOT/app/server/ai_bridge.py" \
     "$ROOT/app/server/local_auth.py" \
     "$ROOT/app/server/voice_ai.py" \
     "$ROOT/app/native/media-tv/main.py" \
+    "$ROOT/app/native/media-tv/core/session.py" \
     "$ROOT/app/native/media-tv/player/mpv.py" \
     "$ROOT/app/native/media-tv/core/vaapi_gpu.py" \
     "$ROOT/app/native/media-tv/ui/pages/player.py" \
@@ -202,7 +204,6 @@ find "$BUILD/$APPNAME" -type d -exec chmod 755 {} +
 find "$BUILD/$APPNAME" -type f -exec chmod 644 {} +
 chmod 755 "$BUILD/$APPNAME"/app/bin/* 2>/dev/null || true
 chmod 755 "$BUILD/$APPNAME"/app/vendor/bin/* 2>/dev/null || true
-chmod 755 "$BUILD/$APPNAME"/app/vendor/qt6/libexec/QtWebEngineProcess 2>/dev/null || true
 chmod 755 "$BUILD/$APPNAME"/app/vendor/libexec/pulseaudio 2>/dev/null || true
 chmod 755 "$BUILD/$APPNAME"/app/vendor/pulse/modules/*.so 2>/dev/null || true
 for _f in "$BUILD/$APPNAME"/cmd/*; do
@@ -366,14 +367,15 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "server/fnos_tv_launcher_input.py",
                  "server/fnos_tv_launcher_apps.py",
                  "server/tv_inject.js", "server/tv_native.js",
-                 "server/native_player.py",
-                 # 音量唯一实现：漏了不会报错，只会表现为「音量键又失灵」，
+                                  # 音量唯一实现：漏了不会报错，只会表现为「音量键又失灵」，
                  # 而那正是这次要根治的东西 —— 所以必须进必检清单。
                  "server/tv_volume.py",
                  "server/tv_volume_osd.py",
+                 "server/tv_pointer_click.py",
                  "server/guangya_proxy.py", "server/fnos_login.py",
+                 "server/fnos_files_api.py",
                  # 会话模块只有 server 下一份（www/album 的副本已删）
-                 "server/album_client.py", "server/cdp_cookies.py",
+                 "server/album_client.py",
                  "www/album/server.py",
                  # 公共契约包：缺了所有进程启动就 SystemExit
                  "lib/fntv_contracts/__init__.py", "lib/fntv_contracts/ports.py",
@@ -389,9 +391,11 @@ with tarfile.open(fpk, "r:gz") as tf:
                  # 而且只在真机上才看得出来，所以放进必检清单。
                  "native/media-tv/main.py",
                  "native/media-tv/core/api.py",
+                 "native/media-tv/core/session.py",
                  "native/media-tv/player/mpv.py",
                  "native/media-tv/ui/pages/player.py",
                  # 音乐TV 原生客户端（随包，不再单独发包）
+                 "native/files-tv/main.py",
                  "native/music-tv/main.py",
                  "native/music-tv/webconfig.py",
                  "native/music-tv/core/api.py",
@@ -407,7 +411,7 @@ with tarfile.open(fpk, "r:gz") as tf:
                  "vendor/bin/cage",
                  "vendor/bin/Xwayland",
                  "vendor/bin/bwrap",
-                 "vendor/lib/libQt6WebEngineCore.so.6",
+                 "vendor/lib/libQt6Widgets.so.6",
                  "vendor/python/PyQt6/QtWidgets.abi3.so",
                  "lib/fntv_contracts/ports.py",
                  "lib/fntv_contracts/api.py",

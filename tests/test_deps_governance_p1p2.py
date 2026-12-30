@@ -72,9 +72,13 @@ def test_runtime_ledger_has_no_apt_fields_or_legacy_tables():
     # 当前真正需要声明的运行环境都在随包 vendor/bundle 或系统解释器里
     kinds = {d["kind"] for d in C_DEPS.DEPS}
     assert kinds <= {"python", "vendor", "bundle", "sys-py", "system"}
-    for want in ("bwrap", "mpv", "pyqt6", "qtwebengine", "display-session",
+    for want in ("bwrap", "mpv", "pyqt6", "display-session",
                  "x11-tools", "pulseaudio", "alsa-utils", "websockets"):
         assert want in C_DEPS.BY_ID, want
+    assert "qtwebengine" not in C_DEPS.BY_ID
+    # 随包录音客户端：唤醒/语音键都依赖 parecord，缺了会误报「没有麦克风」
+    assert "vendor/bin/parecord" in C_DEPS.BY_ID["pulseaudio"]["paths"]
+    assert "vendor/bin/paplay" in C_DEPS.BY_ID["pulseaudio"]["paths"]
 
 
 def test_build_generates_purge_list_and_checks_bundle_manifest():

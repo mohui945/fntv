@@ -111,21 +111,8 @@ def test_wait_socket_times_out(monkeypatch):
 LAUNCHER = os.path.join(ROOT, "app", "server", "fnos-tv-launcher.py")
 
 
-def test_desktop_probes_shell_backend_before_loading():
-    """端口在听不等于上游活着：桌面打开壳型磁贴前要先探健康状态。
-
-    这里不 import 启动器（要 PyQt），按本仓库对启动器的一贯做法查源码契约。
-    """
+def test_desktop_has_no_web_upstream_probe():
+    """纯原生桌面不再打开网页磁贴，也不保留内嵌浏览器路径。"""
     src = open(LAUNCHER, encoding="utf-8").read()
-    # 端口与上游映射只有一份（契约包），启动器只是引用
-    assert "LOCAL_BACKENDS_UPSTREAM = dict(C_APPS.LOCAL_PORT_PKGS)" in src
-    contracts = open(os.path.join(ROOT, "app", "lib", "fntv_contracts",
-                                  "apps.py"), encoding="utf-8").read()
-    assert "ports.GUANGYA: \"guangyapan-tv\"" in contracts
-    assert "def _ensure_upstream(self, url, port):" in src
-    assert "def _probe_tile_url(self, url):" in src
-    # 必须在 _ensure_backend 之后真的被调用，否则登记了也白登记
-    assert "backend_ready = self._ensure_upstream(url, backend_port)" in src
-    # 必须走面板的通用启动入口，不能自己 sudo / 直接调应用中心
-    assert "C_API.P_APP_START" in src
-    assert "appcenter-cli" not in src.split("LOCAL_BACKENDS_UPSTREAM")[1][:4000]
+    assert "fnosnative://" not in src
+    assert "from PyQt6.QtWebEngine" not in src

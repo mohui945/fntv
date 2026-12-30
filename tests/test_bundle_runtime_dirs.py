@@ -130,3 +130,60 @@ def test_stop_desktop_kills_bundled_pulseaudio_and_cleans_pulse_runtime(tmp_path
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=3)
+
+
+def test_desktop_ready_timeout_tolerates_cold_boot():
+    """冷启动面板/宿主可能要三十多秒才起来，25 秒超时太短。"""
+    assert bundle._DESKTOP_READY_TIMEOUT >= 60.0
+
+
+def test_desktop_cold_boot_timeout_keeps_retry_possible(tmp_path):
+    rt = tmp_path / "runtime"
+    (rt / "logs").mkdir(parents=True)
+    (rt / "logs" / "desktop.log").write_text("", encoding="utf-8")
+    sup = bundle.Supervisor.__new__(bundle.Supervisor)
+    sup.rt = str(rt)
+    sup.desktop_log_off = 0
+    import time
+    sup.desktop_started_at = time.time()
+    assert sup._desktop_startup_failure() == ""
+    sup.desktop_started_at = time.time() - bundle._DESKTOP_READY_TIMEOUT - 1
+    assert sup._desktop_startup_failure() == "等待 Xwayland 就绪超时"
+
+
+def test_desktop_startup_failure_detects_drm_master_permission(tmp_path):
+    """旧 cage 未退出会抢着 DRM master；失败应快速识别而不是等满超时。"""
+    rt = tmp_path / "runtime"
+    (rt / "logs").mkdir(parents=True)
+    (rt / "logs" / "desktop.log").write_text(
+        "00:00:00.000 [ERROR] [libseat] Could not make device fd drm master: Permission denied\n",
+        encoding="utf-8")
+    sup = bundle.Supervisor.__new__(bundle.Supervisor)
+    sup.rt = str(rt)
+    sup.desktop_log_off = 0
+    sup.desktop_started_at = 1.0
+    reason = sup._desktop_startup_failure()
+    assert "drm master" in reason
+
+
+def test_stop_desktop_waits_for_entire_process_group(tmp_path):
+    import subprocess
+    rt = tmp_path / "runtime"
+    (rt / "logs").mkdir(parents=True)
+    proc = subprocess.Popen(["sh", "-c", "sleep 30 & wait"], start_new_session=True)
+    try:
+        sup = bundle.Supervisor.__new__(bundle.Supervisor)
+        sup.rt = str(rt)
+        sup.uid = os.getuid()
+        sup.appdest = "/vol1/@appcenter/fnos-desktop"
+        sup.desktop_proc = proc
+        sup.desktop_ready_state = True
+        sup.desktop_renderer = "gles2"
+        sup.log = lambda _m: None
+        sup._stop_desktop("test")
+        assert proc.poll() is not None
+        assert bundle._process_group_alive(proc.pid) is False
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)

@@ -30,14 +30,14 @@ def _load_panel():
 def test_refresh_updates_builtin_url():
     panel = _load_panel()
     apps = [
-        {"name": "文件管理", "url": "{nas}/", "icon": "files.png"},
+        {"name": "影视TV", "url": "http://127.0.0.1:8765/", "icon": "media.png"},
         {"name": "WorkBuddy", "url": "http://{nashost}:28471/${wizard_path}",
          "icon": "app_5db07861cb.png"},
     ]
     changed = panel.refresh_builtin_entries(apps)
     assert changed == 1
-    files = next(a for a in apps if a["name"] == "文件管理")
-    assert files["url"] == "http://127.0.0.1:8768/"
+    tv = next(a for a in apps if a["name"] == "影视TV")
+    assert tv["type"] == "native" and tv.get("cmd") and "url" not in tv
     # 第三方条目原样保留
     buddy = next(a for a in apps if a["name"] == "WorkBuddy")
     assert buddy["url"] == "http://{nashost}:28471/${wizard_path}"
@@ -55,6 +55,6 @@ def test_refresh_aligns_native_type_and_cmd():
 
 def test_refresh_no_op_when_aligned():
     panel = _load_panel()
-    builtin = next(b for b in panel.BUILTIN_TV_APPS if b["name"] == "文件管理")
+    builtin = next(b for b in panel.BUILTIN_TV_APPS if b["name"] == "影视TV")
     apps = [dict(builtin)]
     assert panel.refresh_builtin_entries(apps) == 0

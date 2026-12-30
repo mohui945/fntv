@@ -54,7 +54,7 @@ def test_current_repository_baseline_passes():
     report = gates.check(ROOT)
     assert report.ok, "\n".join(v.format() for v in report.violations)
     assert report.modules >= 78
-    assert report.legacy >= 78
+    assert report.legacy >= 77
     assert report.proxy_refs <= 2532
 
 

@@ -345,3 +345,17 @@ def test_pulse_runtime_alive_requires_live_pid_and_native_socket(tmp_path, monke
     # 子进程退出/被杀后必须 wait 回收，不能在面板下留 [pactl] <defunct>
     src = open(AUDIO_SRC, encoding="utf-8").read()
     assert "proc.wait(timeout=2)" in src
+
+
+def test_parse_sources_text_returns_mic_names_and_descriptions():
+    text = """Source #0
+\tName: alsa_input.usb-Vendor_Mic-00.mono-fallback
+\tDescription: USB Mic Mono
+Source #1
+\tName: alsa_output.x.monitor
+\tDescription: Monitor of Speaker
+"""
+    rows = panel_audio.parse_sources_text(text)
+    assert [r["name"] for r in rows] == [
+        "alsa_input.usb-Vendor_Mic-00.mono-fallback", "alsa_output.x.monitor"]
+    assert rows[0]["desc"] == "USB Mic Mono"

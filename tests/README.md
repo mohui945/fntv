@@ -49,9 +49,8 @@ L0/L1 每次改代码都跑；L2 提交前跑；L3 发版前跑。
 | 用户问题 | 用例 |
 | --- | --- |
 | 上下左右在主页/列表页/应用内能不能随意按 | `test_smoke.py::A02/A04`、`test_home_list.py` 全部、`test_fuzz.py::test_random_200_steps_keeps_invariants` |
-| 按出去了能不能按回来 | `test_home_list.py::test_list_up_at_top_returns_home`、`test_smoke.py::A05/A07/A09`、`test_fuzz.py` 收敛性断言（连按 Esc 必须回主页且收键盘） |
-| 会不会把桌面按崩 | 每条用例后 `assert_alive()` + `assert_no_traceback()`；`test_app.py::test_enter_exit_loop_no_leak` 查内存与进程；`test_fuzz.py::test_key_mash_while_keyboard_open` 80 步乱按 |
-| 虚拟键盘能否唤出/输入/收起/崩溃 | `test_kbd.py` 全套（弹出、字符、退格、模式、密码框焦点、边界、收起后值保留） |
+| 按出去了能不能按回来 | `test_home_list.py::test_list_up_at_top_returns_home`、`test_smoke.py::A05/A07`、`test_fuzz.py` 收敛性断言（连按 Esc 必须回主页） |
+| 会不会把桌面按崩 | 每条用例后 `assert_alive()` + `assert_no_traceback()`；`test_app.py::test_enter_exit_loop_no_leak` 查内存与进程 |
 | 全局键与应用内键竞争 | `test_route_contract.py`（一次按键只被处理一次、F11/Esc 必须进事件过滤器、应用页方向键动作必须是 `PASS`） |
 | 常规遥控器按键是否都有映射 | `unit/test_route_table.py`（路由表逐格）+ `test_app.py::test_direction_keys_reach_page/scroll_natively`（键真的到达 DOM 且能滚动） |
 | （补充）配置写坏/条目过多/为空 | `unit/test_conf.py`、`e2e/test_conf_edge.py`（0 项、20 项、危险 scheme） |

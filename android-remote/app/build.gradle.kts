@@ -12,8 +12,8 @@ android {
         applicationId = "com.fnnas.tvremote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "0.3-m19"
+        versionCode = 30
+        versionName = "0.4-m28"
     }
 
     buildTypes {

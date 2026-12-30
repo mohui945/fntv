@@ -8,10 +8,12 @@
     真机实测（4K、Vega8、Ryzen 3500U）：每帧 setGeometry 会让 Qt 把父控件那块
     4K 背景重绘一次，60fps 下首页 paintEvent 被叫 50 次/秒（实测 17.6%，真实首页
     36%）。改成固定舞台后首页 paintEvent 降到 0.1 次/秒，这笔开销直接归零。
-  * 舞台是不透明控件（WA_OpaquePaintEvent）：底盘从父控件抓一张缓存、只按脏矩形
-    重贴，父控件再也不必为宠物重绘。
+  * 舞台透明（WA_NoSystemBackground）：只画角色本体，不抓父控件底图。
+    2.7.293 起宠物是首页最上层控件（磁贴上面），透明像素会透出下面的
+    磁贴和壁纸，磁贴照常自己刷新/显示焦点高亮。
   * 位移是浮点的，只在舞台重定位那一下取整：60fps 下也是连续移动，不跳格。
-  * 节拍分两档：动/说话 60fps，站着呼吸 30fps。
+  * 节拍是事件驱动的：走动/说话才按配置 fps 连续出帧；站着、坐着、睡觉时
+    定时器停掉，只在眨眼或临时表情到期时各画一帧，静止时不占合成器/GPU。
 
 对外接口与 PetLayer 对齐（configure / set_awake / apply_state / place / attach /
 hold / unhold / size_px），另外多一个 pet_rect()：气泡按"角色实际占的框"定位，
@@ -21,13 +23,14 @@ from __future__ import annotations
 
 import math
 import os
+import random
 import time
 
-from PyQt6.QtCore import QPoint, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QImage, QPainter, QRegion
+from PyQt6.QtCore import QRect, Qt, QTimer
+from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import QWidget
 
-from pet_rig import Blinker, DouyaRig, Talker
+from pet_rig import DouyaRig, Talker
 
 REF_HEIGHT = 2160.0
 ASSET_REL = os.path.join("assets", "pet_douya")
@@ -35,8 +38,6 @@ ASSET_REL = os.path.join("assets", "pet_douya")
 # 太大 → 每次重抓底图更贵、盖住的磁贴更多。1.9 时单次可连续走 ~0.9 个身位。
 STAGE_F = 1.9
 # 底盘刷新：舞台不动，底下的磁贴（系统监控那类）还在变，隔一会儿重抓一张。
-BG_REFRESH = 5.0
-BG_MIN_GAP = 0.35            # 两次抓底的最小间隔，防止插件刷屏把 CPU 抽干
 
 
 def _touches_pet(child):
@@ -59,20 +60,16 @@ def _touches_pet(child):
 
 
 class RigPetLayer(QWidget):
-    MOVE_MS = 16                 # 动/说话：60fps
-    IDLE_MS = 33                 # 站着呼吸：30fps
-    # 拼底盘时，任何一只宠物都不能被烤进背景里（见 _grab_bg）。以前只跳
-    # "child is self"，首页重建时留下的另一只旧宠物会被当背景烤一遍——它停在
-    # 旧帧上、尺寸还是按错误的父高算的，于是屏幕上多出一只放大好几倍、被洗成
-    # 灰白的人形，而且越看越像"宠物旁边挂了一块白"。类属性是给残留实例兜底的。
+    MOVE_MS = 16                 # 动/说话默认上限：60fps
+    # 标记这是宠物叠加层：首页清障碍物、提气泡层级时会跳过它。
     _pet_no_bake = True
 
     def __init__(self, asset_dir=None, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        # 不透明是关键：Qt 因此不会在宠物底下重画父控件（见文件头说明）
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        # 透明叠加层：只画角色，不擦除底下的磁贴/壁纸（见文件头说明）
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.BlankCursor)
 
@@ -90,6 +87,8 @@ class RigPetLayer(QWidget):
         self._size_px = 220
         self._stage = 418
         self._scale = 220.0 / 768.0
+        self._fps = 60
+        self._step_ms = self.MOVE_MS
         # 精灵锚点＝角色框的底边中点，父控件坐标系、浮点
         self._ax = 0.0
         self._ay = 0.0
@@ -100,27 +99,38 @@ class RigPetLayer(QWidget):
         self._awake = True
         self._frac = (0.80, 0.84)          # 右下角空地：磁贴铺不到那儿
         self._tgt_frac = self._frac
-        self._bg = None
-        self._bg_dirty = True
-        self._bg_t = 0.0
-        self._dirty = QRect()        # 上一帧画过的角色框，用来合并脏矩形
+        self._dirty = QRect()       # 上一帧画过的角色框，用来合并脏矩形
+        self._last_bbox = QRect()    # 上一帧角色在舞台坐标里的外框（小区域重绘）
+        self._need_full = True       # 下一次重绘要刷新整块舞台（换底/换尺寸/挪窝）
         self.paints = 0
         self._t_frame = -1.0
         self.ticks = 0
 
-        self.blink = Blinker()
+        self._rng = random.Random()
+        self._blink_at = time.time() + self._rng.uniform(1.5, 3.5)
+        self._blink_until = 0.0
+        self._blink_closed = False
         self.talk = Talker()
-        self._t0 = time.time()
+        self._anim_t = 0.0           # 只随真正出帧的动画推进；静止时冻结姿态时间
         self._last = time.time()
         self.drift_phase = 0.0
 
+        # 走动/说话用的连续节拍：不走动、不说话就停掉。
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(self.IDLE_MS)
+        self._timer.setInterval(self._step_ms)
         self._timer.timeout.connect(self._on_tick)
 
+        # 静止时唯一的唤醒源：眨眼开始/结束、临时表情到期。单次触发，不常驻。
+        self._wake_timer = QTimer(self)
+        self._wake_timer.setSingleShot(True)
+        self._wake_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._wake_timer.timeout.connect(self._on_wake)
+
+        # 置顶守护：首页重建/新磁贴/插件刷新都可能把新控件压到宠物上面，
+        # 定时补一次 raise_()；已经在最上面时 raise_() 是空操作。
         self._top_timer = QTimer(self)
-        self._top_timer.setInterval(3000)
+        self._top_timer.setInterval(1000)
         self._top_timer.timeout.connect(self._keep_on_top)
         self._top_timer.start()
 
@@ -133,16 +143,25 @@ class RigPetLayer(QWidget):
     def configure(self, size=220, fps=60, speed=210, height_ref=None):
         h = float(height_ref or REF_HEIGHT) or REF_HEIGHT
         self._cfg_size = float(size or 220)
+        try:
+            self._fps = max(8, min(60, int(round(float(fps or 60)))))
+        except (TypeError, ValueError):
+            self._fps = 60
+        self._step_ms = max(self.MOVE_MS, int(1000.0 / self._fps))
+        if self._timer.isActive():
+            self._timer.setInterval(self._step_ms)
         self._ref_h = int(round(h)) if h > 480 else 0
         self._speed = max(60.0, min(900.0, float(speed or 210))) * (h / REF_HEIGHT)
         self._size_px = max(120, min(900, int(round(self._cfg_size * (h / REF_HEIGHT)))))
         self._scale = self._size_px / 768.0
         self._stage = int(round(self._size_px * STAGE_F))
         self.setFixedSize(self._stage, self._stage)
-        self._bg_dirty = True
         self._dirty = QRect()
-        # 舞台尺寸变了就得重新按锚点摆一次
+        self._need_full = True
+        self._last_bbox = QRect()
         self._place_widget(recenter=True)
+        self._kick()
+        self._raise_to_top()
 
     @property
     def size_px(self):
@@ -167,8 +186,10 @@ class RigPetLayer(QWidget):
             except (TypeError, ValueError, IndexError):
                 continue
         self._obstacles = tuple(out)
-        self._bg_dirty = True
         self._shoo_t = 0.0              # 立刻做一次“该不该让开”的判断
+        if self.isVisible():
+            self._maybe_shoo(time.time())
+            self._kick()
 
     def _occupied_rects(self):
         """磁贴/图标占的矩形（父控件坐标）：宠物不进这些地方。
@@ -248,41 +269,103 @@ class RigPetLayer(QWidget):
         self._awake = bool(awake)
         if not self._awake:
             self._timer.stop()
+            self._wake_timer.stop()
             self._top_timer.stop()
         else:
             self._top_timer.start()
-            self._ensure_running()
+            self._raise_to_top()
+            self._kick(full=True)
+
+    def _busy(self):
+        """要不要连续出帧：只有走动和说话需要，静止/坐/睡都停表。"""
+        return bool(self._walking or self._hold)
 
     def _ensure_running(self):
-        if self.rig and self._awake and not self._timer.isActive():
-            self._last = time.time()
-            self._timer.start()
+        """对齐定时器：忙时开连续节拍，闲时只留一个到下一事件的单次唤醒。"""
+        self._schedule_timer(time.time())
+
+    def _advance_flash(self, now):
+        if self._flash and now >= self._flash_until:
+            self._flash = ""
+            return True
+        return False
+
+    def _advance_blink(self, now):
+        """按墙钟推进眨眼状态：只返回开/闭，不产生任何重绘。
+
+        原来 Blinker 依赖每帧 update(dt)，停表后时间会停；这里改成墙钟截止时间，
+        静止时只有眨眼开始、眨眼结束两个时刻需要画一帧。
+        """
+        closed = bool(self._blink_until and now < self._blink_until)
+        if self._blink_until and not closed:
+            self._blink_until = 0.0
+        if (not self._blink_until) and now >= self._blink_at:
+            dur = self._rng.uniform(0.09, 0.14)
+            if self._rng.random() < 0.18:
+                dur += self._rng.uniform(0.07, 0.10)
+            self._blink_until = now + dur
+            self._blink_at = now + self._rng.uniform(2.4, 6.5)
+            closed = True
+        self._blink_closed = closed
+        return closed
+
+    def _idle_delay(self, now):
+        """静止时下一次需要出帧还有多久；None 表示这期间不用醒（例如睡着不眨眼）。"""
+        ds = []
+        if self._flash and now < self._flash_until:
+            ds.append(self._flash_until - now)
+        mood = self._flash or self._mood
+        if mood != "sleep" or self._blink_until:
+            if self._blink_until:
+                ds.append(self._blink_until - now)
+            else:
+                ds.append(self._blink_at - now)
+        if not ds:
+            return None
+        return max(0.02, min(ds))
+
+    def _schedule_timer(self, now=None):
+        if not (self.rig and self._awake and self.isVisible()):
+            self._timer.stop()
+            self._wake_timer.stop()
+            return
+        now = time.time() if now is None else now
+        if self._busy():
+            self._wake_timer.stop()
+            if not self._timer.isActive():
+                self._last = now
+                self._timer.setInterval(self._step_ms)
+                self._timer.start(self._step_ms)
+            return
+        self._timer.stop()
+        delay = self._idle_delay(now)
+        if delay is None:
+            self._wake_timer.stop()
+            return
+        self._wake_timer.start(max(20, int(round(delay * 1000.0))))
+
+    def _kick(self, full=False, redraw=True):
+        """状态/摆位变了：马上补一帧并重新排下一拍。"""
+        if full:
+            self._need_full = True
+        now = time.time()
+        self._advance_flash(now)
+        self._advance_blink(now)
+        if redraw and self.rig and self._awake and self.isVisible():
+            self.update(self._dirty_now())
+        self._schedule_timer(now)
 
     def _keep_on_top(self):
-        """沉到最底，不是浮到最上。
-
-        这名字是历史叫法。真机 2026-12-12：豆芽一直坐在天气卡正中，「10」和
-        「湿度」被挡掉一半，仪表盘干脆整块退成「加载中…」——因为她舞台是
-        一块不透明的方块，浮在磁贴上面时，磁贴那几行像素就被她的底盘顶掉了，
-        而底盘是几秒前抓的旧帧，于是文字错位、数字消失。
-        换成永远待在磁贴下面：磁贴自己画自己的，谁都不会被盖；她走到磁贴
-        后面就自然躲进去，停在空白处还是看得见。从根上不用再管底盘和磁贴对齐。
-        """
+        """每拍把宠物提到首页子控件最上层，防止重建/新增的磁贴压住她。"""
         if self._awake and self.isVisible():
-            self._sink_below_tiles()
+            self._raise_to_top()
 
-    def _sink_below_tiles(self):
-        """压到所有首页控件下面，但**不沉到背景下面**。
+    def _raise_to_top(self):
+        """提到所有磁贴/占位上面；气泡再压在宠物上面。
 
-        2.7.65/2.7.66 真机：直接 self.lower() 会一路沉到首页的背景层底下，
-        整只豆芽就彻底看不见了（连抓三张都不在画面上）。这里先 raise 回顶层，
-        再把首页的直接子控件全部提上来——顺序就变成 背景 < 宠物 < 磁贴/占位，
-        她走到磁贴后面被卡片自然挡住，站在空白处照样看得见。
-
-        以前只按类名提 PluginTile/AppTile/TileButton，普通应用磁贴是
-        QToolButton，没被提到宠物上面：焦点移过去时高亮刚画完就被宠物舞台上
-        的旧底盘盖住，看起来延迟几秒、只亮半块。这里改成按"非宠物子控件"
-        通用处理，不再漏控件类型。
+        2.7.293 起舞台是透明叠加层，浮到磁贴上面也不会用不透明方块盖住
+        磁贴内容（只有角色身体挡住的像素会被挡住），所以直接 raise_ 即可，
+        不再需要 2.7.65~2.7.292 那套“沉到磁贴下面 + 烤父控件底盘”。
         """
         try:
             self.raise_()
@@ -292,9 +375,10 @@ class RigPetLayer(QWidget):
             for w in parent.findChildren(
                     QWidget, "",
                     Qt.FindChildOption.FindDirectChildrenOnly):
-                if w is self or _touches_pet(w):
+                if w is self or not w.isVisible():
                     continue
-                w.raise_()
+                if getattr(w, "_pet_bubble", False):
+                    w.raise_()
         except RuntimeError:
             pass
 
@@ -326,6 +410,17 @@ class RigPetLayer(QWidget):
                 self._mood = "idle"
         if state == "walk":
             self._state = "walk"
+            # 站起来走：之前只改 _state 不改 _mood，坐着/睡着之后再来 walk
+            # 会被下面的“坐着不挪窝”逻辑拦住，豆芽就永远不走了。
+            self._mood = "idle"
+        if self._mood == "sleep":
+            # 睡着时眼睛本来就是闭的：不要为眨眼反复重绘；等醒来重新排。
+            self._walking = False
+            self._blink_until = 0.0
+            self._blink_closed = False
+            self._blink_at = time.time() + self._rng.uniform(1.5, 3.5)
+        elif self._mood == "sit":
+            self._walking = False
         to = msg.get("to")
         if isinstance(to, (list, tuple)) and len(to) == 2:
             try:
@@ -345,7 +440,7 @@ class RigPetLayer(QWidget):
                 pass
         if msg.get("flip") is not None:
             self._flip = bool(msg.get("flip"))
-        self._ensure_running()
+        self._kick()
 
     def hold(self, on=True):
         """被叫住说话：停下、开嘴、转向屏幕中间。
@@ -361,7 +456,7 @@ class RigPetLayer(QWidget):
             p = self.parentWidget()
             if p is not None:
                 self._flip = (self._ax > p.width() / 2.0)
-        self._ensure_running()
+        self._kick()
 
     def flash_mood(self, name, ms=2600):
         """临时换个表情再自己回去（回答带 [mood:...] 时用）。
@@ -374,7 +469,7 @@ class RigPetLayer(QWidget):
             return
         self._flash = name
         self._flash_until = time.time() + max(0.3, float(ms) / 1000.0)
-        self._ensure_running()
+        self._kick()
 
     def unhold(self):
         self.hold(False)
@@ -382,43 +477,26 @@ class RigPetLayer(QWidget):
     # ---- 摆位
     def attach(self, parent):
         self.setParent(parent)
-        self._bg_dirty = True
         self._dirty = QRect()
         self.place(*self._frac)
         self.show()
-        self._sink_below_tiles()    # 磁贴下面、背景上面（见 _sink_below_tiles）
-        # 首帧之前得有底盘：不透明控件里画"透明"就是一片花。
-        # 但**不能当场抓**——attach 是在首页 _build_home 里调的，磁贴刚 addWidget、
-        # 还没走完布局和首帧绘制，这时候抓到的是空白，烤进底盘就等于把磁贴盖白
-        # （真机 2026-12-12 点「恢复默认布局」后磁贴上方那条白块就是这个）。
-        # 等两拍再抓；这段时间宠物本身还没显示，不会闪。
+        self._raise_to_top()
+        # 等首页布局完成后再定位/露脸：attach 是在 _build_home 里调的，那时
+        # 磁贴刚 addWidget、父控件可能还是 0x0，当场算出来的位置会落在左上角。
         self.hide()
+        self._timer.stop()
+        self._wake_timer.stop()
         QTimer.singleShot(160, self._restore_safe)
-        self._ensure_running()
 
     def _restore_safe(self):
-        """延迟回来：先露脸，再按已经画好的磁贴抓底盘。
-
-        顺序不能反。2.7.65~2.7.67 真机三版都「装了看不见」，就是这里先抓底盘再
-        show()：_grab_safe() 一旦抛出 RuntimeError 之外的异常（换了不透明绘制之后
-        抓图路径就不一样了），show() 永远执行不到，宠物一直停在 attach 里的 hide
-        状态——面板上开关是开的、贴图也部署了，屏幕上就是没人。现在先 show，
-        抓底盘单独包一层，抓不到只是底盘空白，不影响她出场。
-        """
+        """延迟回来：布局跑完后按真实父尺寸重新定位并置顶。"""
         try:
             self.show()
-            # attach() 是在 _build_home 里调的，那时首页刚 addWidget、父控件还是
-            # 0x0，place() 算出来的位置是 (0,0)——真机 2026-12-12 上她一直卡在
-            # 左上角被仪表盘磁贴压着，日志里 geometry 永远是 QRect(0,0,684,684)。
-            # 等这一拍布局已经跑完，用真实尺寸再定一次位，她才会落到右下空地。
             self.place(*self._frac)
-            self._sink_below_tiles()
+            self._raise_to_top()
         except RuntimeError:                      # 这期间首页重建/换了宠物
             return
-        try:
-            self._grab_safe()
-        except Exception:
-            pass
+        self._kick(full=True)
 
     def place(self, fx=0.5, fy=0.8):
         spot = self._free_spot(float(fx), float(fy))
@@ -431,6 +509,8 @@ class RigPetLayer(QWidget):
             self._ay = self._frac[1] * p.height()
         self._tx, self._ty = self._ax, self._ay
         self._place_widget(recenter=True)
+        self._need_full = True
+        self._kick(full=True)
 
     def _place_widget(self, recenter=False):
         """舞台跟着锚点走：只在角色要走出舞台内区时才整块挪一次。"""
@@ -441,29 +521,30 @@ class RigPetLayer(QWidget):
         sw = self._stage
         lx = self._ax - self.x()          # 角色框底边中点在舞台内的位置
         ly = self._ay - self.y()
-        # 内区：横向中间 ±30%，纵向 32%~72%
-        # 内区放宽到 ±42%、纵向 22%~80%：真机上插件每 1~2 秒换一个目标点，
-        # 内区太窄时角色在舞台里走两步就顶到边，舞台跟着整块挪——每挪一次
-        # 父控件就要重画整窗，单核实测 35%。挪一次最少隔 1.5 秒，别来回抖。
-        margin_x = sw * 0.42
+        # 角色的 s×s 外框（再带 pad 留白）必须完整落在舞台内。
+        # 2.7.293 改成透明叠加层后，舞台超出角色的部分不再有底色可透；
+        # 之前纵向允许 ly 低到 0.22sw（≈0.42s），角色往上走时头顶会被舞台
+        # 顶边直接裁掉，真机上只剩下半截。横向同理，不能只看锚点不看外框。
+        s = float(self._size_px)
+        pad = max(8, int(round(s * 0.06)))
+        half = s / 2.0
         if (not recenter
-                and sw * 0.5 - margin_x <= lx <= sw * 0.5 + margin_x
-                and sw * 0.22 <= ly <= sw * 0.80):
+                and half + pad <= lx <= sw - half - pad
+                and s + pad <= ly <= sw - pad):
             return False
         if not recenter and time.time() - getattr(self, "_moved_t", 0.0) < 1.5:
             return False
+        # 横向锚点在舞台居中；纵向还要往上留出整只身高 s，所以锚点放在
+        # 安全内区 [s+pad, sw-pad] 的中点 (s+sw)/2，而不是 0.52sw
+        # （0.52sw≈0.99s，连开机居中都会顶到舞台顶边）。
         ox = int(round(self._ax - sw * 0.5))
-        oy = int(round(self._ay - sw * 0.52))
+        oy = int(round(self._ay - (s + sw) * 0.5))
         ox = max(0, min(ox, max(0, pw - sw)))
         oy = max(0, min(oy, max(0, ph - sw)))
         moved = (ox, oy) != (self.x(), self.y())
         if moved:
-            # 舞台是不透明方块：它挪位之后，原位置那块像素得由父控件负责重新画。
-            # 只 setGeometry 的话，Qt 会请求父控件重绘旧区域，但这条路径在
-            # "父控件也是 WA_OpaquePaintEvent + 有合成器" 的组合下会被吞掉两次
-            # （真机 2026-12-12：豆芽明明已经走到左下角，屏幕上却还挂着天气卡上
-            # 一块白方框加一个豆芽的旧影，只有 xrefresh 才擦掉）。所以这里显式
-            # 把旧几何交给父控件刷新一次——每次挪位只多一次小区域重绘。
+            # 舞台挪位时显式刷新旧几何：透明子控件移走后，旧位置必须让首页
+            # 重新画底下的壁纸/磁贴，否则旧帧可能残留（每 1.5 秒最多一次）。
             old = self.geometry()
             self.setGeometry(ox, oy, sw, sw)
             try:
@@ -471,9 +552,10 @@ class RigPetLayer(QWidget):
             except RuntimeError:
                 pass
             self._moved_t = time.time()
-        self._bg_dirty = True             # 换地方了，底盘要重抓
-        if moved and self.isVisible():
-            self._grab_bg()               # 立刻补一张，否则这一帧会闪一下旧底
+        if moved:
+            # 新舞台位置整块都要重画，避免残留旧位置的像素。
+            self._need_full = True
+            self._last_bbox = QRect()
         return True
 
     def _rescale_to(self, height_ref):
@@ -492,7 +574,8 @@ class RigPetLayer(QWidget):
             self._ax = min(max(self._ax, size * 0.5), p.width() - size * 0.5)
             self._ay = min(max(self._ay, size), p.height())
         self._dirty = QRect()
-        self._bg = None
+        self._last_bbox = QRect()
+        self._need_full = True
         self._place_widget(recenter=True)
 
     def setFlip(self, flip):
@@ -500,11 +583,16 @@ class RigPetLayer(QWidget):
 
     # ---- 节拍
     def _on_tick(self):
-        if not self.rig or not self.isVisible():
+        """连续节拍：只在走动/说话时开，无事可动就停表。"""
+        if not self.rig or not self.isVisible() or not self._awake:
+            self._schedule_timer()
+            return
+        if not self._busy():
+            self._schedule_timer()
             return
         _t0 = time.perf_counter()
         try:
-            self._on_tick_body()
+            self._run_frame(active=True)
         finally:
             if os.environ.get("FNOS_TV_PET_DEBUG"):
                 self._tick_ms = getattr(self, "_tick_ms", 0.0) + (time.perf_counter() - _t0)
@@ -514,11 +602,37 @@ class RigPetLayer(QWidget):
                           % (self._tick_ms * 1000 / 150), flush=True)
                     self._tick_ms = 0.0
 
-    def _on_tick_body(self):
+    def _on_wake(self):
+        """静止时的单次唤醒：眨眼开始/结束、临时表情到期。只画这一帧。"""
+        if not self.rig or not self.isVisible() or not self._awake:
+            return
+        if self._busy():
+            self._on_tick()
+            return
+        self._run_frame(active=False)
+
+    def _maybe_shoo(self, now):
+        """压在磁贴上了就自己让开；走动中不动目标，免得跟插件路径打架。"""
+        if (self._walking or self._hold
+                or now - getattr(self, "_shoo_t", 0.0) <= 2.0
+                or self._rect_free(self.pet_rect())):
+            return False
+        spot = self._free_spot(self._frac[0], self._frac[1])
+        par = self.parentWidget()
+        if spot is None or par is None:
+            return False
+        self._shoo_t = now
+        self._tgt_frac = spot
+        self._tx = spot[0] * par.width()
+        self._ty = spot[1] * par.height()
+        self._state = "walk"
+        self._walking = True
+        return True
+
+    def _run_frame(self, active=True):
         now = time.time()
-        dt = min(0.05, max(0.001, now - self._last))
+        dt = min(0.05, max(0.001, now - self._last)) if active else 0.0
         self._last = now
-        t = now - self._t0
 
         # 首页布局（或分辨率）变了就重新算尺寸：attach 那一刻首页常常还是
         # 640x480，按它算出来的宠物只有百来像素（真机 4K 上比壁纸里的猫还小）。
@@ -526,81 +640,84 @@ class RigPetLayer(QWidget):
         ph = p.height() if p else 0
         if ph > 480 and abs(ph - getattr(self, "_ref_h", 0)) > 4:
             self._rescale_to(ph)
+            self._need_full = True
+            self._last_bbox = QRect()
 
-        busy = self._walking or self._hold
-        want = self.MOVE_MS if busy else self.IDLE_MS
-        if self._timer.interval() != want:
-            self._timer.setInterval(want)
-        # 真正的帧率闸：Qt 的定时器会提前一点触发，不管就会跑到 78fps 白烧 CPU
-        if t - self._t_frame < want / 1000.0 * 0.9:
-            return
-        self._t_frame = t
-        self.ticks += 1
-        if os.environ.get("FNOS_TV_PET_DEBUG") and self.ticks % 150 == 0:
-            print("[pet-dbg] ticks=%d paints=%d bg=%s stage=%d size=%.0f mood=%s"
-                  % (self.ticks, self.paints, "ok" if self._bg is not None else "none",
-                     self._stage, self._size_px, self._mood), flush=True)
+        if active:
+            # 真正的帧率闸：Qt 的定时器会提前一点触发，不管就会跑到 78fps 白烧 CPU
+            if now - self._t_frame < self._step_ms / 1000.0 * 0.9:
+                return
+            self._t_frame = now
+            self.ticks += 1
+            if os.environ.get("FNOS_TV_PET_DEBUG") and self.ticks % 150 == 0:
+                print("[pet-dbg] ticks=%d paints=%d stage=%d size=%.0f mood=%s"
+                      % (self.ticks, self.paints,
+                         self._stage, self._size_px, self._mood), flush=True)
+            self._anim_t += dt
+            self._advance_flash(now)
+            self._advance_blink(now)
 
-        if self._mood in ("sit", "sleep"):
-            self._walking = False
-        if self._walking and not self._hold:
-            dx, dy = self._tx - self._ax, self._ty - self._ay
-            dist = (dx * dx + dy * dy) ** 0.5
-            step = self._speed * dt
-            if abs(dx) > 1.0:
-                self._flip = dx < 0
-            if dist <= max(1.0, step):
-                self._ax, self._ay = self._tx, self._ty
+            if self._mood in ("sit", "sleep"):
                 self._walking = False
-            else:
-                self._ax += dx / dist * step
-                self._ay += dy / dist * step
-            self._place_widget()
+            if self._walking and not self._hold:
+                dx, dy = self._tx - self._ax, self._ty - self._ay
+                dist = (dx * dx + dy * dy) ** 0.5
+                step = self._speed * dt
+                if abs(dx) > 1.0:
+                    self._flip = dx < 0
+                if dist <= max(1.0, step):
+                    self._ax, self._ay = self._tx, self._ty
+                    self._walking = False
+                else:
+                    self._ax += dx / dist * step
+                    self._ay += dy / dist * step
+                self._place_widget()
+            self._maybe_shoo(now)
 
-        # 底盘：舞台不动，底下的磁贴却会变（系统监控的数字），隔一会儿重抓一张。
-        # 真机实测：抓一次只 2ms，但会连累整窗重绘，**频率一高就爆**——1.2 秒一次
-        # 是 40% 单核，5 秒一次是 0%。所以只在站定时刷新，走动时不刷。
-        # 磁贴被重建/换位了：烤好的底图已经过期，别等 5 秒那一趟，当场重抓。
-        # 压在磁贴上就自己让开：布局换过一次、磁贴临时显示出来时都可能是这情况。
-        # 只在站定时做，走动中挪目标会跟插件给的路径打架。
-        if (not self._walking and now - getattr(self, "_shoo_t", 0.0) > 2.0
-                and not self._rect_free(self.pet_rect())):
-            spot = self._free_spot(self._frac[0], self._frac[1])
-            par = self.parentWidget()
-            if spot is not None and par is not None:
-                self._shoo_t = now
-                self._tgt_frac = spot
-                self._tx = spot[0] * par.width()
-                self._ty = spot[1] * par.height()
-                self._state = "walk"
-                self._walking = True
-        if (not self._bg_dirty
-                and self._sibling_sig() != getattr(self, "_bg_sig", None)):
-            self._bg_dirty = True
-        if (not self._bg_dirty and not self._walking
-                and (now - self._bg_t) > BG_REFRESH):
-            self._bg_dirty = True
-        if self._bg_dirty and self.isVisible() and (now - self._bg_t) >= BG_MIN_GAP:
-            self._grab_bg()
+            self.talk.update(dt)
+            self.drift_phase += dt * 0.9
+            self.update(self._dirty_now())
+            # 走完/说完这一拍立刻切回单次唤醒；还在忙就保持连续节拍。
+            self._schedule_timer(now)
+            return
 
-        self.blink.update(dt)
-        if self._flash and time.time() > self._flash_until:
-            self._flash = ""
-        self.talk.update(dt)
-        self.drift_phase += dt * (0.9 if busy else 0.45)
+        # ---- 静止态单次唤醒：只处理到期的眨眼/表情，不推进呼吸/位移/口型
+        self._advance_flash(now)
+        self._advance_blink(now)
         self.update(self._dirty_now())
+        self._schedule_timer(now)
+
+    def _sprite_rect(self):
+        """角色在舞台坐标里的外框（带余量，盖住阴影/围巾/漂移/小角度旋转）。"""
+        s = float(self._size_px)
+        lx = self._ax - self.x()
+        ly = self._ay - self.y()
+        pad = max(8, int(round(s * 0.06)))
+        r = QRect(int(math.floor(lx - s / 2.0)) - pad,
+                  int(math.floor(ly - s)) - pad,
+                  int(math.ceil(s)) + pad * 2,
+                  int(math.ceil(s)) + pad * 2)
+        return r.intersected(QRect(0, 0, self._stage, self._stage))
 
     def _dirty_now(self):
-        """整块舞台一起重画。
+        """只重画角色上一帧到这一帧的外框并集。
 
-        真机（Ryzen 3500U / 1440p / Qt6.4）实测：只重画角色那一小块时，**只要这块
-        矩形每帧在动**，launcher 就吃 22% 单核；改成固定整块舞台（面积还大 3 倍）
-        直接掉到 0%。Qt 的 backing store 遇上"移动中的脏区"要走慢路径，跟面积
-        关系不大。所以这里宁可多贴一张底，也别让脏矩形跟着角色跑。
+        舞台是透明叠加层，像素其实只有角色占的那一块在变。原来每帧重画整块
+        1368² 舞台，4K 合成器要处理 4 倍多的像素；现在走路时也只刷新角色框
+        （约 800²），眨眼/表情各一帧更省。舞台挪位、换尺寸时才整块刷新
+        （_need_full）。
         """
-        return QRect(0, 0, self._stage, self._stage)
+        if self._need_full:
+            self._need_full = False
+            self._last_bbox = QRect()
+            return QRect(0, 0, self._stage, self._stage)
+        now = self._sprite_rect()
+        old = self._last_bbox
+        self._last_bbox = QRect(now)
+        if old.isNull() or not now.isValid():
+            return now
+        return now.united(old)
 
-    # ---- 画
     def paintEvent(self, ev):
         if not self.rig:
             return
@@ -608,30 +725,14 @@ class RigPetLayer(QWidget):
         if os.environ.get("FNOS_TV_PET_NOPAINT"):
             return
         _t_paint = time.perf_counter()
-        rect = ev.rect()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        # 补底：只补脏的那一块，底盘是缓存的（paintEvent 里绝不能 grab，会递归重绘）
-        if self._bg is not None:
-            # 底盘按**物理像素**存（st×dpr），逻辑坐标到像素的换算在这里显式做。
-            # 不靠 QImage.devicePixelRatio 是因为 drawImage(rect, img, rect) 的源矩形
-            # 按图像像素解释：底盘放大到 dpr 倍却还按逻辑矩形取源，只会画出左上角
-            # 一块被放大 1.5 倍的旧画面——那就是"屏幕上多出一层放大磁贴"的来源。
-            d = float(getattr(self, "_bg_dpr", 1.0) or 1.0)
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            painter.drawImage(
-                QRectF(rect), self._bg,
-                QRectF(rect.x() * d, rect.y() * d, rect.width() * d, rect.height() * d))
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        else:
-            # 还没有底板（首页刚开始布局）：填页面底色，别让不透明控件露出
-            # 一块没画过的白——那是"白块"最丑的一种形态。
-            painter.fillRect(rect, QColor("#141518"))
-
-        t = time.time() - self._t0
+        # 透明叠加层：不填底、不盖磁贴，只画角色本体；透明区域由 Qt 合成时
+        # 透出下面的壁纸和磁贴，磁贴焦点高亮/数字刷新不受影响。
+        t = self._anim_t
         mood = self._flash or self._mood
         drift = 2.2 * (0.5 + 0.5 * math.sin(self.drift_phase))
-        pose = self.rig.pose(t, mood=mood, blink=bool(self.blink.queue),
+        pose = self.rig.pose(t, mood=mood, blink=bool(self._blink_closed),
                              mouth_open=self.talk.value, drift=drift / self._scale)
         lx = self._ax - self.x()
         ly = self._ay - self.y()
@@ -649,223 +750,8 @@ class RigPetLayer(QWidget):
                 self._paint_ms = 0.0
         self._dirty = QRect(0, 0, self._stage, self._stage)
 
-    def _sibling_sig(self):
-        """底盘里有哪些兄弟、各自在哪——任何一条变了，烤好的底图就过期。
-
-        真机 2026-12-12：面板点「恢复默认布局」后磁贴整体换位（相册从第 3 行
-        回到第 1 行、仪表盘换列），宠物底盘还是旧的那张，上面烤着原来那块空
-        背景，于是磁贴上方被贴了一块白底、十几秒不消失。磁贴对象是重建的、
-        几何也全变了，把这些都算进指纹里就能当场发现，不用等 5 秒的定时刷新。
-        """
-        p = self.parentWidget()
-        if p is None:
-            return ()
-        out = []
-        try:
-            for child in p.findChildren(
-                    QWidget, "",
-                    Qt.FindChildOption.FindDirectChildrenOnly):
-                if child is self or not child.isVisible():
-                    continue
-                if _touches_pet(child):
-                    continue
-                g = child.geometry()
-                out.append((id(child), g.x(), g.y(), g.width(), g.height()))
-        except RuntimeError:                      # 首页正在重建，这一拍跳过
-            return ()
-        return tuple(out)
-
-    @staticmethod
-    def _bg_looks_empty(img):
-        """抓到的到底是"还没画"还是真背景：整块透明、或一片死白都算失败。
-
-        采样 64 点就够判断——真首页是深色壁纸 + 深色磁贴，不可能 90% 是白的。
-        """
-        st = img.width()
-        if st <= 0:
-            return True
-        step = max(1, st // 8)
-        white = total = 0
-        for y in range(step // 2, st, step):
-            for x in range(step // 2, st, step):
-                c = img.pixelColor(x, y)
-                total += 1
-                if (c.alpha() == 0
-                        or (c.red() > 246 and c.green() > 246 and c.blue() > 246)):
-                    white += 1
-        return total > 0 and white >= total * 0.9
-
-    def _bg_stat(self, img):
-        """给"底盘被判空白"配一句人话：白/黑占比、跟旧底比的跳变点数。
-
-        没有这行日志时只能看到"抓成空白（第 N 次）"，分不清是"磁贴正在重绘"
-        还是"父控件根本没画背景"——后者是代码问题，前者等一拍就好。
-        """
-        try:
-            st = img.width()
-            step = max(1, st // 48)
-            white = black = total = jumped = 0
-            old = getattr(self, "_bg", None)
-            same_old = old is not None and old.width() == st
-            for y in range(0, st, step):
-                for x in range(0, st, step):
-                    c = img.pixelColor(x, y)
-                    total += 1
-                    w = c.red() > 236 and c.green() > 236 and c.blue() > 236
-                    if w:
-                        white += 1
-                    elif c.red() < 12 and c.green() < 12 and c.blue() < 12:
-                        black += 1
-                    if w and same_old:
-                        o = old.pixelColor(x, y)
-                        if not (o.red() > 236 and o.green() > 236 and o.blue() > 236):
-                            jumped += 1
-            if not total:
-                return ""
-            return "（白 %d%% 黑 %d%% 跳变 %d/%d 点）" % (
-                white * 100 // total, black * 100 // total, jumped, total)
-        except Exception:
-            return ""
-
-    def _grab_safe(self):
-        """延迟抓底用：控件在这期间可能已经被销毁（首页重建/换宠物）。"""
-        try:
-            if self.isVisible():
-                self._grab_bg()
-        except RuntimeError:
-            pass
-
-    def _bg_suspect(self, img):
-        """这张底可不可信：整块空白，或者"本来有东西的地方这次变白了"。
-
-        首页的磁贴是子控件，各自按自己的节奏重绘（系统监控 2 秒一次、天气 30 秒
-        一次）。正好在它重绘的那一瞬去 render，拿回来是一块纯白——拼进舞台就是
-        豆芽旁边一条白条，而且会跟着舞台一起挪，要 5 秒后才消失。真机上见过。
-        """
-        st = img.width()
-        step = max(1, st // 48)
-        white = black = total = 0
-        jumped = 0
-        old = getattr(self, "_bg", None)
-        same_old = old is not None and old.width() == st
-        for y in range(0, st, step):
-            for x in range(0, st, step):
-                c = img.pixelColor(x, y)
-                total += 1
-                w = c.red() > 236 and c.green() > 236 and c.blue() > 236
-                if w:
-                    white += 1
-                elif c.red() < 12 and c.green() < 12 and c.blue() < 12:
-                    black += 1
-                if w and same_old:
-                    o = old.pixelColor(x, y)
-                    if not (o.red() > 236 and o.green() > 236 and o.blue() > 236):
-                        jumped += 1        # 旧底这里不是白的，新的白了 → 可疑
-        if total == 0:
-            return False
-        if (white + black) >= total * 0.9:
-            return True
-        return jumped > total * 0.02
-
-    def _grab_bg(self):
-        """抓一张舞台底下的父控件背景。舞台不动，所以抓到就能一直用。"""
-        p = self.parentWidget()
-        if not p or self._stage <= 0:
-            return
-        st = self._stage
-        try:
-            # 底盘＝"首页那一整块，但不含宠物自己"。三条路都试过：
-            #   * p.grab()：同步重绘整张 4K 底图，每帧一次 48% CPU；
-            #   * render 不带子控件：首页磁贴全是子控件，会被抠成黑洞；
-            #   * 藏起自己再 render（隐→渲染→显）：Qt 会连带重排整个窗口，
-            #     实测每次抓底要几百毫秒（37% CPU）。
-            # 所以自己拼：先画父控件那一层底，再把兄弟控件逐个贴上去，跳过自己。
-            gx, gy = self.x(), self.y()
-            # 4K 上 Qt 的 devicePixelRatio 是 1.5（Xft.dpi=144）。底盘必须按物理像素
-            # 建图再让画笔缩放，否则 1x 的图被 dpr 拉大：字糊、卡片边缘发虚，
-            # 而且只要有人拿逻辑矩形当源矩形取，就会画成"放大版旧画面"。
-            dpr = float(self.devicePixelRatioF() or 1.0)
-            img = QImage(int(round(st * dpr)), int(round(st * dpr)),
-                         QImage.Format.Format_ARGB32_Premultiplied)
-            img.fill(0)
-            pa = QPainter(img)
-            pa.scale(dpr, dpr)          # 之后一律按逻辑坐标画，和控件坐标系一致
-            pa.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            # 背景那一层绝不能问 p.render 要：舞台是不透明方块，压住磁贴时 Qt 认为
-            # 被遮住的那块不用画，父控件拷回来的就是一片白（真机 2026-12-12 实物：
-            # 天气卡上半个"10°C"被一块白方框盖住，豆芽站在白里）。
-            # 首页的背景是我们自己画的（见 launcher 的 apply_tv_background：
-            # 底色 #141518 + bg.jpg 按宽度铺满 16:9、垂直居中），这里照着同一套
-            # 规矩重画一遍，跟 backing store 里有什么毫无关系。
-            pa.fillRect(QRect(0, 0, st, st), QColor("#141518"))
-            bgpm = getattr(p, "_bg", None)
-            pw, ph = p.width(), p.height()
-            if bgpm is not None and not bgpm.isNull() and pw > 0 and ph > 0:
-                dw = pw
-                dh = int(dw * 9 / 16)
-                oy = (ph - dh) // 2
-                cache = getattr(p, "_bg_cache", None)
-                if cache is None or getattr(p, "_bg_cache_size", None) != (dw, dh):
-                    cache = bgpm.scaled(dw, dh,
-                                        Qt.AspectRatioMode.IgnoreAspectRatio,
-                                        Qt.TransformationMode.SmoothTransformation)
-                    p._bg_cache = cache
-                    p._bg_cache_size = (dw, dh)
-                if cache is not None and not cache.isNull():
-                    pa.drawPixmap(QRect(0, 0, st, st), cache,
-                                  QRect(gx, gy - oy, st, st))
-            else:
-                # 万一拿不到首页的背景图（别的页面），退回老办法：只画它自己的
-                # paint。**绝不能带 DrawWindowBackground** —— 那会先拿控件的调色板
-                # 背景（白 241,241,241）铺满整块，于是底盘 90% 是白的，被 _bg_suspect
-                # 一路判"空白"：真机 2026-12-12 整场 42556 次、一次都没成功过，
-                # 宠物永远顶着最早那一帧，磁贴一换位就露馅（屏幕上一层层叠画面）。
-                p.render(pa, QPoint(0, 0), QRegion(QRect(gx, gy, st, st)),
-                         QWidget.RenderFlag(0))
-            # 只画壁纸，不把磁贴烤进底盘：_sink_below_tiles 已经保证所有
-            # 磁贴/占位都压在宠物上面，它们会自己画在舞台上。把磁贴预先画进
-            # 底盘反而有两个问题：半透明卡片会被叠两次（舞台里一份旧磁贴 +
-            # 上层一份新磁贴），而且焦点切换后底盘里的旧高亮不刷新，会把
-            # 新焦点边框盖掉半块、看起来像延迟。壁纸是静态的，底座只放
-            # 壁纸，磁贴的焦点/数字/内容永远由它们自己实时绘制。
-            pa.end()
-            # 抓到的底不能盲信：首页那几个磁贴是子控件，render 它们的时候如果
-            # 正好在重绘（系统监控每 2 秒刷数字、天气每 30 秒刷），拿到的是一块
-            # 纯白——贴上去就是豆芽背后挂一条白条，一直到 5 秒后才换。真机见过。
-            if self._bg_suspect(img):
-                self._blank_n = getattr(self, "_blank_n", 0) + 1
-                n = self._blank_n
-                # 只在第 1 次和第 200 的整数倍打：这个分支以前每 0.35 秒刷一行，
-                # 4 小时写了两万多行日志，把真正有用的行全挤掉了。
-                if n == 1 or n % 200 == 0:
-                    print("[tv] 宠物底盘抓成空白（第 %d 次），这次不用%s"
-                          % (n, self._bg_stat(img)), flush=True)
-                # 以前"连续三次就认命接受"，结果是把一块白永久贴在她身后。
-                # 宁可这一趟不更新（旧底继续顶着），也绝不把空白当背景。
-                self._bg_dirty = True
-                return
-            else:
-                if getattr(self, "_blank_n", 0):
-                    print("[tv] 宠物底盘恢复正常（此前连续空白 %d 次）"
-                          % self._blank_n, flush=True)
-                self._blank_n = 0
-            self._bg = img
-            self._bg_dpr = dpr
-            self._bg_dirty = False
-            self._bg_t = time.time()
-            self._bg_sig = self._sibling_sig()
-            # 抓了个空（磁贴还在画/刚好被藏起来）：别把它当底，隔 0.35 秒再来，
-            # 最多连续三次，防止在某种布局下死循环重抓。
-            if getattr(self, "_bg_bad", 0) < 3 and self._bg_looks_empty(img):
-                self._bg_bad = getattr(self, "_bg_bad", 0) + 1
-                self._bg = None
-                self._bg_dirty = True
-            else:
-                self._bg_bad = 0
-        except Exception as exc:
-            print("[tv] 宠物底盘抓取失败：%r" % (exc,), flush=True)
-            self._bg = None
-
     def invalidate_bg(self):
-        """底下磁贴内容变了（插件推了新数据）时叫一下。"""
-        self._bg_dirty = True
+        """旧接口兼容：不再烤父控件底图；挂件/换肤后整块重画一帧并保持置顶。"""
+        self._need_full = True
+        self._raise_to_top()
+        self._kick(full=True)

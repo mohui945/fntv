@@ -6,9 +6,9 @@
 ## 许可证范围（重要）
 
 - 仓库根目录 `LICENSE` 的 MIT 许可证**只覆盖本项目原创源码与资源**（`app/` 中除
-  `vendor/`、`vendor-licenses/`、`server/voice-assets/`、`native/ai-character-engine/` 之外的项目代码、`tools/`、
+  `vendor/`、`vendor-licenses/`、`server/voice-assets/` 之外的项目代码、`tools/`、
   `cmd/`、`plugins/` 等），**不覆盖随包第三方组件**，也不表示整个 FPK 都是 MIT。
-- 随包第三方二进制与数据（Qt6 / QtWebEngine / PyQt6 / Chromium、mpv、FFmpeg、
+- 随包第三方二进制与数据（Qt6 / PyQt6、mpv、FFmpeg、
   PulseAudio、cage、Xwayland、bubblewrap、ALSA、X11 工具、espeak-ng 等）仍受
   各自许可证约束（含 LGPL-3.0、GPL-2.0/3.0、BSD、MIT 等），逐一列在下文。
 - 每个 Debian 组件的版权与许可证原文位于 `app/vendor-licenses/debian/<包名>.txt`；
@@ -27,7 +27,7 @@
 ## 固定构建基线
 
 - 宿主系统：debian 12（bookworm）/amd64，glibc 2.36，CPython 3.11
-- 随包 Debian 组件共 317 个二进制包，版本与版权文本 sha256 全部锁定在基线中；
+- 随包 Debian 组件共 298 个二进制包，版本与版权文本 sha256 全部锁定在基线中；
   构建时任一版本、文件哈希或许可证文本不一致即失败。
 - 离线 .deb 来源（不取宿主同名二进制）：
   - `ffmpeg` 7:5.1.9-0+deb12u1（amd64），sha256 `2ba8ead87657c123ce6de2de5ecdbc1fb4ead9a4b317b85b8ec41e16c890fe01`
@@ -48,18 +48,9 @@
 | libqt6test6 | 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-base/6.4.2+dfsg-10/ |  |
 | libqt6xml6 | 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-base/6.4.2+dfsg-10/ |  |
 | libqt6openglwidgets6 | 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-base/6.4.2+dfsg-10/ |  |
-| QtWebEngine（Chromium） | 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-webengine/6.4.2-final+dfsg-1/ |  |
-| libqt6webenginewidgets6 | 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-webengine/6.4.2-final+dfsg-1/ |  |
-| libqt6webenginequick6 | 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-webengine/6.4.2-final+dfsg-1/ |  |
-| libqt6webengine6-data | 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-webengine/6.4.2-final+dfsg-1/ |  |
 | Qt 6 QML / Quick | 6.4.2+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-declarative/6.4.2+dfsg-1/ |  |
-| libqt6quick6 | 6.4.2+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-declarative/6.4.2+dfsg-1/ |  |
-| libqt6quickwidgets6 | 6.4.2+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-declarative/6.4.2+dfsg-1/ |  |
 | libqt6webchannel6 | 6.4.2-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-webchannel/6.4.2-1/ |  |
-| libqt6qmlmodels6 | 6.4.2+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-declarative/6.4.2+dfsg-1/ |  |
-| libqt6positioning6 | 6.4.2-1 | LGPL-3.0-only OR GPL-2.0-only | https://sources.debian.org/src/qt6-positioning/6.4.2-1/ |  |
-| PyQt6 / PyQt6-WebEngine | 6.4.2-1 | GPL-3.0-only | https://sources.debian.org/src/pyqt6/6.4.2-1/ |  |
-| python3-pyqt6.qtwebengine | 6.4.0-1 | GPL-3.0-only | https://sources.debian.org/src/pyqt6-webengine/6.4.0-1/ |  |
+| PyQt6 | 6.4.2-1 | GPL-3.0-only | https://sources.debian.org/src/pyqt6/6.4.2-1/ |  |
 | python3-pyqt6.qtqml | 6.4.2-1 | GPL-3.0-only | https://sources.debian.org/src/pyqt6/6.4.2-1/ |  |
 | mpv 播放器 | 0.35.1-4 | LGPL-2.1-or-later | https://sources.debian.org/src/mpv/0.35.1-4/ |  |
 | FFmpeg（Debian 包内二进制） | 7:5.1.9-0+deb12u1 | GPL-2.0-or-later | https://sources.debian.org/src/ffmpeg/7:5.1.9-0+deb12u1/ | Debian 12 官方 ffmpeg/ffprobe 二进制；替代 fnOS trim 包内启用 --enable-nonfree 的 mediasrv ffmpeg 8.1.1 |
@@ -73,6 +64,7 @@
 | espeak-ng（语音兜底） | 1.51+dfsg-10+deb12u2 | GPL-3.0-or-later | https://sources.debian.org/src/espeak-ng/1.51+dfsg-10+deb12u2/ |  |
 | espeak-ng-data | 1.51+dfsg-10+deb12u2 | GPL-3.0-or-later | https://sources.debian.org/src/espeak-ng/1.51+dfsg-10+deb12u2/ |  |
 | libespeak-ng1 | 1.51+dfsg-10+deb12u2 | GPL-3.0-or-later | https://sources.debian.org/src/espeak-ng/1.51+dfsg-10+deb12u2/ |  |
+| VAAPI 显示入口垫片（项目自建） | 1.0.0 | MIT | https://github.com/mohui945/fnos-tv-desktop | 仓内自建 libva-x11.so.2 / libva-wayland.so.2，仅用 libva-drm 在所选 render node 打开 VADisplay；真实 libva/libva-drm/驱动由目标机 fnOS 运行时提供，避免跨设备/CPU 版本错配 |
 
 ## 全部随包 Debian 组件
 
@@ -135,7 +127,6 @@
 | `libepoxy0` | 1.5.10-1 | libepoxy 1.5.10-1 | MIT | `app/vendor-licenses/debian/libepoxy0.txt` |
 | `libespeak-ng1` | 1.51+dfsg-10+deb12u2 | espeak-ng 1.51+dfsg-10+deb12u2 | GPL-3.0-or-later | `app/vendor-licenses/debian/libespeak-ng1.txt` |
 | `libevdev2` | 1.13.0+dfsg-1 | libevdev 1.13.0+dfsg-1 | MIT | `app/vendor-licenses/debian/libevdev2.txt` |
-| `libevent-2.1-7` | 2.1.12-stable-8 | libevent 2.1.12-stable-8 | BSD-3-Clause | `app/vendor-licenses/debian/libevent-2.1-7.txt` |
 | `libexpat1` | 2.5.0-1+deb12u2 | expat 2.5.0-1+deb12u2 | MIT | `app/vendor-licenses/debian/libexpat1.txt` |
 | `libffi8` | 3.4.4-1 | libffi 3.4.4-1 | MIT | `app/vendor-licenses/debian/libffi8.txt` |
 | `libfftw3-single3` | 3.3.10-1 | fftw3 3.3.10-1 | GPL-2.0-or-later | `app/vendor-licenses/debian/libfftw3-single3.txt` |
@@ -166,7 +157,6 @@
 | `libgstreamer1.0-0` | 1.22.0-2+deb12u1 | gstreamer1.0 1.22.0-2+deb12u1 | LGPL-2.0-or-later | `app/vendor-licenses/debian/libgstreamer1.0-0.txt` |
 | `libgtk-3-0` | 3.24.38-2~deb12u3 | gtk+3.0 3.24.38-2~deb12u3 | LGPL-2.0-or-later AND LGPL-2.1-or-later AND MIT | `app/vendor-licenses/debian/libgtk-3-0.txt` |
 | `libgudev-1.0-0` | 237-2 | libgudev 237-2 | LGPL-2.0-or-later | `app/vendor-licenses/debian/libgudev-1.0-0.txt` |
-| `libharfbuzz-subset0` | 6.0.0+dfsg-3 | harfbuzz 6.0.0+dfsg-3 | MIT | `app/vendor-licenses/debian/libharfbuzz-subset0.txt` |
 | `libharfbuzz0b` | 6.0.0+dfsg-3 | harfbuzz 6.0.0+dfsg-3 | MIT | `app/vendor-licenses/debian/libharfbuzz0b.txt` |
 | `libhogweed6` | 3.8.1-2 | nettle 3.8.1-2 | LGPL-3.0-or-later OR GPL-2.0-or-later | `app/vendor-licenses/debian/libhogweed6.txt` |
 | `libhwy1` | 1.0.3-3+deb12u1 | highway 1.0.3-3+deb12u1 | Apache-2.0 | `app/vendor-licenses/debian/libhwy1.txt` |
@@ -193,7 +183,6 @@
 | `libmd0` | 1.0.4-2 | libmd 1.0.4-2 | BSD-3-Clause | `app/vendor-licenses/debian/libmd0.txt` |
 | `libmd4c0` | 0.4.8-1 | md4c 0.4.8-1 | MIT | `app/vendor-licenses/debian/libmd4c0.txt` |
 | `libmfx1` | 22.5.4-1 | intel-mediasdk 22.5.4-1 | MIT | `app/vendor-licenses/debian/libmfx1.txt` |
-| `libminizip1` | 1.1-8+deb12u1 | minizip 1.1-8+deb12u1 | Zlib | `app/vendor-licenses/debian/libminizip1.txt` |
 | `libmount1` | 2.38.1-5+deb12u4 | util-linux 2.38.1-5+deb12u4 | GPL-2.0-or-later | `app/vendor-licenses/debian/libmount1.txt` |
 | `libmp3lame0` | 3.100-6 | lame 3.100-6 | LGPL-2.0-or-later | `app/vendor-licenses/debian/libmp3lame0.txt` |
 | `libmpg123-0` | 1.31.2-1+deb12u1 | mpg123 1.31.2-1+deb12u1 | LGPL-2.1-only | `app/vendor-licenses/debian/libmpg123-0.txt` |
@@ -203,8 +192,6 @@
 | `libncursesw6` | 6.4-4 | ncurses 6.4-4 | MIT | `app/vendor-licenses/debian/libncursesw6.txt` |
 | `libnettle8` | 3.8.1-2 | nettle 3.8.1-2 | LGPL-3.0-or-later OR GPL-2.0-or-later | `app/vendor-licenses/debian/libnettle8.txt` |
 | `libnsl2` | 1.3.0-2 | libnsl 1.3.0-2 | LGPL-2.1-or-later | `app/vendor-licenses/debian/libnsl2.txt` |
-| `libnspr4` | 2:4.35-1 | nspr 2:4.35-1 | MPL-2.0 | `app/vendor-licenses/debian/libnspr4.txt` |
-| `libnss3` | 2:3.87.1-1+deb12u1 | nss 2:3.87.1-1+deb12u1 | MPL-2.0 | `app/vendor-licenses/debian/libnss3.txt` |
 | `libnuma1` | 2.0.16-1 | numactl 2.0.16-1 | LGPL-2.1-or-later | `app/vendor-licenses/debian/libnuma1.txt` |
 | `libogg0` | 1.3.5-3 | libogg 1.3.5-3 | BSD-3-Clause | `app/vendor-licenses/debian/libogg0.txt` |
 | `libopenal1` | 1:1.19.1-2 | openal-soft 1:1.19.1-2 | LGPL-2.0-or-later | `app/vendor-licenses/debian/libopenal1.txt` |
@@ -236,28 +223,18 @@
 | `libqt6network6` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6network6.txt` |
 | `libqt6opengl6` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6opengl6.txt` |
 | `libqt6openglwidgets6` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6openglwidgets6.txt` |
-| `libqt6positioning6` | 6.4.2-1 | qt6-positioning 6.4.2-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6positioning6.txt` |
 | `libqt6printsupport6` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6printsupport6.txt` |
 | `libqt6qml6` | 6.4.2+dfsg-1 | qt6-declarative 6.4.2+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6qml6.txt` |
-| `libqt6qmlmodels6` | 6.4.2+dfsg-1 | qt6-declarative 6.4.2+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6qmlmodels6.txt` |
-| `libqt6quick6` | 6.4.2+dfsg-1 | qt6-declarative 6.4.2+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6quick6.txt` |
-| `libqt6quickwidgets6` | 6.4.2+dfsg-1 | qt6-declarative 6.4.2+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6quickwidgets6.txt` |
 | `libqt6sql6` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6sql6.txt` |
 | `libqt6sql6-sqlite` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6sql6-sqlite.txt` |
 | `libqt6test6` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6test6.txt` |
 | `libqt6webchannel6` | 6.4.2-1 | qt6-webchannel 6.4.2-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6webchannel6.txt` |
-| `libqt6webengine6-data` | 6.4.2-final+dfsg-1 | qt6-webengine 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6webengine6-data.txt` |
-| `libqt6webenginecore6` | 6.4.2-final+dfsg-1 | qt6-webengine 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6webenginecore6.txt` |
-| `libqt6webenginecore6-bin` | 6.4.2-final+dfsg-1 | qt6-webengine 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6webenginecore6-bin.txt` |
-| `libqt6webenginequick6` | 6.4.2-final+dfsg-1 | qt6-webengine 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6webenginequick6.txt` |
-| `libqt6webenginewidgets6` | 6.4.2-final+dfsg-1 | qt6-webengine 6.4.2-final+dfsg-1 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6webenginewidgets6.txt` |
 | `libqt6widgets6` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6widgets6.txt` |
 | `libqt6xml6` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/libqt6xml6.txt` |
 | `libquadmath0` | 12.2.0-14+deb12u1 | gcc-12 12.2.0-14+deb12u1 | GPL-3.0-or-later WITH GCC-exception-3.1 | `app/vendor-licenses/debian/libquadmath0.txt` |
 | `librabbitmq4` | 0.11.0-1+deb12u1 | librabbitmq 0.11.0-1+deb12u1 | MIT | `app/vendor-licenses/debian/librabbitmq4.txt` |
 | `librav1e0` | 0.5.1-6 | rust-rav1e 0.5.1-6 | BSD-2-Clause | `app/vendor-licenses/debian/librav1e0.txt` |
 | `libraw1394-11` | 2.1.2-2 | libraw1394 2.1.2-2 | LGPL-2.1-or-later | `app/vendor-licenses/debian/libraw1394-11.txt` |
-| `libre2-9` | 20220601+dfsg-1+b1 | re2 20220601+dfsg-1 | BSD-3-Clause | `app/vendor-licenses/debian/libre2-9.txt` |
 | `librist4` | 0.2.7+dfsg-1 | librist 0.2.7+dfsg-1 | BSD-2-Clause | `app/vendor-licenses/debian/librist4.txt` |
 | `librsvg2-2` | 2.54.7+dfsg-1~deb12u1 | librsvg 2.54.7+dfsg-1~deb12u1 | LGPL-2.0-or-later | `app/vendor-licenses/debian/librsvg2-2.txt` |
 | `librubberband2` | 3.1.2+dfsg0-1 | rubberband 3.1.2+dfsg0-1 | GPL-2.0-or-later | `app/vendor-licenses/debian/librubberband2.txt` |
@@ -317,7 +294,6 @@
 | `libwayland-egl1` | 1.23.0-1~bpo12+1 | wayland 1.23.0-1~bpo12+1 | MIT | `app/vendor-licenses/debian/libwayland-egl1.txt` |
 | `libwayland-server0` | 1.23.0-1~bpo12+1 | wayland 1.23.0-1~bpo12+1 | MIT | `app/vendor-licenses/debian/libwayland-server0.txt` |
 | `libwebp7` | 1.2.4-0.2+deb12u1 | libwebp 1.2.4-0.2+deb12u1 | BSD-3-Clause | `app/vendor-licenses/debian/libwebp7.txt` |
-| `libwebpdemux2` | 1.2.4-0.2+deb12u1 | libwebp 1.2.4-0.2+deb12u1 | BSD-3-Clause | `app/vendor-licenses/debian/libwebpdemux2.txt` |
 | `libwebpmux3` | 1.2.4-0.2+deb12u1 | libwebp 1.2.4-0.2+deb12u1 | BSD-3-Clause | `app/vendor-licenses/debian/libwebpmux3.txt` |
 | `libwebrtc-audio-processing1` | 0.3-1+b1 | webrtc-audio-processing 0.3-1 | BSD-3-Clause | `app/vendor-licenses/debian/libwebrtc-audio-processing1.txt` |
 | `libwlroots10` | 0.15.1-6 | wlroots 0.15.1-6 | MIT | `app/vendor-licenses/debian/libwlroots10.txt` |
@@ -359,14 +335,12 @@
 | `libxinerama1` | 2:1.1.4-3 | libxinerama 2:1.1.4-3 | MIT | `app/vendor-licenses/debian/libxinerama1.txt` |
 | `libxkbcommon-x11-0` | 1.5.0-1 | libxkbcommon 1.5.0-1 | MIT | `app/vendor-licenses/debian/libxkbcommon-x11-0.txt` |
 | `libxkbcommon0` | 1.5.0-1 | libxkbcommon 1.5.0-1 | MIT | `app/vendor-licenses/debian/libxkbcommon0.txt` |
-| `libxkbfile1` | 1:1.1.0-1 | libxkbfile 1:1.1.0-1 | MIT | `app/vendor-licenses/debian/libxkbfile1.txt` |
 | `libxml2` | 2.9.14+dfsg-1.3~deb12u5 | libxml2 2.9.14+dfsg-1.3~deb12u5 | MIT | `app/vendor-licenses/debian/libxml2.txt` |
 | `libxmuu1` | 2:1.1.3-3 | libxmu 2:1.1.3-3 | MIT | `app/vendor-licenses/debian/libxmuu1.txt` |
 | `libxpresent1` | 1.0.0-2+b10 | libxpresent 1.0.0-2 | MIT | `app/vendor-licenses/debian/libxpresent1.txt` |
 | `libxrandr2` | 2:1.5.2-2+b1 | libxrandr 2:1.5.2-2 | MIT | `app/vendor-licenses/debian/libxrandr2.txt` |
 | `libxrender1` | 1:0.9.10-1.1 | libxrender 1:0.9.10-1.1 | MIT | `app/vendor-licenses/debian/libxrender1.txt` |
 | `libxshmfence1` | 1.3-1 | libxshmfence 1.3-1 | MIT | `app/vendor-licenses/debian/libxshmfence1.txt` |
-| `libxslt1.1` | 1.1.35-1+deb12u3 | libxslt 1.1.35-1+deb12u3 | MIT | `app/vendor-licenses/debian/libxslt1.1.txt` |
 | `libxss1` | 1:1.2.3-1 | libxss 1:1.2.3-1 | MIT | `app/vendor-licenses/debian/libxss1.txt` |
 | `libxtst6` | 2:1.2.3-1.1 | libxtst 2:1.2.3-1.1 | MIT | `app/vendor-licenses/debian/libxtst6.txt` |
 | `libxv1` | 2:1.0.11-1.1 | libxv 2:1.0.11-1.1 | MIT | `app/vendor-licenses/debian/libxv1.txt` |
@@ -384,7 +358,6 @@
 | `python3-pyqt6` | 6.4.2-1 | pyqt6 6.4.2-1 | GPL-3.0-only | `app/vendor-licenses/debian/python3-pyqt6.txt` |
 | `python3-pyqt6.qtqml` | 6.4.2-1 | pyqt6 6.4.2-1 | GPL-3.0-only | `app/vendor-licenses/debian/python3-pyqt6.qtqml.txt` |
 | `python3-pyqt6.qtwebchannel` | 6.4.2-1 | pyqt6 6.4.2-1 | GPL-3.0-only | `app/vendor-licenses/debian/python3-pyqt6.qtwebchannel.txt` |
-| `python3-pyqt6.qtwebengine` | 6.4.0-1 | pyqt6-webengine 6.4.0-1 | GPL-3.0-only | `app/vendor-licenses/debian/python3-pyqt6.qtwebengine.txt` |
 | `python3-pyqt6.sip` | 13.4.1-1 | pyqt6-sip 13.4.1-1 | LicenseRef-SIP OR GPL-2.0-only OR GPL-3.0-only | `app/vendor-licenses/debian/python3-pyqt6.sip.txt` |
 | `python3-websockets` | 10.4-1 | python-websockets 10.4-1 | BSD-3-Clause | `app/vendor-licenses/debian/python3-websockets.txt` |
 | `qt6-gtk-platformtheme` | 6.4.2+dfsg-10 | qt6-base 6.4.2+dfsg-10 | LGPL-3.0-only OR GPL-2.0-only | `app/vendor-licenses/debian/qt6-gtk-platformtheme.txt` |
@@ -395,10 +368,6 @@
 | `xdotool` | 1:3.20160805.1-5 | xdotool 1:3.20160805.1-5 | BSD-3-Clause | `app/vendor-licenses/debian/xdotool.txt` |
 | `xwayland` | 2:22.1.9-1 | xwayland 2:22.1.9-1 | MIT | `app/vendor-licenses/debian/xwayland.txt` |
 | `zlib1g` | 1:1.2.13.dfsg-1+deb12u1 | zlib 1:1.2.13.dfsg-1+deb12u1 | Zlib | `app/vendor-licenses/debian/zlib1g.txt` |
-
-## 随包开源 Python 组件
-
-- **AI Character Engine（ai-character-engine）**：版本 1.6.0；许可证 Apache-2.0；源码：https://github.com/weryk153/ai-character-engine（PyPI `ai-character-engine==1.6.0`）；说明：按上游 wheel 原样内置在 `app/native/ai-character-engine/`，为老米TV桌面 AI 助手提供角色、记忆、情绪与状态引擎；许可证原文 `app/vendor-licenses/custom/ai-character-engine-LICENSE.txt`，随包副本 `app/native/ai-character-engine/LICENSE`。
 
 ## 项目自建组件
 

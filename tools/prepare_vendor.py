@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """把桌面运行依赖收进 app/vendor，供 run-as=package 的 FPK 离线使用。
 
-不在目标机 apt 安装任何东西：cage/Xwayland、Qt6 + PyQt6 + WebEngine、
+不在目标机 apt 安装任何东西：cage/Xwayland、Qt6 + PyQt6、
 mpv/ffmpeg、PulseAudio、输入/显示小工具、X11 Python 依赖（PyQt6 自带）以及
 它们不在 fnOS 基础系统保证内的共享库，全部放进应用自己的 vendor 目录。
 
@@ -67,7 +67,7 @@ def _is_host_gpu_lib(name):
 BINARIES = [
     "cage", "mpv", "xdotool", "xrandr", "xset",
     "xprop", "xwininfo", "xdpyinfo", "amixer", "aplay", "arecord",
-    "unclutter", "espeak-ng", "bwrap", "pactl",
+    "unclutter", "espeak-ng", "bwrap", "pactl", "parecord", "paplay",
 ]
 PULSE_WRAPPER = r'''#!/bin/sh
 V="${FNOS_TV_VENDOR:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -115,6 +115,8 @@ def _copy_tree(src, dst, ignore_pycache=True):
         out = []
         if ignore_pycache and "__pycache__" in names:
             out.append("__pycache__")
+        # 纯原生模式：不再随包任何 Chromium / QtWebEngine 绑定与资源。
+        out.extend(n for n in names if "webengine" in n.lower())
         return out
 
     shutil.copytree(src, dst, symlinks=False, ignore=_ignore, ignore_dangling_symlinks=True)
@@ -584,14 +586,13 @@ def prepare(dest, unlocked=False):
     _check_host(baseline, unlocked)
     if os.path.exists(dest):
         shutil.rmtree(dest)
-    for sub in ("bin", "lib", "libexec", "python", "qt6/plugins", "qt6/libexec",
-                "qt6/resources", "qt6/locales", "pulse/modules",
-                "pulse/share", "share"):
+    for sub in ("bin", "lib", "libexec", "python", "qt6/plugins",
+                "pulse/modules", "pulse/share", "share"):
         os.makedirs(os.path.join(dest, sub), exist_ok=True)
     prov = Provenance(dest, baseline, unlocked=unlocked)
     collector = LibCollector(os.path.join(dest, "lib"), prov)
 
-    # 1) PyQt6（纯 Python + pyuic；含 WebEngine 绑定）
+    # 1) PyQt6（纯 Python + pyuic；不含 WebEngine 绑定）
     py_src = "/usr/lib/python3/dist-packages/PyQt6"
     if not os.path.isdir(py_src):
         raise RuntimeError("未安装 python3-pyqt6：找不到 " + py_src)
@@ -610,7 +611,7 @@ def prepare(dest, unlocked=False):
             if f.endswith(".so"):
                 collector.add_binary(os.path.join(root, f))
 
-    # 2) Qt6 插件 / WebEngine 进程 / 资源 / locale
+    # 2) Qt6 插件（纯原生：不复制 QtWebEngineProcess / resources / locales）
     plugins_src = "/usr/lib/x86_64-linux-gnu/qt6/plugins"
     plugins_dst = os.path.join(dest, "qt6", "plugins")
     _copy_tree(plugins_src, plugins_dst)
@@ -619,27 +620,7 @@ def prepare(dest, unlocked=False):
         for f in files:
             if f.endswith(".so"):
                 collector.add_binary(os.path.join(root, f))
-    qwp = "/usr/lib/qt6/libexec/QtWebEngineProcess"
-    if not os.path.isfile(qwp):
-        raise RuntimeError("缺少 QtWebEngineProcess: " + qwp)
-    qwp_dst = os.path.join(dest, "qt6", "libexec", "QtWebEngineProcess")
-    _copy_file(qwp, qwp_dst, mode=0o755)
-    prov.record_copy(qwp_dst, qwp)
-    collector.add_binary(qwp)
-    resources = "/usr/share/qt6/resources"
-    if os.path.isdir(resources):
-        for name in sorted(os.listdir(resources)):
-            src = os.path.join(resources, name)
-            if os.path.isfile(src):
-                dst = os.path.join(dest, "qt6", "resources", name)
-                _copy_file(src, dst)
-                prov.record_copy(dst, src)
-    locale_src = "/usr/share/qt6/translations/qtwebengine_locales"
-    locale_dst = os.path.join(dest, "qt6", "locales", "qtwebengine_locales")
-    if os.path.isdir(locale_src):
-        _copy_tree(locale_src, locale_dst)
-        prov.record_tree(locale_src, locale_dst)
-    log("Qt6 插件 / WebEngine 资源已打包")
+    log("Qt6 插件已打包（无 WebEngine）")
 
     # 3) 可执行文件（ffmpeg/ffprobe/Xwayland 走锁定 deb，不取宿主同名文件）
     custom_cage = os.path.join(HERE, "cage", "cage")

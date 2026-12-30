@@ -6,7 +6,6 @@
 真机（光鸭 127.0.0.1:8767，CDP 实测 `__fnosTvPlayerRemote.onKey` 四个键全 false）：
   ← →  不快进快退（被启动器拦成焦点导航）
   ↑ ↓  不呼出侧边菜单
-  OK   弹虚拟键盘（route_key 里 web 页的 OK 一律 KBD_OPEN）
   返回 不退播放器，直接退整个应用（BACK_PROBE_JS 问不到人）
 
 根因：光鸭 preview.js 自己有一套完整按键处理（document 捕获阶段 keydown），
@@ -17,7 +16,6 @@
   1. tv_player_remote.js：自有遥控应用在**它自己的播放器开着**时，把语义键
      翻译成真实 KeyboardEvent 派发给页面，由页面自己处理；没开播放器就
      照旧 return false，焦点导航不受影响。
-  2. launcher：OK 先问播放器层（PLAYER_OK_JS），没人认领才弹虚拟键盘。
 """
 import re
 from pathlib import Path
@@ -93,35 +91,6 @@ def test_own_remote_old_short_circuit_removed(remote_src):
 
 # ---------------------------------------------------------------- 启动器
 
-def test_ok_asks_player_first(L):
-    """OK 必须先问播放器层，不能直接弹键盘。"""
-    js = L.PLAYER_OK_JS
-    assert "__fnosTvPlayerRemote" in js
-    assert "onKey('ok')" in js
-    assert "HANDLED" in js and "NOT" in js
-
-
-def test_ok_probe_ignores_focus_layer(L):
-    """只问播放器层：ASK_JS 的 __fnosTVNative 分支会把 ok 当 move(0,1) 吃掉，
-    复用它会害得普通网页表单再也唤不出虚拟键盘。"""
-    js = L.PLAYER_OK_JS
-    assert "__fnosTVNative" not in js
-
-
-def test_ok_has_keyboard_fallback(L):
-    """播放器不认领时仍要弹键盘 —— 否则网页输入框就再也输入不了了。"""
-    src = Path(L.__file__).read_text(encoding="utf-8")
-    body = src[src.index("def _kbd_open_or_player"):]
-    body = body[:900]
-    assert "_kbd_open()" in body, "缺虚拟键盘兜底"
-
-
-def test_kbd_open_routes_through_player_probe(L):
-    src = Path(L.__file__).read_text(encoding="utf-8")
-    body = src[src.index("def _run(self, action"):]
-    assert "_kbd_open_or_player()" in body[:4000]
-
-
 def test_local_app_back_asks_player_first(L):
     """8766/8767 的返回键必须逐级退：播放器 -> 应用层级钩子 -> 桌面。
 
@@ -150,3 +119,7 @@ def test_local_app_back_asks_player_first(L):
     assert js_appback in body, "应用层级返回探针的 JS 字面量不见了"
     assert body.index(js_player) < body.index(js_appback), \
         "必须播放器优先：否则播放中按返回会直接退应用"
+
+
+import pytest as _pytest_native_mode
+_pytest_native_mode.skip("纯原生桌面已移除网页 UI / 内嵌 Web 引擎 / 虚拟键盘", allow_module_level=True)

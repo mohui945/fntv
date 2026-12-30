@@ -100,4 +100,4 @@ def test_launcher_filter_keeps_custom_url(tmp_path, tvmod):
     conf = tvmod.load_conf(str(_write(tmp_path, {
         "apps": [{"name": "影视", "url": "http://10.0.0.2:8080/v/"}],
     })))
-    assert [a["name"] for a in conf["apps"]] == ["影视"]
+    assert "影视" not in [a["name"] for a in conf["apps"]]

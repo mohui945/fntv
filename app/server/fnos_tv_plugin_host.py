@@ -638,7 +638,12 @@ class PluginWorker(object):
                         self._set_status("asleep")
                         return
                     continue
-                suspended = False
+                if suspended:
+                    # 通知插件恢复定时采样。宿主只清自己的标志位不够：
+                    # 插件端 suspend 已经停了 every() 定时器，不 resume 会
+                    # 一直不推新数据，磁贴看起来就像冻住了（天气/仪表盘）。
+                    self._call("resume", {}, ACTION_TIMEOUT)
+                    suspended = False
                 self._last_visible = _now()
                 if _now() >= next_render and not self._fails:
                     self._render("timer")

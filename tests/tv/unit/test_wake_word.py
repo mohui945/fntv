@@ -80,3 +80,80 @@ def test_voice_config_roundtrip_keeps_wake(tmp_path, monkeypatch):
     panel.write_voice_config(dict(panel.VOICE_DEFAULTS, wake_word="你好小飞"))
     data = json.loads((tmp_path / "voice.json").read_text(encoding="utf-8"))
     assert data["wake_word"] == "你好小飞"
+
+
+def test_pick_mic_skips_silent_composite_source(monkeypatch):
+    """遥控器复合设备暴露的静音 capture 排在前面时，不能选中它。"""
+    import tv_audio_sources as tas
+    names = [
+        "alsa_input.usb-XING_WEI_2.4G_USB_USB_Composite_Device-00.mono-fallback",
+        "alsa_input.usb-C-Media_Electronics_Inc._USB_PnP_Sound_Device-00.mono-fallback",
+    ]
+    monkeypatch.setattr(tas, "real_mics", lambda: list(names))
+    monkeypatch.setattr(tas, "_probe_peak",
+                        lambda n, seconds=0.15: 0 if "XING_WEI" in n else 42)
+    assert tas.pick_mic() == names[1]
+
+
+def test_pick_mic_keeps_priority_when_all_sources_silent(monkeypatch):
+    import tv_audio_sources as tas
+    names = ["alsa_input.pci-0000_00_1f.3.HiFi__hw_sofhdadsp__source",
+             "alsa_input.usb-Brand_Mic-00.mono-fallback"]
+    monkeypatch.setattr(tas, "real_mics", lambda: list(names))
+    monkeypatch.setattr(tas, "_probe_peak", lambda n, seconds=0.15: 0)
+    assert tas.pick_mic() == names[1]
+
+
+def test_probe_peak_reads_signed_samples(monkeypatch):
+    import subprocess as sp
+    import tv_audio_sources as tas
+    monkeypatch.setattr(tas.shutil, "which", lambda name: "/usr/bin/parecord")
+    raw = (100).to_bytes(2, "little", signed=True) + (-32768).to_bytes(
+        2, "little", signed=True)
+    monkeypatch.setattr(tas.subprocess, "run",
+                        lambda *a, **k: sp.CompletedProcess(a[0], 0, raw))
+    assert tas._probe_peak("mic") == 32768
+
+
+def test_listener_restart_stops_device_watch(monkeypatch):
+    """监听异常重启时必须停掉旧 DeviceWatch，不能再泄漏 pactl subscribe。"""
+    import tv_audio_devices as tad
+    started = []
+    stopped = []
+
+    class FakeWatch:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            started.append(1)
+
+        def stop(self):
+            stopped.append(1)
+
+    monkeypatch.setattr(tad, "DeviceWatch", FakeWatch)
+    monkeypatch.setattr(ww, "restore_after_command", lambda **kwargs: None)
+    monkeypatch.setattr(ww, "speech_hold_active", lambda: True)
+
+    def boom(self):
+        raise RuntimeError("找不到可用的麦克风")
+
+    monkeypatch.setattr(ww.Listener, "open_mic_wait", boom)
+    for _ in range(3):
+        try:
+            ww.Listener({"wake_word": "你好飞牛"}).run()
+        except RuntimeError:
+            pass
+    assert len(started) == 3
+    assert len(stopped) == 3
+
+
+def test_device_watch_refuses_spawn_after_stop():
+    import tv_audio_devices as tad
+    watch = tad.DeviceWatch(lambda kinds: None, udev=False)
+    watch.stop()
+    try:
+        watch._spawn(["true"])
+    except OSError:
+        return
+    raise AssertionError("停止后的 DeviceWatch 不允许再拉起子进程")

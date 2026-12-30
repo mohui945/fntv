@@ -12,6 +12,8 @@ import secrets as _secrets
 import tempfile as _tempfile
 import time as _time
 
+import fnos_files_api as _files_api
+
 _REMOTE_CONTROL_FILE = _os.environ.get(
     "FNOS_TV_REMOTE_CONTROL_FILE", "/usr/local/share/fnos-tv/remote-control.json")
 
@@ -122,6 +124,41 @@ class MediaRoutesMixin:
 
     def _get_mediatv(self, path=None, query=None, data=None):
         self._json(_P.media_tv_state())
+        return
+
+    # ---------------- 文件管理器连接（NAS 文件服务登录） ----------------
+    def _get_files(self, path=None, query=None, data=None):
+        try:
+            self._json(_files_api.public_state())
+        except Exception as exc:                       # noqa: BLE001
+            self._json({"ok": False, "error": str(exc)}, 500)
+        return
+
+    def _post_files_login(self, path=None, query=None, data=None):
+        if not isinstance(data, dict):
+            self._json({"ok": False, "error": "bad_json"}, 400)
+            return
+        server = str(data.get("server") or "").strip()
+        username = str(data.get("username") or "").strip()
+        password = str(data.get("password") or "")
+        try:
+            state = _files_api.login(server, username, password)
+        except _files_api.FileSessionError as exc:
+            self._json({"ok": False, "error": str(exc)}, 400)
+            return
+        except Exception as exc:                       # noqa: BLE001
+            self._json({"ok": False, "error": "登录失败：%s" % exc}, 502)
+            return
+        self._json(dict(state, logged_in=True))
+        return
+
+    def _post_files_logout(self, path=None, query=None, data=None):
+        try:
+            state = _files_api.logout()
+        except Exception as exc:                       # noqa: BLE001
+            self._json({"ok": False, "error": "退出登录失败：%s" % exc}, 500)
+            return
+        self._json(dict(state, logged_out=True))
         return
 
     def _get_music_state(self, path=None, query=None, data=None):
@@ -264,8 +301,10 @@ class MediaRoutesMixin:
             self._json({"ok": False, "error": "bad_json"}, 400)
             return
         patch = {}
-        server = _normalize_media_server(data.get("server"))
-        username = str(data.get("username") or "").strip()
+        has_server = "server" in data
+        has_username = "username" in data
+        server = _normalize_media_server(data.get("server")) if has_server else ""
+        username = str(data.get("username") or "").strip() if has_username else ""
         password = str(data.get("password") or "")
         decode = str(data.get("decode_mode") or "auto").strip().lower()
         quality = str(data.get("quality") or "auto").strip().lower()
@@ -289,8 +328,10 @@ class MediaRoutesMixin:
         if len(server) > 200 or len(username) > 64:
             self._json({"ok": False, "error": "服务器地址或账号过长"}, 400)
             return
-        patch["server"] = server
-        patch["username"] = username
+        if has_server:
+            patch["server"] = server
+        if has_username:
+            patch["username"] = username
         patch["decode_mode"] = decode
         patch["quality"] = quality
         patch["aspect"] = aspect
@@ -311,8 +352,8 @@ class MediaRoutesMixin:
         try:
             cur = _P.media_tv_state()
             # 服务器或账号变了，旧 token 一定失效，先清掉，逼电视重新登录
-            if (server and server != (cur.get("server") or "")) or \
-               (username and username != (cur.get("username") or "")):
+            if ((has_server and server != (cur.get("server") or "")) or
+                    (has_username and username != (cur.get("username") or ""))):
                 patch["token"] = ""
             _P.write_media_tv_config(patch)
         except Exception as exc:                       # noqa: BLE001

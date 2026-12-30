@@ -7,6 +7,7 @@
  */
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wayland-server-core.h>
@@ -281,6 +282,29 @@ handle_xdg_shell_surface_map(struct wl_listener *listener, void *data)
 }
 
 static void
+handle_xdg_shell_surface_set_title(struct wl_listener *listener, void *data)
+{
+	struct cg_xdg_shell_view *xdg_shell_view = wl_container_of(listener, xdg_shell_view, set_title);
+	struct cg_view *view = &xdg_shell_view->view;
+	int x, y;
+
+	if (!xdg_shell_view_is_pointer_overlay(view)) {
+		return;
+	}
+	if (!xdg_shell_view_get_pointer_pos(view, &x, &y)) {
+		return;
+	}
+	if (view->lx == x && view->ly == y) {
+		return;
+	}
+	/* 先重绘旧位置擦掉残影，再移动并重绘新位置 */
+	view_damage_whole(view);
+	view->lx = x;
+	view->ly = y;
+	view_damage_whole(view);
+}
+
+static void
 handle_xdg_shell_surface_destroy(struct wl_listener *listener, void *data)
 {
 	struct cg_xdg_shell_view *xdg_shell_view = wl_container_of(listener, xdg_shell_view, destroy);
@@ -291,6 +315,7 @@ handle_xdg_shell_surface_destroy(struct wl_listener *listener, void *data)
 	wl_list_remove(&xdg_shell_view->destroy.link);
 	wl_list_remove(&xdg_shell_view->request_fullscreen.link);
 	wl_list_remove(&xdg_shell_view->new_popup.link);
+	wl_list_remove(&xdg_shell_view->set_title.link);
 	xdg_shell_view->xdg_surface = NULL;
 
 	view_destroy(view);
@@ -338,6 +363,8 @@ handle_xdg_shell_surface_new(struct wl_listener *listener, void *data)
 	wl_signal_add(&xdg_surface->toplevel->events.request_fullscreen, &xdg_shell_view->request_fullscreen);
 	xdg_shell_view->new_popup.notify = handle_new_xdg_popup;
 	wl_signal_add(&xdg_surface->events.new_popup, &xdg_shell_view->new_popup);
+	xdg_shell_view->set_title.notify = handle_xdg_shell_surface_set_title;
+	wl_signal_add(&xdg_surface->toplevel->events.set_title, &xdg_shell_view->set_title);
 }
 
 void
@@ -362,16 +389,53 @@ handle_xdg_toplevel_decoration(struct wl_listener *listener, void *data)
 	xdg_decoration_handle_request_mode(&xdg_decoration->request_mode, wlr_decoration);
 }
 
-bool
-xdg_shell_view_is_overlay(struct cg_view *view)
+static const char *
+xdg_shell_view_app_id(struct cg_view *view)
 {
 	if (view->type != CAGE_XDG_SHELL_VIEW) {
-		return false;
+		return NULL;
 	}
 	struct cg_xdg_shell_view *xdg_shell_view = xdg_shell_view_from_view(view);
 	if (!xdg_shell_view->xdg_surface || !xdg_shell_view->xdg_surface->toplevel) {
+		return NULL;
+	}
+	return xdg_shell_view->xdg_surface->toplevel->app_id;
+}
+
+bool
+xdg_shell_view_is_pointer_overlay(struct cg_view *view)
+{
+	const char *app_id = xdg_shell_view_app_id(view);
+	return app_id != NULL && strcmp(app_id, "fnos-pointer-overlay") == 0;
+}
+
+bool
+xdg_shell_view_is_overlay(struct cg_view *view)
+{
+	const char *app_id = xdg_shell_view_app_id(view);
+	if (app_id == NULL) {
 		return false;
 	}
-	const char *app_id = xdg_shell_view->xdg_surface->toplevel->app_id;
-	return app_id != NULL && strcmp(app_id, "fnos-voice-overlay") == 0;
+	return strcmp(app_id, "fnos-voice-overlay") == 0 ||
+	       strcmp(app_id, "fnos-pointer-overlay") == 0;
+}
+
+bool
+xdg_shell_view_get_pointer_pos(struct cg_view *view, int *x, int *y)
+{
+	if (!xdg_shell_view_is_pointer_overlay(view)) {
+		return false;
+	}
+	struct cg_xdg_shell_view *xdg_shell_view = xdg_shell_view_from_view(view);
+	const char *title = xdg_shell_view->xdg_surface->toplevel->title;
+	if (!title) {
+		return false;
+	}
+	int px = 0, py = 0;
+	if (sscanf(title, "%d,%d", &px, &py) != 2) {
+		return false;
+	}
+	*x = px;
+	*y = py;
+	return true;
 }

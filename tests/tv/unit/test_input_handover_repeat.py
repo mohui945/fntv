@@ -78,7 +78,6 @@ class Host:
         self._key_action_at = {}
         self.counters = {}
         self.exit_confirming = False
-        self.kbd_visible = False
         self.web = FakeWeb()
         self.web_active_tag = ""
         self._native = None

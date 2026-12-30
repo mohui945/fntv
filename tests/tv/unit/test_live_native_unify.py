@@ -214,8 +214,9 @@ def test_launcher_keeps_user_custom_live_url(tmp_path):
     }, ensure_ascii=False), encoding="utf-8")
     conf = mod.load_conf(str(conf_path))
     live = [a for a in conf["apps"] if a["name"] == "直播"][0]
-    assert live.get("url") == "http://192.168.1.9:9000/my.m3u8"
-    assert live.get("type") != "native"
+    assert live.get("type") == "native"
+    assert live.get("cmd") == "/usr/local/bin/fnos-tv-live-native"
+    assert "url" not in live
 
 
 # ------------------------------------------------- 「频道打不开」也要能换台

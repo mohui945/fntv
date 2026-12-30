@@ -17,6 +17,7 @@ struct cg_xdg_shell_view {
 	struct wl_listener commit;
 	struct wl_listener request_fullscreen;
 	struct wl_listener new_popup;
+	struct wl_listener set_title;
 };
 
 struct cg_xdg_popup {
@@ -37,6 +38,8 @@ struct cg_xdg_decoration {
 };
 
 bool xdg_shell_view_is_overlay(struct cg_view *view);
+bool xdg_shell_view_is_pointer_overlay(struct cg_view *view);
+bool xdg_shell_view_get_pointer_pos(struct cg_view *view, int *x, int *y);
 
 void handle_xdg_shell_surface_new(struct wl_listener *listener, void *data);
 

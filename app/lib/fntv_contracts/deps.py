@@ -6,7 +6,7 @@ deps 摘要）。人读版在 docs/dependencies.md，两处必须同步改。
 
 当前口径（2.7.144+ 包用户架构）：
 - 应用不执行 apt、不依赖系统 Xorg / Openbox / LightDM / mpv；
-- 桌面运行环境统一随 FPK 携带在 app/vendor（cage/Xwayland、Qt6 WebEngine、
+- 桌面运行环境统一随 FPK 携带在 app/vendor（cage/Xwayland、Qt6、PyQt6、
   mpv、PulseAudio、X11 工具等）；语音资产在 app/server/voice-assets；
 - 宿主基础只保证系统 Python 解释器与 fnOS 自身接口，少量可选 Python 模块
   （cryptography / Xlib / numpy）缺失时走降级路径。
@@ -102,18 +102,6 @@ DEPS = (
         "missing": "启动器与原生应用无法启动（面板 HTTP 不依赖 Qt）",
     },
     {
-        "id": "qtwebengine",
-        "name": "QtWebEngine（随包）",
-        "hard": True,
-        "kind": "vendor",
-        "paths": ["vendor/python/PyQt6/QtWebEngineWidgets.abi3.so",
-                  "vendor/lib/libQt6WebEngineCore.so.6",
-                  "vendor/qt6/libexec/QtWebEngineProcess"],
-        "what": "启动器内嵌网页应用（相册、光鸭云盘、网页登录页、扫码助手）",
-        "baseline": "6.4.0（随包）",
-        "missing": "内嵌网页应用不可用；Chromium 随包版本走，升级需回归",
-    },
-    {
         "id": "display-session",
         "name": "cage + Xwayland 显示会话（随包）",
         "hard": True,
@@ -142,9 +130,9 @@ DEPS = (
         "name": "PulseAudio（随包）",
         "hard": True,
         "kind": "vendor",
-        "paths": ["vendor/bin/pulseaudio", "vendor/bin/pactl"],
+        "paths": ["vendor/bin/pulseaudio", "vendor/bin/pactl", "vendor/bin/parecord", "vendor/bin/paplay"],
         "executable": True,
-        "what": "随包音频服务、模块与 alsa-mixer profile-sets；输出切换、音量、静音、录音",
+        "what": "随包音频服务、模块与 alsa-mixer profile-sets；输出切换、音量、静音、录音（parecord）与播放（paplay）",
         "baseline": "16.1（随包）",
         "missing": "没有声音输出，音量键/静音与语音录音失效",
     },
@@ -196,6 +184,18 @@ DEPS = (
         "baseline": "cffi 2.1.1 / pycparser 3.12 / srt 3.5.3 / tqdm 4.70.1（vosk 0.3.45 由面板下载）",
         "missing": "本地语音识别/唤醒词不可用（可改用 HTTP 识别接口）",
         "note": "含 _cffi_backend.cpython-311-x86_64-linux-gnu.so，绑定 CPython 3.11 + amd64",
+    },
+    {
+        "id": "edge-tts",
+        "name": "edge-tts 播音腔运行时（随包）",
+        "hard": False,
+        "kind": "bundle",
+        "path": "server/voice-assets/edge-tts/bin/python",
+        "deploy": "/usr/local/share/fnos-tv-voice/edge-tts/bin/python",
+        "what": "微软神经语音的播音腔合成运行时（edge-tts 7.4.2 + aiohttp 等依赖，CPython 3.11/amd64）",
+        "baseline": "edge-tts 7.4.2 / aiohttp 3.14.5（随包，使用系统 /usr/bin/python3.11）",
+        "missing": "回答语音与唤醒回应语退回 espeak-ng 机械音",
+        "note": "仓库 app/server/voice-assets/edge-tts/，装机后部署到 runtime/share/fnos-tv-voice/edge-tts",
     },
     {
         "id": "websockets",
@@ -361,6 +361,33 @@ THIRD_PARTY = (
         ),
         "usage": "vosk 运行时 import 的进度条依赖",
     },
+    {
+        "id": "edge-tts",
+        "name": "edge-tts 播音腔运行时",
+        "version": "7.4.2",
+        "license": "LGPL-3.0-only AND MIT（内含 aiohttp/aiosignal/frozenlist/multidict/propcache/yarl Apache-2.0；certifi MPL-2.0；aiohappyeyeballs/typing_extensions PSF-2.0；attrs/tabulate MIT；idna BSD-3-Clause）",
+        "source": "https://github.com/rany2/edge-tts",
+        "files": "server/voice-assets/edge-tts",
+        "license_files": (
+            "server/voice-assets/licenses/edge-tts-edge_tts-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-edge_tts-gpl-3.0.txt",
+            "server/voice-assets/licenses/edge-tts-aiohttp-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-aiohappyeyeballs-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-aiosignal-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-attrs-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-certifi-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-frozenlist-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-idna-LICENSE.md",
+            "server/voice-assets/licenses/edge-tts-multidict-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-propcache-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-propcache-NOTICE.txt",
+            "server/voice-assets/licenses/edge-tts-tabulate-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-typing_extensions-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-yarl-LICENSE.txt",
+            "server/voice-assets/licenses/edge-tts-yarl-NOTICE.txt",
+        ),
+        "usage": "播音腔回答语音 / 唤醒回应语（需联网访问微软 TTS 服务）；同时保留 espeak-ng 离线机械音兜底",
+    },
 )
 
 # P2：开发 / 测试依赖（不进装机包，与运行期台账分开）
@@ -368,5 +395,5 @@ DEV_DEPS = (
     {"name": "pytest", "use": "tests/ 自动化测试"},
     {"name": "Pillow（PIL）", "use": "tools/make_pet_*.py 生成桌宠素材"},
     {"name": "numpy", "use": "tools/ 素材/分析脚本（运行期为软依赖）"},
-    {"name": "PyQt6 + QtWebEngine", "use": "skills/ 磁贴预览脚本、本地 GUI 工具"},
+    {"name": "PyQt6", "use": "skills/ 磁贴预览脚本、本地 GUI 工具"},
 )

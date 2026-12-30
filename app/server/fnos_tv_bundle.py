@@ -43,8 +43,15 @@ _DESKTOP_FATAL_MARKERS = (
     "Unable to create the wlroots renderer",
     "Failed to initialize EGL context",
     "Unable to open Wayland socket",
+    "Could not make device fd drm master",
+    "Unable to create the wlroots allocator",
+    "Failed to create allocator",
 )
-_DESKTOP_READY_TIMEOUT = 25.0
+# 冷启动时宿主还在忙（面板 bwrap 启动实测可到 35 秒），25 秒就判超时会把
+# 正常的首次启动杀掉，紧接着重试又撞上尚未退出的旧 cage（DRM master 仍被
+# 占用），最后误停整个桌面。给足 90 秒并在重试前彻底清掉旧进程组。
+_DESKTOP_READY_TIMEOUT = 90.0
+_DESKTOP_RETRY_DELAY = 30.0
 
 
 # ---------------------------------------------------------------- 路径/环境
@@ -203,10 +210,6 @@ def package_env(appdest, pkgvar, pkgconf, uid=None, user=None, extra=None):
         "QT_PLUGIN_PATH": os.path.join(vendor, "qt6", "plugins"),
         "QT_QPA_PLATFORM_PLUGIN_PATH": os.path.join(vendor, "qt6", "plugins", "platforms"),
         "QT_QPA_PLATFORM": "xcb",
-        "QTWEBENGINEPROCESS_PATH": os.path.join(vendor, "qt6", "libexec", "QtWebEngineProcess"),
-        "QTWEBENGINE_RESOURCES_PATH": os.path.join(vendor, "qt6", "resources"),
-        "QTWEBENGINE_LOCALES_PATH": os.path.join(vendor, "qt6", "locales", "qtwebengine_locales"),
-        "QTWEBENGINE_DISABLE_SANDBOX": "1",
         "QT_ENABLE_HIGHDPI_SCALING": "0",
         "LIBSEAT_BACKEND": "builtin",
         "SEATD_VTBOUND": "0",
@@ -714,6 +717,20 @@ def desktop_state_file(rt):
     return os.path.join(control_dir(rt), "desktop.json")
 
 
+def _process_group_alive(pgid):
+    if not pgid:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def desktop_session_ready(rt):
     """桌面是否真的可用：Xwayland 已经创建 DISPLAY :0 的 socket。
 
@@ -947,6 +964,7 @@ class Supervisor:
         self.desktop_ready_state = False
         self.desktop_started_at = 0.0
         self.desktop_log_off = 0
+        self.desktop_failures = 0
         self.prefer_software = False
         self.desktop_renderer = "gles2"
         self.panel_ready = False
@@ -1207,23 +1225,27 @@ class Supervisor:
                        error=reason,
                        detail="desktop.log: %s" % ((tail or "无新增输出")[-900:]))
             self._stop_desktop(reason)
+            self.desktop_failures = int(getattr(self, "desktop_failures", 0) or 0) + 1
             if not self.prefer_software:
                 self.prefer_software = True
-                self.desktop_restart_at = 0.0
-                self.log("启用软件渲染（pixman）自动重试")
+                self.desktop_restart_at = time.monotonic() + 3.0
+                self.log("启用软件渲染（pixman），3 秒后自动重试")
                 diag.event("桌面渲染降级", "开始", component="supervisor",
                            target="gles2 → pixman",
-                           detail="硬件 GLES2 启动失败，自动切换软件渲染重试")
-                self._start_desktop()
+                           detail="硬件 GLES2 启动失败，3 秒后切换软件渲染重试")
             else:
-                self.desired = False
-                self.log("软件渲染仍无法启动桌面，停止自动重试以免刷屏")
-                diag.event("桌面自动重试停止", "失败", component="supervisor",
+                # 仍然保留开机自启意图：冷启动/显示线热插拔等瞬时失败不应让
+                # 桌面永久停摆，下一轮重新尝试硬件渲染，失败则退避重试。
+                self.prefer_software = False
+                self.desktop_restart_at = time.monotonic() + _DESKTOP_RETRY_DELAY
+                self.log("软件渲染仍无法启动桌面，%.0f 秒后重试" % _DESKTOP_RETRY_DELAY)
+                diag.event("桌面自动重试安排", "失败", component="supervisor",
                            target="renderer=pixman",
-                           error="软件渲染仍无法启动桌面，已停止自动重试")
+                           error="软件渲染仍无法启动桌面，%.0f 秒后重试" % _DESKTOP_RETRY_DELAY)
             return False
         if desktop_session_ready(self.rt):
             self.desktop_ready_state = True
+            self.desktop_failures = 0
             self._write_desktop_state(True)
             self.log("desktop 已就绪 pid=%s renderer=%s" %
                      (self.desktop_proc.pid, self.desktop_renderer))
@@ -1379,22 +1401,37 @@ class Supervisor:
         proc = self.desktop_proc
         pid = proc.pid if proc else 0
         forced = False
-        if proc and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                try: proc.terminate()
-                except OSError: pass
-            deadline = time.time() + 5.0
-            while time.time() < deadline and proc.poll() is None:
-                time.sleep(0.1)
+        if proc and (proc.poll() is None or _process_group_alive(proc.pid)):
+            pgid = proc.pid
             if proc.poll() is None:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    try: proc.terminate()
+                    except OSError: pass
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if proc.poll() is not None and not _process_group_alive(pgid):
+                    break
+                time.sleep(0.1)
+            # 即使 bwrap 主进程已经退出，同进程组里的 cage/Xwayland 可能还没
+            # 释放 DRM master；必须等整个进程组退出，必要时再补一次 SIGKILL，
+            # 否则 4ms 后立即重试会报 "Could not make device fd drm master"。
+            if proc.poll() is None or _process_group_alive(pgid):
                 forced = True
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGKILL)
                 except OSError:
                     try: proc.kill()
                     except OSError: pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                deadline = time.time() + 2.0
+                while time.time() < deadline and _process_group_alive(pgid):
+                    time.sleep(0.05)
         rc = proc.returncode if proc else None
         self.desktop_proc = None
         self.desktop_ready_state = False

@@ -116,7 +116,8 @@ def test_load_conf_keeps_pos(tmp_path):
     conf_path.write_text(_json.dumps({
         "home": ["A", "B", "天气"],
         "apps": [
-            {"name": "A", "url": "http://127.0.0.1:1/", "pos": [2, 1]},
+            {"name": "A", "type": "native", "cmd": "/usr/local/bin/fnos-tv-a",
+             "pos": [2, 1]},
             {"name": "B", "type": "native", "cmd": "/usr/local/bin/fnos-tv-live",
              "pos": [0, 3]},
         ],

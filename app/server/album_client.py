@@ -30,11 +30,6 @@ import urllib.error
 import urllib.request
 
 try:
-    import cdp_cookies
-except ImportError:  # 单独拷文件跑测试时
-    cdp_cookies = None
-
-try:
     import tls_pin
 except ImportError:  # 部署缺文件时退回旧行为，不阻塞相册
     tls_pin = None
@@ -160,9 +155,8 @@ def resolve_base():
         except OSError:
             continue
     return "https://127.0.0.1:5667"
-# TV 会话的 Chromium 档案（会话用户的家目录，持久化 cookie 落在这里）
-COOKIE_DB = os.path.join(_SESSION_HOME, ".local", "share", "fnos-tv",
-                         "profile", "Cookies")
+# 纯原生模式：会话 cookie 只存本应用缓存文件，不再读 Chromium 档案。
+COOKIE_DB = os.path.join(_SESSION_HOME, ".cache", "fnos-tv-album", "cookies.txt")
 
 
 def _md5(s):
@@ -227,76 +221,29 @@ def _save_cookie_cache(val):
 
 def _load_cookie_cache():
     try:
+        if os.path.islink(COOKIE_CACHE_FILE):
+            return ""
+        st = os.stat(COOKIE_CACHE_FILE)
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077):
+            return ""
         with open(COOKIE_CACHE_FILE, encoding="utf-8") as fh:
             return fh.read().strip()
     except OSError:
         return ""
 
 
-def _read_ck_via_copy(db_path):
-    """把 Cookies 连同 journal/wal 一起拷到临时目录再读。
-
-    Chromium 用 rollback journal（Cookies-journal）落盘。只拷主文件会读到
-    「旧快照」或者让 SQLite 回滚掉新写入的 cookie——真机上表现为刚登录完
-    相册还是 401，过十几秒才自己好。连着 journal 一起拷就没这问题。
-    """
-    tmpdir = tempfile.mkdtemp(prefix="fnos_ck_")
-    base = os.path.basename(db_path)
-    dst = os.path.join(tmpdir, base)
+def _read_cookie_file(path):
+    """读纯 Python 登录落盘的 cookie（整行 `ost=...`）。"""
     try:
-        shutil.copyfile(db_path, dst)
-        for suffix in ("-journal", "-wal", "-shm"):
-            src = db_path + suffix
-            if os.path.exists(src):
-                try:
-                    shutil.copyfile(src, dst + suffix)
-                except OSError:
-                    pass
-        con = sqlite3.connect(dst)
-        try:
-            rows = con.execute(
-                "select name, value from cookies where value != ''").fetchall()
-        finally:
-            con.close()
-        return "; ".join("%s=%s" % (n, v) for n, v in rows) if rows else ""
-    except (sqlite3.Error, OSError):
-        return ""
-    finally:
-        try:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-        except OSError:
-            pass
-
-
-COOKIE_MIRROR = "/tmp/fnos-tv-cookies"   # 启动器写的实时镜像
-
-
-def _load_cookie_mirror():
-    """读启动器落下的 cookie 镜像。
-
-    审计 2026-12-09（F-09）：/tmp 是全局可写，别人可以抢在启动器前面建
-    这个文件（或做成链接），把「预置会话」喂给相册后端。这里只接受普通
-    文件、属主是本人或 root、且不是所有人可读的（启动器写的就是 0600）。
-    """
-    try:
-        st = os.lstat(COOKIE_MIRROR)
-        if not stat.S_ISREG(st.st_mode):
-            return ""
-        if hasattr(os, "geteuid") and st.st_uid not in (0, os.geteuid()):
-            return ""
-        if st.st_mode & 0o077:
-            return ""
-        fd = os.open(COOKIE_MIRROR, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             val = fh.read().strip()
-        if "ost=" in val:
-            return val
-    except (OSError, ValueError):
-        pass
-    return ""
+        return val if "ost=" in val or "osrt=" in val else ""
+    except OSError:
+        return ""
 
 
 _OST_RE = re.compile(r"(?:^|;\s*)(?:ost|osrt)=([^;\s]+)")
+_OST_ONLY_RE = re.compile(r"(?:^|;\s*)ost=([^;\s]+)")
 
 
 def has_session(cookie_header):
@@ -318,52 +265,17 @@ def _nas_host():
         return ""
 
 
-def _read_cookies_once(db_path):
-    """读一次 cookie 文件；读到 ost 就顺手备份，读不到就回退到备份。
-
-    备份的意义：ost 是会话 cookie，浏览器正常退出会被清掉，而 osrt 是持久
-    cookie（有效期约一年）。有备份就不会因为一次干净退出就把用户踢下线。
-    """
-    # 0) CDP 直接读内存里的 cookie（含 HttpOnly）：登录完成即拿到，
-    #    不必等 Chromium 批量落盘——这是「登录后要等 20 多秒」的根因所在。
-    try:
-        cdp = cdp_cookies.read_cookies(_nas_host())
-        if cdp and "ost=" in cdp:
-            _save_cookie_cache(cdp)
-            return cdp
-    except Exception:
-        pass
-
-    # 1) 启动器的内存镜像（CDP 不可用时的兜底）
-    mirror = _load_cookie_mirror()
-    if mirror:
-        _save_cookie_cache(mirror)
-        return mirror
-
-    val = _read_ck_via_copy(db_path)
-
-    # 兜底：只读直连（immutable 忽略锁与 journal）
-    if not val:
-        try:
-            uri = "file:%s?mode=ro&immutable=1" % db_path
-            con = sqlite3.connect(uri, uri=True, timeout=5)
-            try:
-                rows = con.execute(
-                    "select name, value from cookies where value != ''").fetchall()
-            finally:
-                con.close()
-            if rows:
-                val = "; ".join("%s=%s" % (n, v) for n, v in rows)
-        except sqlite3.Error:
-            val = ""
-
-    if "ost=" in val:
+def _read_cookies_once(db_path=None):
+    """只读纯 Python 登录/缓存落下的会话，不再经 Chromium 或 CDP。"""
+    val = _read_cookie_file(COOKIE_CACHE_FILE)
+    if not val and db_path:
+        val = _read_cookie_file(db_path)
+    if val:
         _save_cookie_cache(val)
         return val
-    return _load_cookie_cache() or val
+    return _load_cookie_cache()
 
 
-_OST_ONLY_RE = re.compile(r"(?:^|;\s*)ost=([^;\s]+)")
 
 
 def _has_ost(header):
@@ -530,3 +442,21 @@ class AlbumClient:
             if exc.code in (401, 403):
                 raise AlbumAuthError("upstream %d" % exc.code) from exc
             raise
+
+def prewarm_session(nas_url, username, password, timeout=10.0, login_fn=None):
+    """纯 Python 登录 NAS 并写入相册会话缓存（不依赖浏览器/CDP）。
+
+    ``login_fn`` 由调用方显式注入（通常是 fnos_login.login），本模块不直接
+    依赖登录实现；返回 True 表示已拿到非空 ost 并缓存。
+    """
+    if not username or not password or not callable(login_fn):
+        return False
+    _fnos_login = login_fn
+    try:
+        ck = _fnos_login(nas_url, username, password, timeout=timeout)
+    except Exception:
+        ck = ""
+    if not ck or not _has_ost(ck):
+        return False
+    set_session_cookie(ck)
+    return True

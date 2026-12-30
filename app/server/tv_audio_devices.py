@@ -302,7 +302,9 @@ class DeviceWatch(object):
             t.start()
 
     def stop(self):
+        """停止订阅线程并回收子进程（Listener 重启时不能泄漏 pactl subscribe）。"""
         self._stop.set()
+        self._wake_evdev()
         with self._proc_lock:
             procs = list(self._procs)
         for p in procs:
@@ -310,8 +312,21 @@ class DeviceWatch(object):
                 p.terminate()
             except OSError:
                 pass
-        self._wake_evdev()
         self._events.put(None)
+        for t in list(self._threads):
+            if t is not threading.current_thread():
+                t.join(timeout=2.0)
+        with self._proc_lock:
+            procs = list(self._procs)
+        for p in procs:
+            try:
+                p.kill()
+            except OSError:
+                pass
+        for t in list(self._threads):
+            if t is not threading.current_thread():
+                t.join(timeout=1.0)
+        self._threads = [t for t in self._threads if t.is_alive()]
 
     def _push(self, kind):
         if kind:
@@ -324,6 +339,8 @@ class DeviceWatch(object):
             pass
 
     def _spawn(self, argv):
+        if self._stop.is_set():
+            raise OSError("device watch stopped")
         p = subprocess.Popen(argv, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, text=True, bufsize=1,
                              preexec_fn=child_die_with_parent,

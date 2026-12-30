@@ -35,18 +35,19 @@ ENTRIES = ("eventFilter", "on_key", "handle_key", "keyPressEvent")
 # 已经存在的「按键入口」全集。新增任何一个都会让 test_no_new_entry_point 变红。
 EXPECTED = {
     ("fnos-tv-launcher.py", "eventFilter"),
-    ("fnos-tv-launcher.py", "keyPressEvent"),   # ×2，见下
+    ("fnos-tv-launcher.py", "keyPressEvent"),
+    ("tv_pointer_click.py", "eventFilter"),   # 只处理鼠标左键，不消费键盘
     ("live_native.py", "eventFilter"),
     ("live_native.py", "keyPressEvent"),
     ("live_native.py", "on_key"),
-    ("native_player.py", "handle_key"),
 }
 
 # 白名单：这些入口**故意**不处理音量，理由必须能说服人。
 EXEMPT = {
     ("fnos-tv-launcher.py", "keyPressEvent"):
-        "虚拟键盘自己吃字符键 + MainWindow 那个是空实现（按键统一走 eventFilter），"
-        "音量在 eventFilter -> _handle_key -> Action.VOLUME_* 里处理",
+        "MainWindow 空实现，按键统一走 eventFilter -> _handle_key -> Action.VOLUME_*",
+    ("tv_pointer_click.py", "eventFilter"):
+        "统一点击分发器只处理鼠标左键 MouseButtonPress，不消费键盘事件",
 }
 
 # 函数体里出现任意一个，就算「对音量有表态」。
@@ -175,10 +176,10 @@ def test_missing_volume_module_does_not_kill_the_desktop():
     assert "_NoVolume()" in src[k:k + 600]
 
 
-@pytest.mark.parametrize("page", ["home", "list", "web"])
+@pytest.mark.parametrize("page", ["home", "list"])
 def test_route_table_still_maps_volume_keys(tvmod, page):
     """抓键失败时的兜底：路由表这三格必须还在。"""
     Qt = tvmod.Qt
-    assert tvmod.route_key(page, False, Qt.Key.Key_VolumeUp) is tvmod.Action.VOLUME_UP
-    assert tvmod.route_key(page, False, Qt.Key.Key_VolumeDown) is tvmod.Action.VOLUME_DOWN
-    assert tvmod.route_key(page, False, Qt.Key.Key_VolumeMute) is tvmod.Action.VOLUME_MUTE
+    assert tvmod.route_key(page, Qt.Key.Key_VolumeUp) is tvmod.Action.VOLUME_UP
+    assert tvmod.route_key(page, Qt.Key.Key_VolumeDown) is tvmod.Action.VOLUME_DOWN
+    assert tvmod.route_key(page, Qt.Key.Key_VolumeMute) is tvmod.Action.VOLUME_MUTE

@@ -2166,6 +2166,11 @@ def ensure_media_tv():
             _P.shutil.rmtree(_P.MEDIA_TV_DIR)
         _P.shutil.copytree(src_dir, _P.MEDIA_TV_DIR,
                         ignore=_P.shutil.ignore_patterns("__pycache__", "*.pyc"))
+        # 纯 Python NAS 登录模块（获取 ost cookie 给 mpv 用）
+        for _mod in ("fnos_login.py", "tls_pin.py"):
+            _msrc = _P.os.path.join(_P.APPDEST, "server", _mod)
+            if _P.os.path.isfile(_msrc):
+                _P.shutil.copyfile(_msrc, _P.os.path.join(_P.MEDIA_TV_DIR, _mod))
         for root, _dirs, files in _P.os.walk(_P.MEDIA_TV_DIR):
             _P.os.chmod(root, 0o755)
             for f in files:

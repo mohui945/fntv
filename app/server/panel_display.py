@@ -294,6 +294,79 @@ def _deploy_tree_clean(src, dst, extra_files=()):
     _P.os.chmod(dst, 0o755)
 
 
+def _deploy_edge_tts_bundle(voice_assets, dst="/usr/local/share/fnos-tv-voice/edge-tts"):
+    """把随包的 edge-tts 播音腔运行时铺到语音数据卷。
+
+    新装设备没有旧 root 架构留下的 /usr/local/share/fnos-tv-voice/edge-tts，
+    不铺这份运行时就会一直退回 espeak 机械音。按安装版本号幂等重铺，
+    保留用户已选的 voice.txt（面板音色配置）。
+    """
+    P = _P
+    src = P.os.path.join(voice_assets, "edge-tts")
+    if not P.os.path.isdir(src):
+        return
+    marker = P.os.path.join(dst, ".bundle-version")
+    ver = str(P._detect_version() or "")
+    cur = ""
+    try:
+        with open(marker, encoding="utf-8") as fh:
+            cur = fh.read().strip()
+    except OSError:
+        pass
+    py = P.os.path.join(dst, "bin", "python")
+    if cur == ver and P.os.path.isfile(py):
+        try:
+            P.os.chmod(py, 0o755)
+        except OSError:
+            pass
+        return
+    saved_voice = ""
+    vp = P.os.path.join(dst, "voice.txt")
+    try:
+        with open(vp, encoding="utf-8") as fh:
+            saved_voice = fh.read()
+    except OSError:
+        pass
+    tmp = dst + ".new-%d" % P.os.getpid()
+    old = dst + ".old-%d" % P.os.getpid()
+    try:
+        P.os.makedirs(P.os.path.dirname(dst), exist_ok=True)
+        P.shutil.rmtree(tmp, ignore_errors=True)
+        P.shutil.copytree(src, tmp)
+        for root, _dirs, files in P.os.walk(tmp):
+            P.os.chmod(root, 0o755)
+            for f in files:
+                fp = P.os.path.join(root, f)
+                exe = (f == "python" or f.endswith(".so"))
+                P.os.chmod(fp, 0o755 if exe else 0o644)
+        if saved_voice:
+            vtmp = P.os.path.join(tmp, "voice.txt")
+            with open(vtmp, "w", encoding="utf-8") as fh:
+                fh.write(saved_voice)
+            P.os.chmod(vtmp, 0o644)
+        with open(P.os.path.join(tmp, ".bundle-version"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(ver + "\n")
+        P.os.chmod(P.os.path.join(tmp, ".bundle-version"), 0o644)
+        P.shutil.rmtree(old, ignore_errors=True)
+        if P.os.path.exists(dst) or P.os.path.islink(dst):
+            P.os.rename(dst, old)
+        P.os.rename(tmp, dst)
+        P.shutil.rmtree(old, ignore_errors=True)
+        P.log("播音腔语音运行时已部署：edge-tts（随包）")
+    except Exception as exc:          # noqa: BLE001 — 语音次要，别拖垮桌面安装
+        P.shutil.rmtree(tmp, ignore_errors=True)
+        # 旧目录重命名失败时尝试增量覆盖，至少补齐缺失文件
+        try:
+            P.shutil.copytree(src, dst, dirs_exist_ok=True)
+            P.os.chmod(py, 0o755)
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write(ver + "\n")
+            P.log("播音腔语音运行时增量部署完成：edge-tts")
+        except Exception as exc2:      # noqa: BLE001
+            P.log("播音腔语音运行时部署失败：%r / %r" % (exc, exc2))
+
+
 def ensure_tv_session():
     """部署 TV 桌面的会话入口与启动器（install 时与升级补装时都会跑）。"""
     # 旧版随包模型必须在 ensure_tv_assets 重铺资源前搬走：那个目录是随包
@@ -324,6 +397,64 @@ def ensure_tv_session():
         _P.migrate_music_tv_cmd()
     except Exception as _exc:
         _P.log("音乐TV 磁贴迁移异常：%r" % (_exc,))
+    # 相册原生前端（Qt 自绘，不依赖 WebEngine）：源码 app/native/album-tv
+    try:
+        _at_src = _P.os.path.join(_P.APPDEST, "native", "album-tv")
+        _at_dir = "/usr/local/bin/fnos-tv-album-native-dir"
+        _at_run = "/usr/local/bin/fnos-tv-album-native"
+        if _P.os.path.isdir(_at_src):
+            if _P.os.path.isdir(_at_dir):
+                _P.shutil.rmtree(_at_dir)
+            _P.shutil.copytree(_at_src, _at_dir,
+                               ignore=_P.shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for _root, _dirs, _files in _P.os.walk(_at_dir):
+                _P.os.chmod(_root, 0o755)
+                for _f in _files:
+                    _P.os.chmod(_P.os.path.join(_root, _f), 0o644)
+            _body = """#!/bin/sh
+APP_DIR="/usr/local/bin/fnos-tv-album-native-dir"
+: "${DISPLAY:=:0}"
+: "${XAUTHORITY:=$HOME/.Xauthority}"
+[ -z "${XDG_RUNTIME_DIR:-}" ] && export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DISPLAY XAUTHORITY
+export QT_ENABLE_HIGHDPI_SCALING=0
+exec /usr/bin/python3.11 "$APP_DIR/main.py" "$@" >> /tmp/fnos-tv-album-native.log 2>&1
+"""
+            _P.atomic_write(_at_run, _body, mode=0o755)
+            _P.log("原生相册已部署：%s" % _at_run)
+        else:
+            _P.log("原生相册源缺失：%s" % _at_src)
+    except Exception as _exc:
+        _P.log("原生相册部署异常：%r" % (_exc,))
+    # 文件管理器原生前端（Qt 自绘，不依赖 WebEngine）：源码 app/native/files-tv
+    try:
+        _ft_src = _P.os.path.join(_P.APPDEST, "native", "files-tv")
+        _ft_dir = "/usr/local/bin/fnos-tv-files-native-dir"
+        _ft_run = "/usr/local/bin/fnos-tv-files-native"
+        if _P.os.path.isdir(_ft_src):
+            if _P.os.path.isdir(_ft_dir):
+                _P.shutil.rmtree(_ft_dir)
+            _P.shutil.copytree(_ft_src, _ft_dir,
+                               ignore=_P.shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for _root, _dirs, _files in _P.os.walk(_ft_dir):
+                _P.os.chmod(_root, 0o755)
+                for _f in _files:
+                    _P.os.chmod(_P.os.path.join(_root, _f), 0o644)
+            _body = """#!/bin/sh
+APP_DIR="/usr/local/bin/fnos-tv-files-native-dir"
+: "${DISPLAY:=:0}"
+: "${XAUTHORITY:=$HOME/.Xauthority}"
+[ -z "${XDG_RUNTIME_DIR:-}" ] && export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DISPLAY XAUTHORITY
+export QT_ENABLE_HIGHDPI_SCALING=0
+exec /usr/bin/python3.11 "$APP_DIR/main.py" "$@" >> /tmp/fnos-tv-files-native.log 2>&1
+"""
+            _P.atomic_write(_ft_run, _body, mode=0o755)
+            _P.log("原生文件管理器已部署：%s" % _ft_run)
+        else:
+            _P.log("原生文件管理器源缺失：%s" % _ft_src)
+    except Exception as _exc:
+        _P.log("原生文件管理器部署异常：%r" % (_exc,))
     # 0) 合成器：语音浮层的真透明靠它，装不上就退回抓屏
     if not _P.PACKAGE_MODE:
         try:
@@ -358,7 +489,7 @@ def ensure_tv_session():
             # 会话模块只有 app/server 下一份；www/album 不再自带副本
             _deploy_tree_clean(album_src, album_dst, extra_files=[
                 (mod, _P.os.path.join(_P.APPDEST, "server", mod))
-                for mod in ("album_client.py", "cdp_cookies.py", "fnos_login.py",
+                for mod in ("album_client.py", "fnos_login.py",
                             "tls_pin.py", "tvuser.py")
             ])
             _P.log("TV 相册后端已部署：" + album_dst)
@@ -374,8 +505,8 @@ def ensure_tv_session():
         if _P.os.path.isdir(files_src):
             _deploy_tree_clean(files_src, files_dst, extra_files=[
                 (mod, _P.os.path.join(_P.APPDEST, "server", mod))
-                for mod in ("album_client.py", "cdp_cookies.py", "fnos_login.py",
-                            "tls_pin.py", "tvuser.py")
+                for mod in ("album_client.py", "fnos_login.py",
+                            "fnos_files_api.py", "tls_pin.py", "tvuser.py")
             ])
             _P.log("TV 文件管理后端已部署：" + files_dst)
             # 升级后旧进程还守着被 rmtree 掉的旧代码（inode 仍在内存里），
@@ -436,6 +567,16 @@ def ensure_tv_session():
             _P.log("语音浮层 Wayland 程序已部署：" + ov_dst)
         except Exception as e:
             _P.log("语音浮层程序部署失败：%r" % (e,))
+    # Wayland 鼠标箭头浮层：真 ARGB 小窗，cage 按坐标置顶摆放
+    pov_src = _P.os.path.join(_P.APPDEST, "bin", "fnos-pointer-overlay")
+    pov_dst = "/usr/local/bin/fnos-pointer-overlay"
+    if _P.os.path.isfile(pov_src):
+        try:
+            _P.shutil.copyfile(pov_src, pov_dst)
+            _P.os.chmod(pov_dst, 0o755)
+            _P.log("鼠标箭头 Wayland 程序已部署：" + pov_dst)
+        except Exception as e:
+            _P.log("鼠标箭头程序部署失败：%r" % (e,))
     # 语音输入后台：独立进程，启动器只按绝对路径拉起。放 /usr/local/bin
     # 同样是为了升级时不被 /var/apps 的删目录带走。
     voice_files = (
@@ -449,6 +590,8 @@ def ensure_tv_session():
         ("fnos_tv_music_lookup.py", "fnos_tv_music_lookup.py", 0o644),
         # 常驻唤醒词监听（启动器按绝对路径拉起）
         ("wake_word.py", "fnos-tv-wake-word.py", 0o755),
+        # 原生 TV 应用统一鼠标点击分发（各应用 main 里安装一次）
+        ("tv_pointer_click.py", "tv_pointer_click.py", 0o644),
         # 麦克风选源 + 回声消除：语音键和唤醒共用，少一份就有一路听回环
         ("tv_audio_sources.py", "tv_audio_sources.py", 0o644),
         # 设备热插拔监听（pactl subscribe）：启动器和唤醒进程各订一份，
@@ -538,6 +681,7 @@ def ensure_tv_session():
             _P.log("离线语音引擎已部署：%s" % name)
         except Exception as exc:      # noqa: BLE001 — 语音次要，别拖垮桌面安装
             _P.log("离线语音引擎部署失败 %s：%r" % (name, exc))
+    _deploy_edge_tts_bundle(voice_assets)
     # P2：随包第三方声明与许可证全文跟着语音资源一起落到 /usr/local/share/fnos-tv
     # （该目录升级会被清空重建，所以每次安装都要补，且不依赖上面的目录是否存在）。
     notices_src = _P.os.path.join(voice_assets, "THIRD_PARTY_NOTICES.md")
@@ -593,15 +737,7 @@ def ensure_tv_session():
             _P.os.chmod(tts_bin, 0o755)
         except OSError:
             pass
-    # 原生播放接管模块（H.265 → mpv）：启动器从同目录 import，必须一起部署
-    np_src = _P.os.path.join(_P.APPDEST, "server", "native_player.py")
-    if _P.os.path.exists(np_src):
-        np_dst = "/usr/local/bin/native_player.py"
-        _P.shutil.copyfile(np_src, np_dst)
-        _P.os.chmod(np_dst, 0o644)
-        _P.log("TV 原生播放模块已部署：" + np_dst)
-    # 播放器控制条（自绘 ass 底栏）：native_player 按自身路径 --script= 加载，
-    # 漏部署就退回 mpv 自带的一条细线（真机反馈「简陋」）。
+    # 播放器控制条（自绘 ass 底栏）。
     osc_src = _P.os.path.join(_P.APPDEST, "server", "fnos_osc.lua")
     if _P.os.path.exists(osc_src):
         osc_dst = "/usr/local/bin/fnos_osc.lua"
@@ -610,8 +746,7 @@ def ensure_tv_session():
         _P.log("TV 播放器控制条已部署：" + osc_dst)
     else:
         _P.log("fnos_osc.lua 缺失，播放器退回 mpv 自带 OSC")
-    # 显示 GPU 选择模块：启动器/native_player/直播都从同目录 import。
-    # 漏了它，native_player 会静默退回 auto-safe，跨卡/软解问题又回来。
+    # 显示 GPU 选择模块：启动器/直播都从同目录 import。
     vg_src = _P.os.path.join(_P.APPDEST, "server", "vaapi_gpu.py")
     if _P.os.path.exists(vg_src):
         vg_dst = "/usr/local/bin/vaapi_gpu.py"
@@ -619,7 +754,7 @@ def ensure_tv_session():
         _P.os.chmod(vg_dst, 0o644)
         _P.log("TV 显示 GPU 选择模块已部署：" + vg_dst)
     else:
-        _P.log("native_player.py 缺失，H.265 原生接管不可用（不影响启动）")
+        _P.log("vaapi_gpu.py 缺失，GPU 选择退回默认")
     # 遥控器语音键模块：启动器从同目录 import。漏部署的话 tv_remote_keys
     # 为 None，语音键一路静默 —— 正是这次要根治的那种「按了没反应也没日志」。
     rk_src = _P.os.path.join(_P.APPDEST, "server", "tv_remote_keys.py")
